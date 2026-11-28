@@ -19,8 +19,8 @@ pub use driver::DeviceSpec;
 pub use fans::{Cooling, CurveCooling, FanInfo, FanTarget};
 pub use keyboard::{FormFactor, PhysicalKey, physical_layout};
 pub use onboard::{
-    OnboardBackupEntry, OnboardButtonBinding, OnboardMacroStep, OnboardMemory, OnboardMemoryInfo,
-    OnboardProfilePatch, OnboardProfileSummary,
+    BackupStore, OnboardBackupEntry, OnboardButtonBinding, OnboardMacroStep, OnboardMemory,
+    OnboardMemoryInfo, OnboardProfilePatch, OnboardProfileSummary,
 };
 pub use pointer::{PointerDevice, PointerDpiInfo};
 pub use profile::{

@@ -12,7 +12,7 @@ pub const BRAGI_USAGE_NOTIFY: u16 = 0x0002;
 /// Wired/host Bragi header byte (`0x08 | subdevice_id` where `0` = host/wired, `1..=7` = Slipstream subdevice).
 pub const BRAGI_MAGIC: u8 = 0x08;
 
-// Commands (verified via REA + Ghidra 12.2 against Corsair iCUE5 BragiProtocols.dll CommandId enum)
+// Commands (verified against Bragi v2 CommandId enum)
 pub const CMD_SET: u8 = 0x01;
 pub const CMD_GET: u8 = 0x02;
 pub const CMD_CLOSE_HANDLE: u8 = 0x05; // UnbindBuffers
@@ -25,8 +25,10 @@ pub const CMD_REMOVE_FILE: u8 = 0x0C; // RemoveFile
 pub const CMD_OPEN_HANDLE: u8 = 0x0D; // OpenFile
 pub const CMD_RESET_DEFAULT: u8 = 0x0F; // ResetDefault
 pub const CMD_KEEPALIVE: u8 = 0x12; // Ping
+pub const CMD_COOLER_AUTODETECTION: u8 = 0x13; // CoolerAutodetectionControl
+pub const CMD_APPLY_SUBSYSTEM_SETTINGS: u8 = 0x15; // ApplySubsystemSettings
 
-// Bragi v2 Onboard Flash File IDs (verified from BragiProtocols.dll QMetaObject FileId enum)
+// Bragi v2 Onboard Flash & Runtime File IDs
 pub const FILE_REALTIME_RGB: u16 = 0x0001;
 pub const FILE_KEY_MAPPINGS: u16 = 0x0002;
 pub const FILE_STORED_PROFILE_1: u16 = 0x0007;
@@ -34,7 +36,13 @@ pub const FILE_STORED_PROFILE_2: u16 = 0x0008;
 pub const FILE_STORED_PROFILE_3: u16 = 0x0009;
 pub const FILE_PROFILES_LIST: u16 = 0x000F;
 pub const FILE_LISTING: u16 = 0x0011;
+pub const FILE_COOLERS_CONNECTION_TYPES: u16 = 0x0016;
+pub const FILE_COOLERS_ACTUAL_RPMS: u16 = 0x0017;
+pub const FILE_COOLERS_TARGET_ROTATION: u16 = 0x0018;
+pub const FILE_TEMPERATURE_MEASUREMENTS: u16 = 0x0021;
 pub const FILE_REALTIME_TRIPLETS: u16 = 0x0022;
+pub const FILE_COOLERS_TARGET_MODE: u16 = 0x0030;
+pub const FILE_EQUALIZER_PRESETS: u16 = 0x0034;
 pub const FILE_FREE_MIN: u16 = 0x6D60; // 28000
 pub const FILE_FREE_MAX: u16 = 0x7FFF; // 32767
 
@@ -64,19 +72,21 @@ pub const LAYOUT_GRADIENT: u16 = 0xEBF4;
 pub const LAYOUT_RIPPLE: u16 = 0x0AAE;
 pub const LAYOUT_WAVE: u16 = 0x1FEA;
 
-// Property IDs (verified via REA + Ghidra 12.2 against Corsair iCUE5 BragiProtocols.dll)
+// Property IDs (verified against Bragi v2 PropertyId enum)
 pub const PROP_POLLRATE: u8 = 0x01;
 pub const PROP_BRIGHTNESS: u8 = 0x02; // 0..=1000
 pub const PROP_MODE: u8 = 0x03; // 1 = Hardware, 2 = Software
-pub const PROP_LIFT_HEIGHT: u8 = 0x07;
+pub const PROP_LIFT_HEIGHT: u8 = 0x06; // 1=Lowest, 2=Low, 3=Medium, 4=High, 5=Highest, 6=Calibrated, 7=Lower
+pub const PROP_ANGLE_SNAPPING_ENABLED: u8 = 0x07;
 pub const PROP_ANGLE_SNAPPING_ANGLE: u8 = 0x08;
 pub const PROP_PRESS_DEBOUNCE_ENABLED: u8 = 0x09;
 pub const PROP_PRESS_DEBOUNCE_TIMEOUT: u8 = 0x0A; // raw ms
 pub const PROP_POWER_SAVING_ENABLED: u8 = 0x0B;
+pub const PROP_POWER_SAVING_FEATURES: u8 = 0x0C;
 pub const PROP_AUTO_SLEEP_ENABLED: u8 = 0x0D;
 pub const PROP_AUTO_SLEEP_TIMEOUT: u8 = 0x0E;
 pub const PROP_BATTERY_LEVEL: u8 = 0x0F; // 0..=1000 (tenths of percent)
-pub const PROP_BATTERY_STATUS: u8 = 0x10;
+pub const PROP_BATTERY_STATUS: u8 = 0x10; // 0=None, 1=Charging, 2=Draining
 pub const PROP_VID: u8 = 0x11;
 pub const PROP_PID: u8 = 0x12;
 pub const PROP_APP_VER: u8 = 0x13;
@@ -94,6 +104,18 @@ pub const PROP_DPI_ENABLED_STAGES: u8 = 0x1F;
 pub const PROP_DPI_CURRENT: u8 = 0x20;
 pub const PROP_DPI_CURRENT_X: u8 = 0x21;
 pub const PROP_DPI_CURRENT_Y: u8 = 0x22;
+pub const PROP_DPI_STAGE_1_X: u8 = 0x23;
+pub const PROP_DPI_STAGE_1_Y: u8 = 0x24;
+pub const PROP_DPI_STAGE_2_X: u8 = 0x25;
+pub const PROP_DPI_STAGE_2_Y: u8 = 0x26;
+pub const PROP_DPI_STAGE_3_X: u8 = 0x27;
+pub const PROP_DPI_STAGE_3_Y: u8 = 0x28;
+pub const PROP_DPI_STAGE_4_X: u8 = 0x29;
+pub const PROP_DPI_STAGE_4_Y: u8 = 0x2A;
+pub const PROP_DPI_STAGE_5_X: u8 = 0x2B;
+pub const PROP_DPI_STAGE_5_Y: u8 = 0x2C;
+pub const PROP_DPI_STAGE_SNIPER_X: u8 = 0x2D;
+pub const PROP_DPI_STAGE_SNIPER_Y: u8 = 0x2E;
 pub const PROP_DPI_STAGE_COLOR_1: u8 = 0x2F;
 pub const PROP_DPI_STAGE_COLOR_2: u8 = 0x30;
 pub const PROP_DPI_STAGE_COLOR_3: u8 = 0x31;
@@ -126,23 +148,55 @@ pub const PROP_COOLER_RADIATOR_SIZE: u8 = 0x58;
 pub const PROP_BRIGHTNESS_INDICATOR_COLOR: u8 = 0x5C;
 pub const PROP_WINLOCK_ON_COLOR: u8 = 0x5D;
 pub const PROP_WINLOCK_OFF_COLOR: u8 = 0x5E;
-pub const PROP_LIGHTING_CTRL_REG: u8 = 0x5F;
 pub const PROP_ACTIVE_HW_PROFILE: u8 = 0x6E;
 pub const PROP_ESPORTS_SWITCH_POS: u8 = 0x76;
 pub const PROP_ESPORTS_BACKLIGHT_COLOR: u8 = 0x77;
 pub const PROP_MIC_MUTED: u8 = 0x8E;
 pub const PROP_MIC_LEVEL: u8 = 0x8F;
 pub const PROP_MAX_POLLRATE: u8 = 0x96;
-pub const PROP_ACTIVE_EQ_PRESET: u8 = 0xC4;
-pub const PROP_ANC_MODE: u8 = 0xCD;
-pub const PROP_RAPID_TRIGGER_ENABLED: u8 = 0xD2;
-pub const PROP_GAME_MODE_ENABLED: u8 = 0xDD;
-pub const PROP_FLASHTAP_ENABLED: u8 = 0xF5;
+pub const PROP_BUTTON_DEBOUNCE_ALGORITHM: u8 = 0xB0; // 0=BestLatency, 1=NoSlam
+pub const PROP_ACTIVE_EQ_PRESET: u8 = 0xC8; // 200
+pub const PROP_MOUSE_SENSOR_POWER_MODE: u8 = 0xC9; // 201
+pub const PROP_CORSAIR_DEVICE_ID: u8 = 0xCA; // 202 (used by iCUE LINK hubs)
+pub const PROP_ANC_MODE: u8 = 0xD1; // 209: 0=Off, 1=On, 2=Transparency
+pub const PROP_RAPID_TRIGGER_ENABLED: u8 = 0xD6; // 214
+pub const PROP_MOTION_BASED_POWER_SAVING: u8 = 0xD7; // 215
+pub const PROP_WIRELESS_POLLING_RATE: u8 = 0xDF; // 223
+pub const PROP_WIRELESS_POLLING_RATE_SUPPORT: u8 = 0xE0; // 224
+pub const PROP_GAME_MODE_ENABLED: u8 = 0xE1; // 225
+pub const PROP_MS_DYNAMIC_LIGHTING_MODE: u8 = 0xE9; // 233
+pub const PROP_FLASHTAP_ENABLED: u8 = 0xFB; // 251
+pub const PROP_FLASHTAP_MODE: u8 = 0xFC; // 252: 0=Neutral, 1=LastPriority, 2=FirstPriority
+pub const PROP_FLASHTAP_INDICATION_COLOR: u8 = 0xFD; // 253
+pub const PROP_FLASHTAP_FIRST_BUTTON: u8 = 0xFE; // 254
+pub const PROP_FLASHTAP_SECOND_BUTTON: u8 = 0xFF; // 255
 
 // 16-bit extended Bragi properties (> 0x00FF)
-pub const PROP_EXT_MOTION_SYNC: u16 = 0x010D;
-pub const PROP_EXT_RIPPLE_CONTROL: u16 = 0x010E;
-pub const PROP_EXT_ANGLE_SNAPPING: u16 = 0x011F;
+pub const PROP_EXT_GAME_MODE_FLASHTAP_ENABLED: u16 = 0x0100; // 256
+pub const PROP_EXT_GAME_MODE_FLASHTAP_MODE: u16 = 0x0101; // 257
+pub const PROP_EXT_MOTION_SYNC: u16 = 0x0113; // 275
+pub const PROP_EXT_RIPPLE_CONTROL: u16 = 0x0114; // 276
+pub const PROP_EXT_SCREEN_BRIGHTNESS: u16 = 0x0118; // 280
+pub const PROP_EXT_FROW_LOCK_ENABLED: u16 = 0x0119; // 281
+
+// Known Bragi cooling hub PIDs
+pub const PID_COMMANDER_CORE: u16 = 0x0C1C;
+pub const PID_COMMANDER_CORE_XT: u16 = 0x0C2A;
+pub const PID_COMMANDER_CORE_2: u16 = 0x0C32;
+pub const PID_ICUE_LINK_HUB: u16 = 0x0C3F;
+pub const PID_COMMANDER_DUO: u16 = 0x0C56;
+
+/// Returns `true` if `pid` is a known Bragi cooling / iCUE LINK hub.
+pub fn is_bragi_cooling_hub_pid(pid: u16) -> bool {
+    matches!(
+        pid,
+        PID_COMMANDER_CORE
+            | PID_COMMANDER_CORE_XT
+            | PID_COMMANDER_CORE_2
+            | PID_ICUE_LINK_HUB
+            | PID_COMMANDER_DUO
+    )
+}
 
 // Modes
 pub const MODE_HARDWARE: u16 = 0x01;

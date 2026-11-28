@@ -374,12 +374,7 @@ function unifiedCoolingCard(fans, sp) {
 }
 
 function swCurvePointsHtml(curve, fanKey, subIdx) {
-  return arr(curve).map((pt, i) => `
-    <div class="curve-pt">
-      <span>P${i + 1}</span>
-      <input type="number" min="20" max="100" value="${num(pt.temp_c)}" data-change="sw-curve-pt" data-key="${esc(fanKey)}" data-sub="${subIdx}" data-pt="${i}" data-field="temp_c" aria-label="Point ${i + 1} : température °C" />
-      <input type="number" min="0" max="100" value="${num(pt.duty_pct)}" data-change="sw-curve-pt" data-key="${esc(fanKey)}" data-sub="${subIdx}" data-pt="${i}" data-field="duty_pct" aria-label="Point ${i + 1} : vitesse %" />
-    </div>`).join("");
+  return curvePointsHtmlWith(curve, "sw-curve-pt", { key: fanKey, sub: subIdx });
 }
 
 function missingPawnIoCard(sp) {
@@ -489,13 +484,20 @@ function viewCooling() {
     ${ex ? missingPawnIoCard(sp) : advancedHint("Courbes 8 points, Mix CPU + GPU, calibration et contrôle direct des ventilateurs sont en mode Expert.")}`;
 }
 
-function curvePointsHtml(ch, cdId) {
-  return arr(ch.curve).map((pt, i) => `
+function curvePointsHtmlWith(curve, changeAct, attrs) {
+  const extra = Object.entries(attrs)
+    .map(([k, v]) => `data-${esc(k)}="${esc(String(v))}"`)
+    .join(" ");
+  return arr(curve).map((pt, i) => `
     <div class="curve-pt">
       <span>P${i + 1}</span>
-      <input type="number" min="20" max="100" value="${num(pt.temp_c)}" data-change="curve-pt" data-device="${esc(cdId)}" data-pt="${i}" data-field="temp_c" aria-label="Point ${i + 1} : température °C" />
-      <input type="number" min="0" max="100" value="${num(pt.duty_pct)}" data-change="curve-pt" data-device="${esc(cdId)}" data-pt="${i}" data-field="duty_pct" aria-label="Point ${i + 1} : vitesse %" />
+      <input type="number" min="20" max="100" value="${num(pt.temp_c)}" data-change="${changeAct}" ${extra} data-pt="${i}" data-field="temp_c" aria-label="Point ${i + 1} : température °C" />
+      <input type="number" min="0" max="100" value="${num(pt.duty_pct)}" data-change="${changeAct}" ${extra} data-pt="${i}" data-field="duty_pct" aria-label="Point ${i + 1} : vitesse %" />
     </div>`).join("");
+}
+
+function curvePointsHtml(ch, cdId) {
+  return curvePointsHtmlWith(ch.curve, "curve-pt", { device: cdId });
 }
 
 function mountCurveSvg({ svgId, ptsId, curve, minDuty, accent, secondaryCurve = null, gradId = "cg", floorLabel = null, onPointChange, onCommit = null }) {

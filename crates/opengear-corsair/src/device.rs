@@ -39,9 +39,17 @@ pub struct CorsairMouseCaps {
     pub active_stage: u8,
     pub current_dpi_x: Option<u16>,
     pub current_dpi_y: Option<u16>,
+    pub independent_xy: bool,
     pub lift_height: Option<u8>,
     pub motion_sync: Option<bool>,
+    pub ripple_control: Option<bool>,
     pub angle_snapping: Option<bool>,
+    pub power_saving_enabled: Option<bool>,
+    pub motion_power_saving: Option<bool>,
+    pub sensor_power_mode: Option<u8>,
+    pub button_debounce_algo: Option<u8>,
+    pub wireless_pollrate: Option<PollingRate>,
+    pub wireless_pollrate_support: Option<u32>,
     pub auto_sleep_enabled: Option<bool>,
     pub auto_sleep_min: Option<u16>,
 }
@@ -51,6 +59,7 @@ pub struct CorsairHeadsetCaps {
     pub sidetone_muted: Option<bool>,
     pub sidetone_pct: Option<u8>,
     pub mic_muted: Option<bool>,
+    pub mic_level_pct: Option<u8>,
     pub active_eq_preset: Option<u8>,
     pub anc_mode: Option<u8>,
 }
@@ -60,6 +69,7 @@ pub struct CorsairCoolerCaps {
     pub product_line_id: Option<u32>,
     pub pump_version_id: Option<u32>,
     pub radiator_size: Option<u32>,
+    pub corsair_device_id: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +92,7 @@ pub struct CorsairDeviceInfo {
     pub out_report_len: usize,
     pub in_report_len: usize,
     pub lighting_endpoint: LightingEndpoint,
+    pub generic_led_count: usize,
     pub battery_pct: Option<u8>,
     pub battery_status: Option<u8>,
     // Keyboard Bragi v2 properties
@@ -89,6 +100,8 @@ pub struct CorsairDeviceInfo {
     pub winlock_shortcuts_mask: Option<u8>,
     pub debounce_enabled: Option<bool>,
     pub debounce_timeout_ms: Option<u8>,
+    pub release_debounce_enabled: Option<bool>,
+    pub release_debounce_timeout_ms: Option<u8>,
     pub esports_switch_on: Option<bool>,
     pub active_hw_profile: Option<u8>,
     pub storage_total_kb: Option<u32>,
@@ -96,9 +109,16 @@ pub struct CorsairDeviceInfo {
     pub flashtap_supported: bool,
     /// Current FlashTap (hardware SOCD) state, when the firmware exposes it as a 0/1 switch.
     pub flashtap_enabled: Option<bool>,
+    /// FlashTap priority mode (`0=Neutral`, `1=LastPriority`, `2=FirstPriority`).
+    pub flashtap_mode: Option<u8>,
     /// Raw answer to the FlashTap property probe (value or error), for diagnostics.
     pub flashtap_probe: String,
     pub rapid_trigger_supported: bool,
+    pub rapid_trigger_enabled: Option<bool>,
+    pub game_mode_enabled: Option<bool>,
+    pub frow_lock_enabled: Option<bool>,
+    pub ms_dynamic_lighting: Option<u8>,
+    pub screen_brightness_pct: Option<u8>,
     // Onboard Flash HWP profiles decoded from Bragi filesystem (0x000F -> 0xF11E -> 0x6C69)
     pub hwp_profiles: Vec<crate::hwp::HwpProfileInfo>,
     // Mouse / Headset / Cooler capabilities
@@ -110,11 +130,12 @@ pub struct CorsairDeviceInfo {
 /// Universal Corsair Bragi v2 device driver — automatically discovers & adapts to
 /// keyboards, mice, headsets, wireless SLIPSTREAM subdevices, and coolers/hubs.
 pub struct CorsairDevice {
-    transport: BragiTransport,
+    pub(crate) transport: BragiTransport,
     pub info: CorsairDeviceInfo,
     lighting_handle_open: bool,
     last_keepalive: Instant,
     restore_hw_on_drop: bool,
+    pub(crate) cooling_state: Option<crate::bragi_cooling::BragiCoolingState>,
 }
 
 impl CorsairDevice {
@@ -240,6 +261,14 @@ impl CorsairDevice {
             .get_property(PROP_PRESS_DEBOUNCE_TIMEOUT)
             .ok()
             .map(|v| v as u8);
+        let release_debounce_enabled = transport
+            .get_property(PROP_RELEASE_DEBOUNCE_ENABLED)
+            .ok()
+            .map(|v| v != 0);
+        let release_debounce_timeout_ms = transport
+            .get_property(PROP_RELEASE_DEBOUNCE_TIMEOUT)
+            .ok()
+            .map(|v| v as u8);
         let esports_switch_on = transport
             .get_property(PROP_ESPORTS_SWITCH_POS)
             .ok()
@@ -256,7 +285,7 @@ impl CorsairDevice {
             .get_property(PROP_FREE_STORAGE_SIZE)
             .ok()
             .map(|v| v / 1024);
-        // Only treat 0xF5 as FlashTap if it really behaves like an on/off switch.
+        // Only treat 0xFB as FlashTap if it really behaves like an on/off switch.
         let flashtap_raw = transport.get_property(PROP_FLASHTAP_ENABLED);
         let flashtap_probe = match &flashtap_raw {
             Ok(v) => format!("0x{v:X}"),
@@ -268,7 +297,36 @@ impl CorsairDevice {
         );
         let flashtap_enabled = flashtap_raw.ok().and_then(flashtap_state_from_raw);
         let flashtap_supported = flashtap_enabled.is_some();
-        let rapid_trigger_supported = transport.get_property(PROP_RAPID_TRIGGER_ENABLED).is_ok();
+        let flashtap_mode = if flashtap_supported {
+            transport
+                .get_property(PROP_FLASHTAP_MODE)
+                .ok()
+                .filter(|&v| v <= 2)
+                .map(|v| v as u8)
+        } else {
+            None
+        };
+        let rapid_trigger_enabled = transport
+            .get_property(PROP_RAPID_TRIGGER_ENABLED)
+            .ok()
+            .and_then(flashtap_state_from_raw);
+        let rapid_trigger_supported = rapid_trigger_enabled.is_some();
+        let game_mode_enabled = transport
+            .get_property(PROP_GAME_MODE_ENABLED)
+            .ok()
+            .and_then(flashtap_state_from_raw);
+        let frow_lock_enabled = transport
+            .get_property_ext(PROP_EXT_FROW_LOCK_ENABLED)
+            .ok()
+            .and_then(flashtap_state_from_raw);
+        let ms_dynamic_lighting = transport
+            .get_property(PROP_MS_DYNAMIC_LIGHTING_MODE)
+            .ok()
+            .map(|v| v as u8);
+        let screen_brightness_pct = transport
+            .get_property_ext(PROP_EXT_SCREEN_BRIGHTNESS)
+            .ok()
+            .map(|v| (v.min(1000) / 10) as u8);
 
         // Mouse probes
         let mouse = if let Ok(s1) = transport.get_property(PROP_DPI_STAGE_1) {
@@ -290,18 +348,49 @@ impl CorsairDevice {
                 .get_property(PROP_DPI_CURRENT_Y)
                 .ok()
                 .map(|v| v as u16);
+            let independent_xy = transport.get_property(PROP_DPI_STAGE_1_X).is_ok()
+                && transport.get_property(PROP_DPI_STAGE_1_Y).is_ok();
             let lift_height = transport
                 .get_property(PROP_LIFT_HEIGHT)
                 .ok()
+                .filter(|&v| (1..=7).contains(&v))
                 .map(|v| v as u8);
             let motion_sync = transport
                 .get_property_ext(PROP_EXT_MOTION_SYNC)
                 .ok()
                 .map(|v| v != 0);
-            let angle_snapping = transport
-                .get_property_ext(PROP_EXT_ANGLE_SNAPPING)
+            let ripple_control = transport
+                .get_property_ext(PROP_EXT_RIPPLE_CONTROL)
                 .ok()
                 .map(|v| v != 0);
+            let angle_snapping = transport
+                .get_property(PROP_ANGLE_SNAPPING_ENABLED)
+                .ok()
+                .map(|v| v != 0);
+            let power_saving_enabled = transport
+                .get_property(PROP_POWER_SAVING_ENABLED)
+                .ok()
+                .map(|v| v != 0);
+            let motion_power_saving = transport
+                .get_property(PROP_MOTION_BASED_POWER_SAVING)
+                .ok()
+                .map(|v| v != 0);
+            let sensor_power_mode = transport
+                .get_property(PROP_MOUSE_SENSOR_POWER_MODE)
+                .ok()
+                .map(|v| v as u8);
+            let button_debounce_algo = transport
+                .get_property(PROP_BUTTON_DEBOUNCE_ALGORITHM)
+                .ok()
+                .filter(|&v| v <= 1)
+                .map(|v| v as u8);
+            let wireless_pollrate = transport
+                .get_property(PROP_WIRELESS_POLLING_RATE)
+                .ok()
+                .and_then(pollrate_from_wire);
+            let wireless_pollrate_support = transport
+                .get_property(PROP_WIRELESS_POLLING_RATE_SUPPORT)
+                .ok();
             let auto_sleep_enabled = transport
                 .get_property(PROP_AUTO_SLEEP_ENABLED)
                 .ok()
@@ -316,9 +405,17 @@ impl CorsairDevice {
                 active_stage,
                 current_dpi_x,
                 current_dpi_y,
+                independent_xy,
                 lift_height,
                 motion_sync,
+                ripple_control,
                 angle_snapping,
+                power_saving_enabled,
+                motion_power_saving,
+                sensor_power_mode,
+                button_debounce_algo,
+                wireless_pollrate,
+                wireless_pollrate_support,
                 auto_sleep_enabled,
                 auto_sleep_min,
             })
@@ -329,16 +426,25 @@ impl CorsairDevice {
         // Headset probes
         let sidetone_lvl = transport.get_property(PROP_SIDETONE_LEVEL).ok();
         let sidetone_mut = transport.get_property(PROP_SIDETONE_MUTED).ok();
-        let headset = if sidetone_lvl.is_some() || sidetone_mut.is_some() {
+        let mic_mut = transport.get_property(PROP_MIC_MUTED).ok();
+        let anc_raw = transport.get_property(PROP_ANC_MODE).ok();
+        let eq_raw = transport.get_property(PROP_ACTIVE_EQ_PRESET).ok();
+        let headset = if sidetone_lvl.is_some()
+            || sidetone_mut.is_some()
+            || mic_mut.is_some()
+            || anc_raw.is_some()
+            || eq_raw.is_some()
+        {
             Some(CorsairHeadsetCaps {
                 sidetone_muted: sidetone_mut.map(|v| v != 0),
                 sidetone_pct: sidetone_lvl.map(|v| ((v.min(1000)) / 10) as u8),
-                mic_muted: transport.get_property(PROP_MIC_MUTED).ok().map(|v| v != 0),
-                active_eq_preset: transport
-                    .get_property(PROP_ACTIVE_EQ_PRESET)
+                mic_muted: mic_mut.map(|v| v != 0),
+                mic_level_pct: transport
+                    .get_property(PROP_MIC_LEVEL)
                     .ok()
-                    .map(|v| v as u8),
-                anc_mode: transport.get_property(PROP_ANC_MODE).ok().map(|v| v as u8),
+                    .map(|v| ((v.min(1000)) / 10) as u8),
+                active_eq_preset: eq_raw.map(|v| v as u8),
+                anc_mode: anc_raw.filter(|&v| v <= 2).map(|v| v as u8),
             })
         } else {
             None
@@ -347,17 +453,20 @@ impl CorsairDevice {
         // Cooler / Hub probes
         let cooler_rad = transport.get_property(PROP_COOLER_RADIATOR_SIZE).ok();
         let cooler_pump = transport.get_property(PROP_COOLER_PUMP_VERSION).ok();
-        let cooler = if cooler_rad.is_some() || cooler_pump.is_some() {
-            Some(CorsairCoolerCaps {
-                product_line_id: transport.get_property(PROP_COOLER_PRODUCT_LINE).ok(),
-                pump_version_id: cooler_pump,
-                radiator_size: cooler_rad,
-            })
-        } else {
-            None
-        };
+        let corsair_device_id = transport.get_property(PROP_CORSAIR_DEVICE_ID).ok();
+        let cooler =
+            if cooler_rad.is_some() || cooler_pump.is_some() || is_bragi_cooling_hub_pid(pid) {
+                Some(CorsairCoolerCaps {
+                    product_line_id: transport.get_property(PROP_COOLER_PRODUCT_LINE).ok(),
+                    pump_version_id: cooler_pump,
+                    radiator_size: cooler_rad,
+                    corsair_device_id,
+                })
+            } else {
+                None
+            };
 
-        // Classify device type purely from probed hardware capabilities (universal, zero hardcoded PIDs!)
+        // Classify device type from probed hardware capabilities (with known Bragi hub PIDs)
         let lower_name = transport.product_name.to_ascii_lowercase();
         let kind = if mouse.is_some() || lower_name.contains("mouse") {
             CorsairDeviceKind::Mouse
@@ -368,6 +477,7 @@ impl CorsairDevice {
         {
             CorsairDeviceKind::Headset
         } else if cooler.is_some()
+            || is_bragi_cooling_hub_pid(pid)
             || lower_name.contains("commander")
             || lower_name.contains("icue link")
             || lower_name.contains("capellix")
@@ -385,6 +495,13 @@ impl CorsairDevice {
             CorsairDeviceKind::Keyboard
         } else {
             CorsairDeviceKind::Generic
+        };
+
+        let (lighting_endpoint, generic_led_count) = match kind {
+            CorsairDeviceKind::CoolerHub => (LightingEndpoint::Triplets0x22, 34),
+            CorsairDeviceKind::Mouse => (LightingEndpoint::Planar0x01, 4),
+            CorsairDeviceKind::Headset => (LightingEndpoint::Planar0x01, 2),
+            _ => (LightingEndpoint::Planar0x01, 0),
         };
 
         let display_name = if subdevice_id > 0 {
@@ -428,21 +545,30 @@ impl CorsairDevice {
             brightness_is_coarse,
             out_report_len: transport.out_report_len(),
             in_report_len: transport.in_report_len(),
-            lighting_endpoint: LightingEndpoint::Planar0x01,
+            lighting_endpoint,
+            generic_led_count,
             battery_pct,
             battery_status,
             hw_winlock,
             winlock_shortcuts_mask,
             debounce_enabled,
             debounce_timeout_ms,
+            release_debounce_enabled,
+            release_debounce_timeout_ms,
             esports_switch_on,
             active_hw_profile,
             storage_total_kb,
             storage_free_kb,
             flashtap_supported,
             flashtap_enabled,
+            flashtap_mode,
             flashtap_probe,
             rapid_trigger_supported,
+            rapid_trigger_enabled,
+            game_mode_enabled,
+            frow_lock_enabled,
+            ms_dynamic_lighting,
+            screen_brightness_pct,
             hwp_profiles: Vec::new(),
             mouse,
             headset,
@@ -459,12 +585,22 @@ impl CorsairDevice {
             info.firmware_version
         );
 
+        let cooling_state = if info.kind == CorsairDeviceKind::CoolerHub {
+            Some(crate::bragi_cooling::BragiCoolingState::probe(
+                &mut transport,
+                info.pid,
+            ))
+        } else {
+            None
+        };
+
         let mut dev = Self {
             transport,
             info,
             lighting_handle_open: false,
             last_keepalive: Instant::now(),
             restore_hw_on_drop: true,
+            cooling_state,
         };
         if dev.info.kind == CorsairDeviceKind::Keyboard && dev.info.storage_total_kb.is_some() {
             let _ = dev.reload_hwp_profiles();
@@ -546,7 +682,6 @@ impl CorsairDevice {
         self.info.mode = mode;
 
         if mode == OperatingMode::Software {
-            let _ = self.transport.get_property(PROP_LIGHTING_CTRL_REG);
             self.ensure_lighting_handle()?;
             if self.info.hw_brightness_raw == Some(0) {
                 let _ = self.set_hw_brightness_pct(100);
@@ -688,6 +823,77 @@ impl CorsairDevice {
         Ok(())
     }
 
+    /// Set FlashTap priority mode (`0=Neutral`, `1=LastPriority`, `2=FirstPriority`).
+    pub fn set_flashtap_mode(&mut self, mode: u8) -> Result<(), BragiError> {
+        let clamped = mode.min(2);
+        self.transport
+            .set_property(PROP_FLASHTAP_MODE, clamped as u16)?;
+        self.info.flashtap_mode = Some(clamped);
+        Ok(())
+    }
+
+    pub fn set_rapid_trigger(&mut self, enabled: bool) -> Result<(), BragiError> {
+        self.transport
+            .set_property(PROP_RAPID_TRIGGER_ENABLED, u16::from(enabled))?;
+        self.info.rapid_trigger_enabled = Some(enabled);
+        Ok(())
+    }
+
+    pub fn set_game_mode(&mut self, enabled: bool) -> Result<(), BragiError> {
+        self.transport
+            .set_property(PROP_GAME_MODE_ENABLED, u16::from(enabled))?;
+        self.info.game_mode_enabled = Some(enabled);
+        Ok(())
+    }
+
+    pub fn set_frow_lock(&mut self, enabled: bool) -> Result<(), BragiError> {
+        self.transport
+            .set_property_ext(PROP_EXT_FROW_LOCK_ENABLED, u32::from(enabled))?;
+        self.info.frow_lock_enabled = Some(enabled);
+        Ok(())
+    }
+
+    pub fn set_ms_dynamic_lighting(&mut self, mode: u8) -> Result<(), BragiError> {
+        self.transport
+            .set_property(PROP_MS_DYNAMIC_LIGHTING_MODE, mode as u16)?;
+        self.info.ms_dynamic_lighting = Some(mode);
+        Ok(())
+    }
+
+    pub fn set_screen_brightness_pct(&mut self, pct: u8) -> Result<(), BragiError> {
+        let clamped = pct.min(100);
+        self.transport
+            .set_property_ext(PROP_EXT_SCREEN_BRIGHTNESS, (clamped as u32) * 10)?;
+        self.info.screen_brightness_pct = Some(clamped);
+        Ok(())
+    }
+
+    pub fn set_release_debounce(
+        &mut self,
+        enabled: bool,
+        timeout_ms: u8,
+    ) -> Result<(), BragiError> {
+        self.transport
+            .set_property(PROP_RELEASE_DEBOUNCE_ENABLED, u16::from(enabled))?;
+        if enabled {
+            self.transport
+                .set_property(PROP_RELEASE_DEBOUNCE_TIMEOUT, timeout_ms as u16)?;
+        }
+        self.info.release_debounce_enabled = Some(enabled);
+        self.info.release_debounce_timeout_ms = Some(timeout_ms);
+        Ok(())
+    }
+
+    /// Refresh live battery level and charging status from the device.
+    pub fn refresh_battery(&mut self) {
+        if let Ok(v) = self.transport.get_property(PROP_BATTERY_LEVEL) {
+            self.info.battery_pct = Some(((v.min(1000)) / 10) as u8);
+        }
+        if let Ok(s) = self.transport.get_property(PROP_BATTERY_STATUS) {
+            self.info.battery_status = Some(s as u8);
+        }
+    }
+
     pub fn set_winlock_shortcuts(&mut self, mask: u8) -> Result<(), BragiError> {
         self.transport
             .set_property(PROP_WINLOCK_DISABLED_SHORTCUTS, mask as u16)?;
@@ -821,11 +1027,136 @@ impl CorsairDevice {
         Ok(())
     }
 
+    pub fn set_mouse_dpi_stage_xy(
+        &mut self,
+        stage_idx: u8,
+        x: u16,
+        y: u16,
+    ) -> Result<(), BragiError> {
+        let cx = x.clamp(100, 30000);
+        let cy = y.clamp(100, 30000);
+        let indep = self.info.mouse.as_ref().is_some_and(|m| m.independent_xy);
+        if indep && cx != cy {
+            let (px, py) = match stage_idx {
+                0 => (PROP_DPI_STAGE_1_X, PROP_DPI_STAGE_1_Y),
+                1 => (PROP_DPI_STAGE_2_X, PROP_DPI_STAGE_2_Y),
+                2 => (PROP_DPI_STAGE_3_X, PROP_DPI_STAGE_3_Y),
+                3 => (PROP_DPI_STAGE_4_X, PROP_DPI_STAGE_4_Y),
+                4 => (PROP_DPI_STAGE_5_X, PROP_DPI_STAGE_5_Y),
+                _ => (PROP_DPI_STAGE_SNIPER_X, PROP_DPI_STAGE_SNIPER_Y),
+            };
+            self.transport.set_property(px, cx)?;
+            self.transport.set_property(py, cy)?;
+            if let Some(m) = self.info.mouse.as_mut() {
+                if (stage_idx as usize) < 5 {
+                    m.dpi_stages[stage_idx as usize] = cx;
+                } else {
+                    m.sniper_dpi = Some(cx);
+                }
+                if m.active_stage == stage_idx {
+                    m.current_dpi_x = Some(cx);
+                    m.current_dpi_y = Some(cy);
+                }
+            }
+            return Ok(());
+        }
+        self.set_mouse_dpi_stage(stage_idx, cx)
+    }
+
     pub fn set_mouse_lift_height(&mut self, level: u8) -> Result<(), BragiError> {
+        let clamped = level.clamp(1, 7);
         self.transport
-            .set_property(PROP_LIFT_HEIGHT, level as u16)?;
+            .set_property(PROP_LIFT_HEIGHT, clamped as u16)?;
         if let Some(m) = self.info.mouse.as_mut() {
-            m.lift_height = Some(level);
+            m.lift_height = Some(clamped);
+        }
+        Ok(())
+    }
+
+    pub fn set_mouse_angle_snapping(&mut self, enabled: bool) -> Result<(), BragiError> {
+        self.transport
+            .set_property(PROP_ANGLE_SNAPPING_ENABLED, u16::from(enabled))?;
+        if let Some(m) = self.info.mouse.as_mut() {
+            m.angle_snapping = Some(enabled);
+        }
+        Ok(())
+    }
+
+    pub fn set_mouse_motion_sync(&mut self, enabled: bool) -> Result<(), BragiError> {
+        self.transport
+            .set_property_ext(PROP_EXT_MOTION_SYNC, u32::from(enabled))?;
+        if let Some(m) = self.info.mouse.as_mut() {
+            m.motion_sync = Some(enabled);
+        }
+        Ok(())
+    }
+
+    pub fn set_mouse_ripple_control(&mut self, enabled: bool) -> Result<(), BragiError> {
+        self.transport
+            .set_property_ext(PROP_EXT_RIPPLE_CONTROL, u32::from(enabled))?;
+        if let Some(m) = self.info.mouse.as_mut() {
+            m.ripple_control = Some(enabled);
+        }
+        Ok(())
+    }
+
+    pub fn set_mouse_power_saving(&mut self, enabled: bool) -> Result<(), BragiError> {
+        self.transport
+            .set_property(PROP_POWER_SAVING_ENABLED, u16::from(enabled))?;
+        if let Some(m) = self.info.mouse.as_mut() {
+            m.power_saving_enabled = Some(enabled);
+        }
+        Ok(())
+    }
+
+    pub fn set_mouse_motion_power_saving(&mut self, enabled: bool) -> Result<(), BragiError> {
+        self.transport
+            .set_property(PROP_MOTION_BASED_POWER_SAVING, u16::from(enabled))?;
+        if let Some(m) = self.info.mouse.as_mut() {
+            m.motion_power_saving = Some(enabled);
+        }
+        Ok(())
+    }
+
+    pub fn set_mouse_auto_sleep(&mut self, enabled: bool, minutes: u16) -> Result<(), BragiError> {
+        let clamped_min = minutes.clamp(1, 60);
+        self.transport
+            .set_property(PROP_AUTO_SLEEP_ENABLED, u16::from(enabled))?;
+        if enabled {
+            self.transport
+                .set_property_u32(PROP_AUTO_SLEEP_TIMEOUT, u32::from(clamped_min) * 60_000)?;
+        }
+        if let Some(m) = self.info.mouse.as_mut() {
+            m.auto_sleep_enabled = Some(enabled);
+            m.auto_sleep_min = Some(clamped_min);
+        }
+        Ok(())
+    }
+
+    pub fn set_mouse_sensor_power_mode(&mut self, mode: u8) -> Result<(), BragiError> {
+        self.transport
+            .set_property(PROP_MOUSE_SENSOR_POWER_MODE, mode as u16)?;
+        if let Some(m) = self.info.mouse.as_mut() {
+            m.sensor_power_mode = Some(mode);
+        }
+        Ok(())
+    }
+
+    pub fn set_mouse_debounce_algo(&mut self, algo: u8) -> Result<(), BragiError> {
+        let clamped = algo.min(1);
+        self.transport
+            .set_property(PROP_BUTTON_DEBOUNCE_ALGORITHM, clamped as u16)?;
+        if let Some(m) = self.info.mouse.as_mut() {
+            m.button_debounce_algo = Some(clamped);
+        }
+        Ok(())
+    }
+
+    pub fn set_mouse_wireless_pollrate(&mut self, rate: PollingRate) -> Result<(), BragiError> {
+        self.transport
+            .set_property(PROP_WIRELESS_POLLING_RATE, pollrate_to_wire(rate))?;
+        if let Some(m) = self.info.mouse.as_mut() {
+            m.wireless_pollrate = Some(rate);
         }
         Ok(())
     }
@@ -845,10 +1176,51 @@ impl CorsairDevice {
         Ok(())
     }
 
+    pub fn set_headset_mic_muted(&mut self, muted: bool) -> Result<(), BragiError> {
+        self.transport
+            .set_property(PROP_MIC_MUTED, u16::from(muted))?;
+        if let Some(h) = self.info.headset.as_mut() {
+            h.mic_muted = Some(muted);
+        }
+        Ok(())
+    }
+
+    pub fn set_headset_mic_level(&mut self, pct: u8) -> Result<(), BragiError> {
+        let clamped = pct.min(100);
+        self.transport
+            .set_property(PROP_MIC_LEVEL, (clamped as u16) * 10)?;
+        if let Some(h) = self.info.headset.as_mut() {
+            h.mic_level_pct = Some(clamped);
+        }
+        Ok(())
+    }
+
+    pub fn set_headset_anc_mode(&mut self, mode: u8) -> Result<(), BragiError> {
+        let clamped = mode.min(2);
+        self.transport.set_property(PROP_ANC_MODE, clamped as u16)?;
+        if let Some(h) = self.info.headset.as_mut() {
+            h.anc_mode = Some(clamped);
+        }
+        Ok(())
+    }
+
+    pub fn set_headset_eq_preset(&mut self, preset: u8) -> Result<(), BragiError> {
+        let clamped = preset.min(4);
+        self.transport
+            .set_property(PROP_ACTIVE_EQ_PRESET, clamped as u16)?;
+        if let Some(h) = self.info.headset.as_mut() {
+            h.active_eq_preset = Some(clamped);
+        }
+        Ok(())
+    }
+
     pub fn tick_keepalive(&mut self) {
-        if self.info.mode == OperatingMode::Software
-            && self.last_keepalive.elapsed() >= Duration::from_secs(45)
-        {
+        let interval = if self.info.kind == CorsairDeviceKind::CoolerHub {
+            Duration::from_secs(25)
+        } else {
+            Duration::from_secs(45)
+        };
+        if self.info.mode == OperatingMode::Software && self.last_keepalive.elapsed() >= interval {
             if let Err(e) = self.transport.send_keepalive() {
                 warn!("Keepalive Bragi échoué: {e}");
             }
@@ -941,19 +1313,25 @@ impl CorsairDevice {
             lighting_handle_open: false,
             last_keepalive: Instant::now(),
             restore_hw_on_drop: false,
+            cooling_state: None,
         }
     }
 }
 
 impl Drop for CorsairDevice {
     fn drop(&mut self) {
+        if let Some(ref mut cs) = self.cooling_state
+            && cs.overridden
+        {
+            let _ = cs.restore_firmware_control(&mut self.transport);
+        }
         if self.restore_hw_on_drop && self.info.mode == OperatingMode::Software {
             let _ = self.set_mode(OperatingMode::Hardware);
         }
     }
 }
 
-/// FlashTap state from the raw `0xF5` property: only 0 / 1 are accepted as a valid switch.
+/// FlashTap state from the raw `0xFB` property: only 0 / 1 are accepted as a valid switch.
 pub(crate) fn flashtap_state_from_raw(raw: u32) -> Option<bool> {
     match raw {
         0 => Some(false),

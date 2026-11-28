@@ -64,8 +64,16 @@ pub(crate) fn restore_cooling_devices(
         .collect()
 }
 
-/// Drivers that may own one of `ids` (a device id starts with `<driver name>:`), respecting the
-/// user's experimental-driver opt-in.
+/// Whether `driver_name` owns `device_id`. Matches `<driver>:<rest>` (standard) as well as legacy
+/// `<driver>_<rest>` ids used by Corsair Commander and NZXT USB hubs.
+pub(crate) fn driver_owns_id(driver_name: &str, device_id: &str) -> bool {
+    device_id.split(':').next() == Some(driver_name)
+        || device_id
+            .strip_prefix(driver_name)
+            .is_some_and(|rest| rest.starts_with('_'))
+}
+
+/// Drivers that may own one of `ids`, respecting the user's experimental-driver opt-in.
 pub(crate) fn drivers_for_ids<'a>(
     drivers: &'a [Box<dyn Driver>],
     enabled_experimental: &std::collections::BTreeSet<String>,
@@ -74,7 +82,7 @@ pub(crate) fn drivers_for_ids<'a>(
     drivers
         .iter()
         .filter(|d| !d.experimental() || enabled_experimental.contains(d.name()))
-        .filter(|d| ids.iter().any(|id| id.split(':').next() == Some(d.name())))
+        .filter(|d| ids.iter().any(|id| driver_owns_id(d.name(), id)))
         .map(|d| d.as_ref())
         .collect()
 }
@@ -122,10 +130,25 @@ pub fn write_marker(marker: &FanOverrideMarker) {
         return;
     };
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, json).is_ok()
-        && let Err(e) = std::fs::rename(&tmp, &path)
-    {
+    if let Err(e) = std::fs::write(&tmp, json) {
+        error!("Marqueur ventilateurs non écrit ({}) : {e}", tmp.display());
+        return;
+    }
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match std::fs::rename(&tmp, &path) {
+            Ok(()) => return,
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+    }
+    if let Some(e) = last_err {
         error!("Marqueur ventilateurs non écrit ({}) : {e}", path.display());
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -218,6 +241,45 @@ fn restore_marker_via_drivers(
     )
 }
 
+/// Split stale-marker recovery by privilege level: non-admin sessions still restore USB/GPU
+/// `cooling_devices` while keeping privileged WMI/SuperIO entries for the next elevated run.
+pub(crate) fn recover_marker_with<F, C>(
+    marker: &FanOverrideMarker,
+    elevated: bool,
+    apply_priv: F,
+    restore_cooling: C,
+) -> (Vec<String>, Option<FanOverrideMarker>)
+where
+    F: FnOnce(&FanOverrideMarker) -> (Vec<String>, Option<FanOverrideMarker>),
+    C: FnOnce(&[String]) -> Vec<CoolingRestore>,
+{
+    if elevated {
+        return apply_priv(marker);
+    }
+    let mut logs = Vec::new();
+    let mut remaining_cooling = Vec::new();
+    if !marker.cooling_devices.is_empty() {
+        for (id, res) in restore_cooling(&marker.cooling_devices) {
+            match res {
+                Ok(()) => logs.push(format!("Ventilateurs de {id} rendus au firmware")),
+                Err(e) => {
+                    logs.push(format!(
+                        "Ventilateurs de {id} : restauration différée : {e}"
+                    ));
+                    remaining_cooling.push(id);
+                }
+            }
+        }
+    }
+    let rem = FanOverrideMarker {
+        pid: marker.pid,
+        wmi_restore: marker.wmi_restore.clone(),
+        superio_restore: marker.superio_restore.clone(),
+        cooling_devices: remaining_cooling,
+    };
+    (logs, (!rem.is_empty()).then_some(rem))
+}
+
 /// Startup recovery: a marker left by a previous (dead) session is applied, then updated or removed.
 /// Call only once the single-instance lock is held, so the owner cannot still be running.
 pub fn recover_stale_marker() {
@@ -227,15 +289,22 @@ pub fn recover_stale_marker() {
     if marker.pid == std::process::id() {
         return;
     }
-    if !opengear_platform::is_elevated() {
-        // WMI / SuperIO writes need admin: keep the marker for the next elevated launch.
+    let elevated = opengear_platform::is_elevated();
+    if elevated {
         warn!(
-            "Ventilateurs laissés en mode manuel par une session précédente : relance OpenGear en administrateur pour les rendre au BIOS."
+            "Ventilateurs laissés en mode manuel par une session précédente — restauration BIOS."
         );
-        return;
+    } else if !marker.wmi_restore.is_empty() || !marker.superio_restore.is_empty() {
+        warn!(
+            "Ventilateurs carte mère laissés en mode manuel par une session précédente : relance OpenGear en administrateur pour les rendre au BIOS."
+        );
     }
-    warn!("Ventilateurs laissés en mode manuel par une session précédente — restauration BIOS.");
-    let (logs, remaining) = restore_marker_via_drivers(&marker);
+    let (logs, remaining) = recover_marker_with(
+        &marker,
+        elevated,
+        restore_marker_via_drivers,
+        rediscover_and_restore,
+    );
     for line in logs {
         info!("{line}");
     }
@@ -501,23 +570,63 @@ mod tests {
     fn only_drivers_owning_a_listed_id_are_probed() {
         let drivers: Vec<Box<dyn Driver>> = vec![
             Box::new(NamedDriver("corsair", false)),
+            Box::new(NamedDriver("nzxt", false)),
             Box::new(NamedDriver("hp_omen", false)),
             Box::new(NamedDriver("razer", true)),
         ];
         let ids = vec![
             "hp_omen:keyboard".to_string(),
+            "corsair_cpro_0C10_SERIAL".to_string(),
+            "nzxt_170E_SERIAL".to_string(),
             "razer:1532:0001".to_string(),
         ];
         let mut enabled = std::collections::BTreeSet::new();
         let names = |v: Vec<&dyn Driver>| v.iter().map(|d| d.name()).collect::<Vec<_>>();
         assert_eq!(
             names(drivers_for_ids(&drivers, &enabled, &ids)),
-            ["hp_omen"]
+            ["corsair", "nzxt", "hp_omen"]
         );
         enabled.insert("razer".to_string());
         assert_eq!(
             names(drivers_for_ids(&drivers, &enabled, &ids)),
-            ["hp_omen", "razer"]
+            ["corsair", "nzxt", "hp_omen", "razer"]
         );
+    }
+
+    #[test]
+    fn non_elevated_recovery_still_restores_cooling_devices_and_keeps_wmi_superio() {
+        use opengear_core::cooling::FanHeaderKind;
+        let marker = FanOverrideMarker {
+            pid: 77,
+            wmi_restore: vec![FanChannelConfig::default_for(FanHeaderKind::CpuFan)],
+            superio_restore: vec![SuperIoSavedState {
+                index: 0,
+                mode: 0x40,
+                cmd: 128,
+                extra: 0,
+            }],
+            cooling_devices: vec!["corsair_cpro_0C10_1".into(), "hp_omen:keyboard".into()],
+        };
+        let (logs, rem) = recover_marker_with(
+            &marker,
+            false,
+            |_| panic!("privileged path must not run without elevation"),
+            |ids| {
+                ids.iter()
+                    .map(|id| {
+                        if id == "corsair_cpro_0C10_1" {
+                            (id.clone(), Ok(()))
+                        } else {
+                            (id.clone(), Err("administrateur requis".into()))
+                        }
+                    })
+                    .collect()
+            },
+        );
+        assert_eq!(logs.len(), 2);
+        let rem = rem.expect("privileged items remain pending");
+        assert_eq!(rem.wmi_restore.len(), 1);
+        assert_eq!(rem.superio_restore.len(), 1);
+        assert_eq!(rem.cooling_devices, ["hp_omen:keyboard"]);
     }
 }

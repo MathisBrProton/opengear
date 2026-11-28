@@ -26,6 +26,7 @@ const PKT_UPDATE_ZONE_LEDS: u32 = 1051;
 const PKT_UPDATE_SINGLE_LED: u32 = 1052;
 const PKT_UPDATE_MODE: u32 = 1101;
 const SUPPORTED_PROTOCOL_VERSION: u32 = 3;
+const MAX_SDK_CLIENTS: usize = 16;
 
 /// LED controller exposed to external OpenRGB SDK clients.
 #[derive(Debug, Clone)]
@@ -167,19 +168,28 @@ fn accept_loop(
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, peer)) => {
+                if clients.load(Ordering::Acquire) >= MAX_SDK_CLIENTS {
+                    warn!(%peer, "Limite de clients OpenRGB SDK atteinte ({MAX_SDK_CLIENTS}), connexion refusée");
+                    drop(stream);
+                    continue;
+                }
                 let stop_c = Arc::clone(&stop);
                 let clients_c = Arc::clone(&clients);
                 let state_c = Arc::clone(&state);
                 let tx_c = tx.clone();
-                clients_c.fetch_add(1, Ordering::Relaxed);
-                let _ = std::thread::Builder::new()
+                clients_c.fetch_add(1, Ordering::AcqRel);
+                if let Err(e) = std::thread::Builder::new()
                     .name("opengear-openrgb-client".into())
                     .spawn(move || {
                         debug!(%peer, "Client OpenRGB SDK connecté");
                         handle_client(stream, stop_c, state_c, tx_c);
-                        clients_c.fetch_sub(1, Ordering::Relaxed);
+                        clients_c.fetch_sub(1, Ordering::AcqRel);
                         debug!(%peer, "Client OpenRGB SDK déconnecté");
-                    });
+                    })
+                {
+                    clients.fetch_sub(1, Ordering::AcqRel);
+                    warn!(?e, "Impossible de lancer le thread client OpenRGB SDK");
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(25));
@@ -412,16 +422,43 @@ pub fn encode_controller_data(c: &SdkController) -> Vec<u8> {
     out.extend_from_slice(&1u32.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // mode colors count
 
+    // Budget-aware selection so zone headers, LED metadata, and colors always fit inside MAX_PACKET_LEN and u16 limits.
+    let prefix_plus_tails = out.len() + 6; // zones(u16) + leds(u16) + colors(u16)
+    let mut budget = (MAX_PACKET_LEN as usize).saturating_sub(prefix_plus_tails);
+    let mut zones: Vec<(&Zone, usize)> = Vec::new();
+    let mut total_leds = 0usize;
+    for z in c.zones.iter().take(u16::MAX as usize) {
+        let z_cost = 21 + z.name.len();
+        if z_cost > budget {
+            break;
+        }
+        budget -= z_cost;
+        let mut taken = 0usize;
+        for led in &z.leds {
+            if total_leds >= u16::MAX as usize {
+                break;
+            }
+            let l_cost = 11 + led.name.len();
+            if l_cost > budget {
+                break;
+            }
+            budget -= l_cost;
+            taken += 1;
+            total_leds += 1;
+        }
+        zones.push((z, taken));
+    }
+
     // Zones
-    out.extend_from_slice(&(c.zones.len() as u16).to_le_bytes());
-    for z in &c.zones {
+    out.extend_from_slice(&(zones.len() as u16).to_le_bytes());
+    for &(z, zone_count) in &zones {
         push_str(&mut out, &z.name);
         let ztype = match z.kind {
             ZoneKind::Single => 0u32,
             ZoneKind::Linear => 1u32,
             ZoneKind::Matrix => 2u32,
         };
-        let n = z.leds.len() as u32;
+        let n = zone_count as u32;
         let (min_l, max_l) = z
             .resizable
             .map(|(lo, hi)| (lo as u32, hi as u32))
@@ -434,11 +471,10 @@ pub fn encode_controller_data(c: &SdkController) -> Vec<u8> {
     }
 
     // LEDs
-    let total = c.total_leds();
-    out.extend_from_slice(&(total as u16).to_le_bytes());
+    out.extend_from_slice(&(total_leds as u16).to_le_bytes());
     let mut led_idx = 0u32;
-    for z in &c.zones {
-        for led in &z.leds {
+    for &(z, zone_count) in &zones {
+        for led in z.leds.iter().take(zone_count) {
             push_str(&mut out, &led.name);
             out.extend_from_slice(&led_idx.to_le_bytes());
             led_idx += 1;
@@ -446,14 +482,13 @@ pub fn encode_controller_data(c: &SdkController) -> Vec<u8> {
     }
 
     // Current colors
-    out.extend_from_slice(&(total as u16).to_le_bytes());
-    for i in 0..total {
+    out.extend_from_slice(&(total_leds as u16).to_le_bytes());
+    for i in 0..total_leds {
         let col = c.colors.get(i).copied().unwrap_or(Rgb::BLACK);
         out.extend_from_slice(&[col.r, col.g, col.b, 0]);
     }
 
-    // Safety cap check cleanly
-    let total_len = (out.len() as u32).min(MAX_PACKET_LEN);
+    let total_len = out.len() as u32;
     out[0..4].copy_from_slice(&total_len.to_le_bytes());
     out
 }
@@ -521,5 +556,63 @@ mod tests {
                     if device_id == "test:kb0" && colors == &[Rgb::RED, Rgb::CYAN]
             )
         }));
+    }
+
+    #[test]
+    fn encode_controller_data_caps_overlong_led_lists_consistently() {
+        let info = DeviceInfo {
+            id: "test:big".into(),
+            vendor: "OpenGear".into(),
+            model: "BigMatrix".into(),
+            kind: DeviceKind::LedController,
+            connection: Connection::Usb,
+            firmware: None,
+        };
+        // 65_540 LEDs would wrap to 4 under a naive `as u16` cast; saturating to u16::MAX
+        // preserves the parser's per-zone cap (2048) instead of truncating the zone to 4 LEDs.
+        let leds = (0..65_540)
+            .map(|i| Led::at(format!("L{i}"), 0.0, 0.0))
+            .collect();
+        let ctrl = SdkController::from_device(
+            &info,
+            vec![Zone {
+                id: "z0".into(),
+                name: "Z".into(),
+                kind: ZoneKind::Linear,
+                leds,
+                resizable: None,
+            }],
+        );
+        let raw = encode_controller_data(&ctrl);
+        assert!(raw.len() <= MAX_PACKET_LEN as usize);
+        assert_eq!(
+            u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize,
+            raw.len()
+        );
+        let parsed = parse_controller(&raw).expect("capped packet parses cleanly");
+        assert_eq!(parsed.total_leds, 2048);
+    }
+
+    #[test]
+    fn sdk_server_caps_concurrent_clients() {
+        let server = OpenRgbSdkServer::start("127.0.0.1:0", Vec::new()).unwrap();
+        let addr = server.local_addr();
+        let mut held = Vec::new();
+        for _ in 0..MAX_SDK_CLIENTS {
+            held.push(TcpStream::connect(addr).unwrap());
+        }
+        // Wait for accept_loop to register every socket before opening an extra one.
+        for _ in 0..50 {
+            if server.client_count() == MAX_SDK_CLIENTS {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.client_count(), MAX_SDK_CLIENTS);
+        let extra = TcpStream::connect(addr).ok();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(server.client_count() <= MAX_SDK_CLIENTS);
+        drop(extra);
+        drop(held);
     }
 }

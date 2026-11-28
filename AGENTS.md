@@ -52,31 +52,16 @@ Interdits absolus :
 3. C'est un type de données ou un calcul pur partagé ? → `opengear-core`.
 4. C'est de l'assemblage pour l'UI ou la CLI ? → `opengear-app`.
 
-### Ajouter un appareil ou une marque (ex. Razer)
+### Ajouter un appareil ou une marque
 
-Protocoles d'autres projets : jamais leur code. On travaille à partir des fiches de
-`docs/protocols/` (rédigées en « salle blanche ») ; les tables d'appareils sont **générées** depuis
-la fiche (ex. `python -I tools/protocol-lab/gen_razer_tables.py` → `opengear-razer/src/tables.rs`).
+Protocoles d'autres projets : jamais leur code (travail en salle blanche depuis `docs/protocols/`,
+tables générées par `tools/protocol-lab/`). Pour la procédure complète (crate marque,
+`VENDOR_MARKERS`, `Device::settings()`, `drivers.rs`, flag `experimental()`, `RamRgbBackend`,
+`SmbusBus`), charger le skill projet `add-device-driver` (`.agents/skills/add-device-driver/SKILL.md`).
 
-1. Crate `opengear-razer` : le protocole, et `impl Driver` + `impl Device` (`opengear_core::driver`).
-2. `Device::settings()` décrit chaque réglage comme **donnée** (`Setting::toggle/slider/choice/color`,
-   `.expert()`, `.stored_in_device()`, `.help()`). Réglage partagé → id de `setting_ids`
-   (polling, luminosité, verrou Windows, SOCD matériel…) ; réglage propre à la marque → id préfixé
-   (`"razer.hyperpolling"`). `apply_setting` ne reçoit que des valeurs déjà validées.
-3. Une ligne dans `device_drivers()` de `crates/opengear-app/src/drivers.rs`. Un pilote qui n'a
-   pas été testé sur du vrai matériel renvoie `experimental() = true` : il n'est découvert que si
-   l'utilisateur l'active (Système → Préférences → Pilotes expérimentaux).
-4. C'est tout : l'appareil apparaît dans Appareils, ses réglages dans chaque onglet (filtrés par
-   section et par mode Simple / Expert), sa batterie dans les alertes. **Aucune commande IPC ni
-   aucun écran par marque à écrire** : la commande générique est `device_set`.
-5. Un transport RGB de RAM : `impl RamRgbBackend` (`opengear_mainboard::ram`) + une ligne dans
-   `ram_rgb()`. Un bus SMBus constructeur : `impl SmbusBus`, et le protocole ENE est réutilisé tel
-   quel.
-
-Capacités riches (éclairage synchronisé, égaliseur, paliers DPI, mémoire embarquée, courbes de
-ventilateur) : chacune devient un trait à côté de `Device` avec **une** vue générique. Tant
-qu'une capacité n'est pas migrée, elle reste servie par l'ancien code de la marque — ne pas en
-ajouter de nouvelle sous cette forme.
+Règle clé : **aucune commande IPC ni aucun écran UI par marque** — tout passe par `device_set` et
+les traits de `opengear-core` (`Device`, `Lighting`, `Cooling`, `CurveCooling`, `PointerDevice`,
+`Equalizer`, `OnboardMemory`). Ne jamais réintroduire de chemin spécifique marque.
 
 ## 2. Matériel « dynamique », jamais câblé sur un appareil
 
@@ -103,7 +88,17 @@ ajouter de nouvelle sous cette forme.
 - Toute nouvelle écriture matérielle : lecture préalable, garde-fous équivalents, test unitaire de la
   logique de sécurité, et chemin en lecture seule (`probe`) pour le diagnostic.
 
-## 4. Avant de rendre la main
+## 4. Vérification (itération ciblée puis CI complète)
+
+Pendant l'itération, cibler le crate modifié pour éviter de recompiler les 14 crates :
+
+```powershell
+cargo test -p opengear-<crate> --locked
+cargo clippy -p opengear-<crate> --all-targets --locked -- -D warnings
+cargo test -p opengear-app --test architecture --locked
+```
+
+Avant de rendre la main (commandes exactes de la CI) :
 
 ```powershell
 cargo fmt --all -- --check
@@ -111,46 +106,17 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-La CI exécute exactement ces commandes. Si `cargo fmt` ou `cargo clippy` est introuvable :
+Si `cargo fmt` ou `cargo clippy` est introuvable :
 `rustup component add --toolchain 1.99.1-x86_64-pc-windows-gnu rustfmt clippy`.
 
 - Pas de `#[allow(...)]` pour faire taire clippy sans raison écrite à côté.
+- Pour toute écriture matérielle (flash, SMBus, SuperIO, ventilos/pompe), passer par le skill projet
+  `hardware-safety-review`.
 - Ce qui ne peut être vérifié qu'avec le vrai matériel doit être **dit** (test `#[ignore]` + mention
   dans le compte rendu), jamais présenté comme vérifié.
 - Interface en français ; code, identifiants et commentaires techniques en anglais.
 
-## 5. Dette connue (à résorber, ne pas aggraver)
+## 5. Dette connue et état des pilotes
 
-- Tous les pilotes d'éclairage (Corsair, Logitech, ASUS Aura, RAM ENE, clavier HP OMEN 4 zones)
-  passent désormais par `device_drivers()` et le trait commun `Lighting` (`crates/opengear-core/src/lighting.rs`).
-- Le PC portable HP OMEN (mode thermique → `PERFORMANCE_PROFILE`, puissance GPU, Max Fan,
-  rétroéclairage → `BACKLIGHT`, ventilateurs via le trait `Cooling` de
-  `crates/opengear-core/src/fans.rs`) et l'écran intégré (`LaptopDisplayDevice` :
-  `DISPLAY_BRIGHTNESS`, `DISPLAY_REFRESH_RATE`) passent par le modèle commun : commande IPC
-  générique `device_fan_set`, ventilateurs rendus au firmware à la fermeture et par le processus
-  de surveillance (`cooling_devices` du marqueur `fan_override.json`). Les préréglages et
-  l'économie sur batterie n'utilisent que les ids partagés.
-- Tous les réglages et capacités transverses passent par les traits de `opengear-core` (`Device`, `Lighting`, `Cooling`, `CurveCooling`, `PointerDevice`, `Equalizer`, `OnboardMemory`) avec zéro `as_any`/downcast dans le workspace et zéro import marque dans `opengear-app` hors `src/drivers.rs` (sauf pont serveur TCP `opengear_openrgb::server` dans `ui/backend.rs`).
-- Ventilateurs carte mère : les courbes WMI (`CurveCooling`), le contrôle direct SuperIO
-  (`Cooling`), et leur surface IPC/UI (`S.device_list[].curves` / `cooling`, `device_curve_*`,
-  `device_pump_preset`, `device_fan_set`, `device_fan_refresh`) sont entièrement unifiés sur les
-  traits de `opengear-core`. Seul le marqueur `fan_override.json` du watchdog conserve un snapshot
-  de restauration SuperIO (`superio_restore`) car la table de registres initiaux en mémoire vit par
-  processus.
-- `opengear-core::profile` conserve quelques champs hérités (`sync_asus_aura`, `asus_argb_led_counts`,
-  `silent_loop3_*`, `omen_sync_rgb`) uniquement pour la rétro-compatibilité au chargement des anciens
-  fichiers ; la configuration active vit dans `device_lighting` et `device_placements`.
-- Souris/casques Corsair sans carte de LEDs connue (`Device::lighting()` renvoie `None`) et mode
-  direct par LED RAM ENE (seul le registre uniforme `REG_DIRECT = 0` est utilisé sans fiche ENE
-  détaillée) restent à compléter.
-- Pilote Razer (`opengear-razer`, **expérimental**, jamais testé sur matériel) : protocole générique
-  90 octets uniquement (177 appareils). Non pris en charge : casques Kraken, contrôleur ARGB, AIO
-  Hanbo, modèles « custom », appareils relayés par un récepteur sans fil, maintien d'éclairage des
-  Blade 14 (0270, 028C). Aucune écriture en mémoire de l'appareil.
-- Pilotes SteelSeries (`opengear-steelseries`), HyperX (`opengear-hyperx`) et pont complet
-  OpenRGB (`opengear-openrgb::OpenRgbDriver`) : **expérimentaux** (opt-in), écrits en salle
-  blanche à partir des fiches de `docs/protocols/`, non encore testés sur matériel réel.
-- Contrôle direct SuperIO (`opengear-mainboard::superio`) : supporte Nuvoton `NCT679xD` et
-  ITE `IT86xx`/`IT87xx` (lecture + PWM manuel vérifié avec retour au BIOS ; ITE non testé sur
-  matériel réel).
-- JIS / ABNT utilisent la géométrie ISO dans `physical_layout`.
+Voir [docs/DEBT.md](docs/DEBT.md) avant de toucher aux profils hérités, aux pilotes expérimentaux
+(Razer, SteelSeries, HyperX, OpenRGB), à SuperIO ou aux cartes LEDs manquantes.

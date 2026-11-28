@@ -1042,6 +1042,11 @@ pub(crate) fn write_and_verify(
     Ok(())
 }
 
+pub(crate) const SECTOR_BACKUPS: opengear_core::BackupStore = opengear_core::BackupStore {
+    subdir: "logitech",
+    prefix: "sec",
+};
+
 /// One sector backup file written before a flash (see [`save_sector_backup`]).
 #[derive(Debug, Clone, Serialize)]
 pub struct SectorBackup {
@@ -1052,76 +1057,35 @@ pub struct SectorBackup {
     pub size: u64,
 }
 
-/// Parse `sec<SSSS>_<tag>_<unix_ms>.bin` into (sector, tag, unix_ms).
-pub(crate) fn parse_backup_file_name(name: &str) -> Option<(u16, String, u64)> {
-    let sector = parse_backup_sector(name)?;
-    let rest = name.get(8..)?.strip_suffix(".bin")?; // after "secSSSS_"
-    if name.as_bytes().get(7) != Some(&b'_') {
-        return None;
-    }
-    let (tag, ms) = rest.rsplit_once('_')?;
-    let ms: u64 = ms.parse().ok()?;
-    if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return None;
-    }
-    Some((sector, tag.to_string(), ms))
-}
-
 /// Every sector backup OpenGear has written, newest first.
 pub fn list_sector_backups() -> Vec<SectorBackup> {
-    let Ok(rd) = std::fs::read_dir(backup_dir()) else {
-        return Vec::new();
-    };
-    let mut out: Vec<SectorBackup> = rd
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            let (sector, tag, ms) = parse_backup_file_name(&name)?;
-            let size = e.metadata().ok()?.len();
-            Some(SectorBackup {
-                file: name,
-                sector_hex: format!("0x{sector:04X}"),
-                tag,
-                created_ms: ms,
-                size,
-            })
+    SECTOR_BACKUPS
+        .list()
+        .into_iter()
+        .map(|b| SectorBackup {
+            file: b.file,
+            sector_hex: b.sector_hex,
+            tag: b.tag,
+            created_ms: b.created_ms,
+            size: b.size,
         })
-        .collect();
-    out.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
-    out
+        .collect()
 }
 
 /// Resolve a backup file name (as listed by [`list_sector_backups`]) to its path, refusing
 /// anything that is not a plain, well-formed backup name inside the backup folder.
 pub fn backup_path_for(file_name: &str) -> Option<std::path::PathBuf> {
-    if file_name.contains(['/', '\\', ':']) || file_name.contains("..") {
-        return None;
-    }
-    parse_backup_file_name(file_name)?;
-    let path = backup_dir().join(file_name);
-    path.is_file().then_some(path)
+    SECTOR_BACKUPS.path_for(file_name)
 }
 
 /// Durable backup folder: `%APPDATA%\OpenGear\backups\logitech` (temp dir as a last resort).
 pub fn backup_dir() -> std::path::PathBuf {
-    std::env::var_os("APPDATA")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("OpenGear")
-        .join("backups")
-        .join("logitech")
+    SECTOR_BACKUPS.dir()
 }
 
-/// File name of a sector backup: `sec<SSSS>_<tag>_<unix_ms>.bin` (sector in hex).
-pub(crate) fn backup_file_name(sector: u16, tag: &str, unix_ms: u128) -> String {
-    format!("sec{sector:04X}_{tag}_{unix_ms}.bin")
-}
-
-/// Sector number encoded in a backup file name produced by [`backup_file_name`].
+/// Sector number encoded in a backup file name inside the Logitech store.
 pub fn parse_backup_sector(file_name: &str) -> Option<u16> {
-    let hex = file_name.strip_prefix("sec")?.get(..4)?;
-    u16::from_str_radix(hex, 16).ok()
+    SECTOR_BACKUPS.parse_id(file_name)
 }
 
 /// Save a sector's current bytes before overwriting it. Never overwrites an older backup.
@@ -1131,41 +1095,9 @@ pub(crate) fn save_sector_backup(
     bytes: &[u8],
     tag: &str,
 ) -> Result<std::path::PathBuf, HidppError> {
-    let dir = backup_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| {
-        HidppError::Flash(format!("sauvegarde impossible ({}) : {e}", dir.display()))
-    })?;
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let path = dir.join(backup_file_name(sector, tag, ms));
-    std::fs::write(&path, bytes).map_err(|e| {
-        HidppError::Flash(format!("sauvegarde impossible ({}) : {e}", path.display()))
-    })?;
-    prune_old_backups(&dir, sector, 20);
-    Ok(path)
-}
-
-fn prune_old_backups(dir: &std::path::Path, sector: u16, keep: usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut matching: Vec<(u64, std::path::PathBuf)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            let (s, _, ms) = parse_backup_file_name(&name)?;
-            (s == sector).then_some((ms, e.path()))
-        })
-        .collect();
-    if matching.len() <= keep {
-        return;
-    }
-    matching.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, old_path) in matching.into_iter().skip(keep) {
-        let _ = std::fs::remove_file(old_path);
-    }
+    SECTOR_BACKUPS
+        .save(sector, tag, bytes, Some(20))
+        .map_err(|e| HidppError::Flash(format!("sauvegarde impossible ({tag}) : {e}")))
 }
 
 /// Choose the flash sector for an onboard macro bound to one button.
@@ -1398,7 +1330,7 @@ mod tests {
 
     #[test]
     fn backup_names_round_trip() {
-        let name = backup_file_name(0x0007, "profil", 1_700_000_000_000);
+        let name = SECTOR_BACKUPS.file_name(0x0007, "profil", 1_700_000_000_000);
         assert_eq!(parse_backup_sector(&name), Some(0x0007));
         assert_eq!(parse_backup_sector("random.bin"), None);
     }

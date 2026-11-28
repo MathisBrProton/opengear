@@ -4,7 +4,7 @@ use crate::features::{FEAT_RGB_EFFECTS, LOGITECH_VID};
 use crate::hidpp::{BatteryInfo, BatteryState};
 use crate::{
     KeyboardRgbMode, LogitechHeadset, LogitechKeyboard, LogitechMouse, MouseButtonAction,
-    MouseLedMode, OnboardMode, backup_path_for, list_sector_backups,
+    MouseLedMode, OnboardMode, backup_path_for,
 };
 use anyhow::{Context, Result, bail};
 use opengear_core::Rgb;
@@ -1152,16 +1152,7 @@ impl OnboardMemory for LogitechMouse {
     }
 
     fn onboard_backups(&self) -> Vec<OnboardBackupEntry> {
-        list_sector_backups()
-            .into_iter()
-            .map(|b| OnboardBackupEntry {
-                file: b.file,
-                tag: b.tag,
-                sector_hex: b.sector_hex,
-                size: b.size,
-                created_ms: b.created_ms,
-            })
-            .collect()
+        crate::onboard::SECTOR_BACKUPS.list()
     }
 
     fn restore_onboard_backup(&mut self, file: &str) -> Result<String> {

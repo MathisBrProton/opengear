@@ -1,19 +1,26 @@
-//! Corsair Commander Pro (`0x0C10`) & Obsidian 1000D (`0x1D00`) USB HID fan/temp hub.
+//! Corsair Commander Pro (`0x0C10`), Obsidian 1000D (`0x1D00`), Lighting Node Pro (`0x0C0B`),
+//! Lighting Node CORE (`0x0C1A`), and Spec Omega (`0x1D04`) USB HID fan/temp/RGB hubs.
 
 use crate::proto::CORSAIR_VID;
 use crate::transport::HidIo;
 use anyhow::{Context, Result, bail};
 use hidapi::HidApi;
+use opengear_core::Rgb;
 use opengear_core::driver::{Connection, Device, DeviceInfo, DeviceKind, DeviceSpec};
 use opengear_core::fans::{Cooling, FanInfo, FanTarget, clamp_target};
+use opengear_core::lighting::{Lighting, Zone};
 use std::ffi::CString;
 
+pub const PID_LIGHTING_NODE_PRO: u16 = 0x0C0B;
 pub const PID_COMMANDER_PRO: u16 = 0x0C10;
+pub const PID_LIGHTING_NODE_CORE: u16 = 0x0C1A;
 pub const PID_OBSIDIAN_1000D: u16 = 0x1D00;
+pub const PID_SPEC_OMEGA: u16 = 0x1D04;
 
 pub const CPRO_NUM_FANS: usize = 6;
 pub const CPRO_NUM_TEMPS: usize = 4;
 pub const CPRO_MIN_FAN_PCT: u8 = 30;
+pub const CPRO_MAX_LEDS_PER_CHANNEL: u16 = 204;
 
 const CPRO_OUT_REPORT_LEN: usize = 64; // 0x00 report id + 63 byte payload
 const CPRO_IN_REPORT_LEN: usize = 16;
@@ -21,17 +28,38 @@ const CPRO_IN_REPORT_LEN: usize = 16;
 const CTL_GET_FW_VER: u8 = 0x02;
 const CTL_GET_TMP_CNCT: u8 = 0x10;
 const CTL_GET_TMP: u8 = 0x11;
+const CTL_GET_VOLT: u8 = 0x12;
 const CTL_GET_FAN_CNCT: u8 = 0x20;
 const CTL_GET_FAN_RPM: u8 = 0x21;
 const CTL_GET_FAN_PWM: u8 = 0x22;
 const CTL_SET_FAN_FPWM: u8 = 0x23;
 const CTL_SET_FAN_CURVE: u8 = 0x25;
+// Lighting opcodes (verified from Corsair.Module.ProDevices.dll)
+const CTL_LED_WRITE_RGB: u8 = 0x32;
+const CTL_LED_COMMIT: u8 = 0x33;
+const CTL_LED_BEGIN: u8 = 0x34;
+const CTL_LED_RESET: u8 = 0x37;
+const CTL_LED_SET_PORT_STATE: u8 = 0x38;
 
 pub(crate) fn cpro_model_name(pid: u16) -> Option<&'static str> {
     match pid {
         PID_COMMANDER_PRO => Some("Corsair Commander Pro"),
         PID_OBSIDIAN_1000D => Some("Corsair Obsidian 1000D Fan Hub"),
+        PID_LIGHTING_NODE_PRO => Some("Corsair Lighting Node Pro"),
+        PID_LIGHTING_NODE_CORE => Some("Corsair Lighting Node CORE"),
+        PID_SPEC_OMEGA => Some("Corsair Spec Omega RGB"),
         _ => None,
+    }
+}
+
+fn cpro_has_fans(pid: u16) -> bool {
+    matches!(pid, PID_COMMANDER_PRO | PID_OBSIDIAN_1000D)
+}
+
+fn cpro_led_channels(pid: u16) -> usize {
+    match pid {
+        PID_LIGHTING_NODE_CORE => 1,
+        _ => 2,
     }
 }
 
@@ -95,15 +123,19 @@ pub struct CproFanState {
     pub manual_pct: Option<u8>,
 }
 
-/// Corsair Commander Pro / 1000D cooling hub exposed via [`Device`] + [`Cooling`].
+/// Corsair Commander Pro / 1000D / Lighting Node Pro / CORE cooling & RGB hub.
 pub struct CorsairCommanderProDevice {
     id: String,
+    pid: u16,
     model: String,
     serial: String,
     firmware: Option<String>,
     io: Box<dyn HidIo>,
     fans: Vec<CproFanState>,
     temps_c: Vec<(usize, f32)>,
+    volts_v: [Option<f32>; 3],
+    led_channel_counts: Vec<usize>,
+    led_channels_initialized: bool,
 }
 
 impl CorsairCommanderProDevice {
@@ -138,29 +170,49 @@ impl CorsairCommanderProDevice {
                 .unwrap_or(default_name)
                 .to_string();
             let serial = info.serial_number().unwrap_or("0").trim().to_string();
-            let mut cpro = Self::from_io(
+            let mut cpro = Self::from_io_with_pid(
                 format!("corsair_cpro_{pid:04X}_{serial}"),
+                pid,
                 model,
                 serial,
                 Box::new(HidApiRaw(dev)),
             );
             cpro.probe_initial();
-            if !cpro.fans.is_empty() || !cpro.temps_c.is_empty() {
+            if !cpro.fans.is_empty()
+                || !cpro.temps_c.is_empty()
+                || !cpro.led_channel_counts.is_empty()
+            {
                 out.push(cpro);
             }
         }
         out
     }
 
+    #[cfg(test)]
     pub(crate) fn from_io(id: String, model: String, serial: String, io: Box<dyn HidIo>) -> Self {
+        Self::from_io_with_pid(id, PID_COMMANDER_PRO, model, serial, io)
+    }
+
+    pub(crate) fn from_io_with_pid(
+        id: String,
+        pid: u16,
+        model: String,
+        serial: String,
+        io: Box<dyn HidIo>,
+    ) -> Self {
+        let ch_count = cpro_led_channels(pid);
         Self {
             id,
+            pid,
             model,
             serial,
             firmware: None,
             io,
             fans: Vec::new(),
             temps_c: Vec::new(),
+            volts_v: [None; 3],
+            led_channel_counts: vec![16; ch_count],
+            led_channels_initialized: false,
         }
     }
 
@@ -202,6 +254,9 @@ impl CorsairCommanderProDevice {
         {
             self.firmware = Some(format!("{}.{}.{}", fw[1], fw[2], fw[3]));
         }
+        if !cpro_has_fans(self.pid) {
+            return;
+        }
         if let Ok(fc) = self.cmd(CTL_GET_FAN_CNCT, 0, 0, 0)
             && fc[0] == 0
         {
@@ -222,6 +277,9 @@ impl CorsairCommanderProDevice {
     }
 
     fn refresh_readings(&mut self) {
+        if !cpro_has_fans(self.pid) {
+            return;
+        }
         let mut updated = Vec::with_capacity(self.fans.len());
         for fan in &self.fans {
             let mut f = fan.clone();
@@ -256,6 +314,56 @@ impl CorsairCommanderProDevice {
                 }
             }
         }
+        for rail in 0..3u8 {
+            if let Ok(v) = self.cmd(CTL_GET_VOLT, rail, 0, 0)
+                && v[0] == 0
+            {
+                let mv = u16::from_be_bytes([v[1], v[2]]) as f32;
+                if mv > 100.0 && mv < 20_000.0 {
+                    self.volts_v[rail as usize] = Some(mv / 1000.0);
+                }
+            }
+        }
+    }
+
+    fn init_led_channels(&mut self) -> Result<()> {
+        if self.led_channels_initialized {
+            return Ok(());
+        }
+        for ch in 0..self.led_channel_counts.len() {
+            let _ = self.cmd(CTL_LED_RESET, ch as u8, 0, 0);
+            let _ = self.cmd(CTL_LED_BEGIN, ch as u8, 0, 0);
+            let _ = self.cmd(CTL_LED_SET_PORT_STATE, ch as u8, 0x02, 0); // Software RGB mode
+        }
+        self.led_channels_initialized = true;
+        Ok(())
+    }
+
+    fn write_led_channel(&self, channel: u8, leds: &[Rgb]) -> Result<()> {
+        // ProDevices protocol sends R, G, B planes separately in chunks of up to 50 LEDs.
+        const CHUNK_LEDS: usize = 50;
+        for (color_plane, extract) in [
+            (0u8, (|c: Rgb| c.r) as fn(Rgb) -> u8),
+            (1u8, (|c: Rgb| c.g) as fn(Rgb) -> u8),
+            (2u8, (|c: Rgb| c.b) as fn(Rgb) -> u8),
+        ] {
+            let mut offset = 0usize;
+            while offset < leds.len() {
+                let take = (leds.len() - offset).min(CHUNK_LEDS);
+                let mut pkt = [0u8; CPRO_OUT_REPORT_LEN];
+                pkt[1] = CTL_LED_WRITE_RGB;
+                pkt[2] = channel;
+                pkt[3] = offset as u8;
+                pkt[4] = take as u8;
+                pkt[5] = color_plane;
+                for i in 0..take {
+                    pkt[6 + i] = extract(leds[offset + i]);
+                }
+                self.exchange_raw(&pkt)?;
+                offset += take;
+            }
+        }
+        Ok(())
     }
 
     fn fan_info(f: &CproFanState) -> FanInfo {
@@ -274,6 +382,14 @@ impl CorsairCommanderProDevice {
     }
 }
 
+impl Drop for CorsairCommanderProDevice {
+    fn drop(&mut self) {
+        if self.overridden() {
+            let _ = self.restore_firmware_control();
+        }
+    }
+}
+
 impl Device for CorsairCommanderProDevice {
     fn info(&self) -> DeviceInfo {
         DeviceInfo {
@@ -287,22 +403,104 @@ impl Device for CorsairCommanderProDevice {
     }
 
     fn specs(&self) -> Vec<DeviceSpec> {
-        let mut out = vec![
-            DeviceSpec::simple("Canaux actifs", self.fans.len().to_string()),
-            DeviceSpec::simple("Sondes thermiques", self.temps_c.len().to_string()),
-            DeviceSpec::expert("Numéro de série", self.serial.clone(), true),
-        ];
+        let mut out = Vec::new();
+        if cpro_has_fans(self.pid) {
+            out.push(DeviceSpec::simple(
+                "Canaux actifs",
+                self.fans.len().to_string(),
+            ));
+            out.push(DeviceSpec::simple(
+                "Sondes thermiques",
+                self.temps_c.len().to_string(),
+            ));
+        }
+        out.push(DeviceSpec::simple(
+            "Canaux LED",
+            self.led_channel_counts.len().to_string(),
+        ));
+        for (rail, label) in [(0, "Rail +12 V"), (1, "Rail +5 V"), (2, "Rail +3.3 V")] {
+            if let Some(v) = self.volts_v[rail] {
+                out.push(DeviceSpec::simple(label, format!("{v:.2} V")));
+            }
+        }
         for &(ch, c) in &self.temps_c {
             out.push(DeviceSpec::simple(
                 format!("Sonde #{}", ch + 1),
                 format!("{c:.1} °C"),
             ));
         }
+        out.push(DeviceSpec::expert(
+            "Numéro de série",
+            self.serial.clone(),
+            true,
+        ));
         out
     }
 
     fn cooling(&mut self) -> Option<&mut dyn Cooling> {
         (!self.fans.is_empty()).then_some(self as &mut dyn Cooling)
+    }
+
+    fn lighting(&mut self) -> Option<&mut dyn Lighting> {
+        (!self.led_channel_counts.is_empty()).then_some(self as &mut dyn Lighting)
+    }
+}
+
+impl Lighting for CorsairCommanderProDevice {
+    fn zones(&self) -> Vec<Zone> {
+        self.led_channel_counts
+            .iter()
+            .enumerate()
+            .map(|(idx, &count)| {
+                let mut z = Zone::linear(
+                    &format!("led_ch{idx}"),
+                    &format!("Canal LED #{}", idx + 1),
+                    count,
+                    if self.led_channel_counts.len() > 1 {
+                        idx as f32 / (self.led_channel_counts.len() - 1) as f32
+                    } else {
+                        0.5
+                    },
+                );
+                z.resizable = Some((0, CPRO_MAX_LEDS_PER_CHANNEL));
+                z
+            })
+            .collect()
+    }
+
+    fn set_frame(&mut self, colors: &[Rgb]) -> Result<()> {
+        self.init_led_channels()?;
+        let mut cursor = 0usize;
+        for (idx, &count) in self.led_channel_counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let end = (cursor + count).min(colors.len());
+            if cursor < end {
+                self.write_led_channel(idx as u8, &colors[cursor..end])?;
+            }
+            cursor += count;
+        }
+        self.cmd(CTL_LED_COMMIT, 0xFF, 0, 0)?;
+        Ok(())
+    }
+
+    fn release(&mut self) -> Result<()> {
+        for ch in 0..self.led_channel_counts.len() {
+            let _ = self.cmd(CTL_LED_SET_PORT_STATE, ch as u8, 0x01, 0); // Hardware lighting
+        }
+        self.led_channels_initialized = false;
+        Ok(())
+    }
+
+    fn resize_zone(&mut self, zone_id: &str, led_count: u16) -> Result<()> {
+        let idx = zone_id
+            .strip_prefix("led_ch")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&i| i < self.led_channel_counts.len())
+            .context("Canal LED Commander Pro invalide")?;
+        self.led_channel_counts[idx] = led_count.min(CPRO_MAX_LEDS_PER_CHANNEL) as usize;
+        Ok(())
     }
 }
 
@@ -474,5 +672,35 @@ mod tests {
         let restore_pkt = &log[log.len() - 1];
         assert_eq!(restore_pkt[1], CTL_SET_FAN_CURVE);
         assert_eq!(restore_pkt[2], 0);
+    }
+
+    #[test]
+    fn lighting_node_pro_streams_rgb_and_resizes_zone() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let hid = ScriptedCproHid {
+            writes: Arc::clone(&writes),
+            replies: Mutex::new(VecDeque::new()),
+        };
+        let mut dev = CorsairCommanderProDevice::from_io_with_pid(
+            "corsair_cpro_0C0B_S1".into(),
+            PID_LIGHTING_NODE_PRO,
+            "Corsair Lighting Node Pro".into(),
+            "S1".into(),
+            Box::new(hid),
+        );
+        assert!(dev.cooling().is_none());
+        assert!(dev.lighting().is_some());
+        assert_eq!(dev.zones().len(), 2);
+
+        dev.resize_zone("led_ch0", 4).unwrap();
+        dev.resize_zone("led_ch1", 0).unwrap();
+        dev.set_frame(&[Rgb::RED, Rgb::GREEN, Rgb::BLUE, Rgb::WHITE])
+            .unwrap();
+        let log = writes.lock().unwrap();
+        assert!(
+            log.iter()
+                .any(|p| p[1] == CTL_LED_WRITE_RGB && p[2] == 0 && p[4] == 4)
+        );
+        assert!(log.iter().any(|p| p[1] == CTL_LED_COMMIT));
     }
 }

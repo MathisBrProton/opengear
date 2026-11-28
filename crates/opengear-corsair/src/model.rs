@@ -1,17 +1,20 @@
 //! Corsair Bragi devices in the shared device model (`opengear_core::driver`).
 
+use crate::bragi_cooling::apply_icue_link_current_limit;
 use crate::device::{CorsairDevice, CorsairDeviceKind};
 use crate::hwp::HwpLightingKind;
 use crate::keymap::{K70_TKL_KEYS, keys_for_layout, layout_for_device};
 use crate::proto::{
-    CORSAIR_VID, PROP_BRIGHTNESS_INDICATOR_COLOR, PROP_ESPORTS_BACKLIGHT_COLOR,
+    CORSAIR_VID, PID_ICUE_LINK_HUB, PROP_BRIGHTNESS_INDICATOR_COLOR, PROP_ESPORTS_BACKLIGHT_COLOR,
     PROP_PROFILE_INDICATOR_COLOR, PROP_WINLOCK_OFF_COLOR, PROP_WINLOCK_ON_COLOR,
 };
 use anyhow::{Context, Result, bail};
+use opengear_core::audio::{EqInfo, EqPresetInfo, Equalizer};
 use opengear_core::driver::{
     ChoiceOption, Connection, Device, DeviceInfo, DeviceKeyGeom, DeviceKeyboardLayout, DeviceKind,
     DeviceSpec, DeviceStatus, Driver, Section, Setting, Value, polling_rate_options, setting_ids,
 };
+use opengear_core::fans::{Cooling, FanInfo, FanTarget};
 use opengear_core::lighting::{
     EffectParams, EffectRequest, HardwareEffect, Led, Lighting, Zone, ZoneKind,
 };
@@ -19,6 +22,7 @@ use opengear_core::{
     OnboardBackupEntry, OnboardMemory, OnboardMemoryInfo, OnboardProfileSummary, OperatingMode,
     PointerDevice, PointerDpiInfo, PollingRate, Rgb,
 };
+use std::time::Duration;
 
 /// Read-only Bragi flash file dump for CLI diagnostics (`opengear corsair hwp-dump`).
 pub fn dump_first_hwp_flash() -> Result<String> {
@@ -121,6 +125,18 @@ impl Driver for CorsairDriver {
         for cpro in crate::commander::CorsairCommanderProDevice::discover_all() {
             out.push(Box::new(cpro));
         }
+        for plat in crate::platinum::CorsairPlatinumDevice::discover_all() {
+            out.push(Box::new(plat));
+        }
+        for asetek in crate::asetek::CorsairAsetekDevice::discover_all() {
+            out.push(Box::new(asetek));
+        }
+        for psu in crate::psu::CorsairPsuDevice::discover_all() {
+            out.push(Box::new(psu));
+        }
+        for hs in crate::legacy_headset::CorsairLegacyHeadsetDevice::discover_all() {
+            out.push(Box::new(hs));
+        }
         out
     }
 }
@@ -128,7 +144,28 @@ impl Driver for CorsairDriver {
 const HW_PROFILE: &str = "corsair.hw_profile";
 const DEBOUNCE: &str = "corsair.debounce";
 const DEBOUNCE_MS: &str = "corsair.debounce_ms";
+const RELEASE_DEBOUNCE: &str = "corsair.release_debounce";
+const RELEASE_DEBOUNCE_MS: &str = "corsair.release_debounce_ms";
+const FLASHTAP_MODE: &str = "corsair.flashtap_mode";
+const RAPID_TRIGGER: &str = "corsair.rapid_trigger";
+const GAME_MODE: &str = "corsair.game_mode";
+const FROW_LOCK: &str = "corsair.frow_lock";
+const MS_DYNAMIC_LIGHTING: &str = "corsair.ms_dynamic_lighting";
+const SCREEN_BRIGHTNESS: &str = "corsair.screen_brightness";
 const LIFT_HEIGHT: &str = "corsair.lift_height";
+const MOTION_SYNC: &str = "corsair.motion_sync";
+const RIPPLE_CONTROL: &str = "corsair.ripple_control";
+const POWER_SAVING: &str = "corsair.power_saving";
+const MOTION_POWER_SAVING: &str = "corsair.motion_power_saving";
+const AUTO_SLEEP: &str = "corsair.auto_sleep";
+const AUTO_SLEEP_MIN: &str = "corsair.auto_sleep_min";
+const SENSOR_POWER_MODE: &str = "corsair.sensor_power_mode";
+const DEBOUNCE_ALGO: &str = "corsair.debounce_algo";
+const WIRELESS_POLLRATE: &str = "corsair.wireless_pollrate";
+const MIC_MUTE: &str = "corsair.mic_mute";
+const MIC_LEVEL: &str = "corsair.mic_level";
+const ANC_MODE: &str = "corsair.anc_mode";
+const EQ_PRESET: &str = "corsair.eq_preset";
 /// Shortcuts blocked by the hardware Windows lock: `(setting id, label, bit)`.
 const WINLOCK_SHORTCUTS: [(&str, &str, u8); 4] = [
     ("corsair.winlock.win", "Verrou : touche Windows", 1),
@@ -216,7 +253,15 @@ impl Device for CorsairDevice {
     fn status(&self) -> DeviceStatus {
         DeviceStatus {
             battery_pct: self.info.battery_pct,
+            charging: self.info.battery_status.map(|s| s == 1),
             ..Default::default()
+        }
+    }
+
+    fn refresh_status(&mut self) {
+        self.refresh_battery();
+        if let Some(ref mut cs) = self.cooling_state {
+            cs.refresh(&mut self.transport);
         }
     }
 
@@ -246,6 +291,21 @@ impl Device for CorsairDevice {
             }
             if let Some(v) = c.radiator_size {
                 out.push(DeviceSpec::simple("Taille du radiateur", format!("{v} mm")));
+            }
+            if let Some(v) = c.corsair_device_id {
+                out.push(DeviceSpec::expert(
+                    "ID iCUE LINK",
+                    format!("0x{v:08X}"),
+                    true,
+                ));
+            }
+        }
+        if let Some(ref cs) = self.cooling_state {
+            for (idx, &t) in cs.temps_c.iter().enumerate() {
+                out.push(DeviceSpec::simple(
+                    format!("Température sonde #{}", idx + 1),
+                    format!("{t:.1} °C"),
+                ));
             }
         }
         if i.esports_switch_on == Some(true) {
@@ -354,21 +414,60 @@ impl Device for CorsairDevice {
                     Section::Input,
                     i.flashtap_enabled.unwrap_or(false),
                 )
-                .help("Le clavier gère lui-même deux touches opposées enfoncées : seule la dernière compte.")
+                .help("Le clavier gère lui-même deux touches opposées enfoncées.")
+                .stored_in_device(),
+            );
+            if let Some(mode) = i.flashtap_mode {
+                out.push(
+                    Setting::choice(
+                        FLASHTAP_MODE,
+                        "Mode FlashTap",
+                        Section::Input,
+                        vec![
+                            ChoiceOption::new("0", "Neutre"),
+                            ChoiceOption::new("1", "Dernière touche prioritaire"),
+                            ChoiceOption::new("2", "Première touche prioritaire"),
+                        ],
+                        &mode.to_string(),
+                    )
+                    .stored_in_device(),
+                );
+            }
+        }
+        if let Some(on) = i.rapid_trigger_enabled {
+            out.push(
+                Setting::toggle(RAPID_TRIGGER, "Rapid Trigger matériel", Section::Input, on)
+                    .help("Réinitialisation dynamique des touches magnétiques/optiques.")
+                    .stored_in_device(),
+            );
+        }
+        if let Some(on) = i.game_mode_enabled {
+            out.push(
+                Setting::toggle(GAME_MODE, "Mode Jeu", Section::Performance, on).stored_in_device(),
+            );
+        }
+        if let Some(on) = i.frow_lock_enabled {
+            out.push(
+                Setting::toggle(
+                    FROW_LOCK,
+                    "Verrouillage rangée F (Fn Lock)",
+                    Section::Input,
+                    on,
+                )
                 .stored_in_device(),
             );
         }
         if let Some(on) = i.debounce_enabled {
             let ms = i.debounce_timeout_ms.unwrap_or(30);
             out.push(
-                Setting::toggle(DEBOUNCE, "Anti-rebond matériel", Section::Input, on)
+                Setting::toggle(DEBOUNCE, "Anti-rebond matériel (appui)", Section::Input, on)
                     .expert()
                     .stored_in_device(),
             );
             out.push(
                 Setting::choice(
                     DEBOUNCE_MS,
-                    "Délai anti-rebond",
+                    "Délai anti-rebond (appui)",
                     Section::Input,
                     ms_options(),
                     &ms.to_string(),
@@ -378,34 +477,251 @@ impl Device for CorsairDevice {
                 .stored_in_device(),
             );
         }
-        if let Some(level) = i.mouse.as_ref().and_then(|m| m.lift_height) {
+        if let Some(on) = i.release_debounce_enabled {
+            let ms = i.release_debounce_timeout_ms.unwrap_or(5);
+            out.push(
+                Setting::toggle(
+                    RELEASE_DEBOUNCE,
+                    "Anti-rebond matériel (relâchement)",
+                    Section::Input,
+                    on,
+                )
+                .expert()
+                .stored_in_device(),
+            );
             out.push(
                 Setting::choice(
-                    LIFT_HEIGHT,
-                    "Distance de décrochage",
-                    Section::Performance,
-                    vec![
-                        ChoiceOption::new("0", "Basse"),
-                        ChoiceOption::new("1", "Moyenne"),
-                        ChoiceOption::new("2", "Haute"),
-                    ],
-                    &level.to_string(),
+                    RELEASE_DEBOUNCE_MS,
+                    "Délai anti-rebond (relâchement)",
+                    Section::Input,
+                    ms_options(),
+                    &ms.to_string(),
+                )
+                .expert()
+                .stored_in_device(),
+            );
+        }
+        if let Some(mode) = i.ms_dynamic_lighting {
+            out.push(
+                Setting::toggle(
+                    MS_DYNAMIC_LIGHTING,
+                    "Windows Dynamic Lighting",
+                    Section::Lighting,
+                    mode != 0,
+                )
+                .expert()
+                .stored_in_device(),
+            );
+        }
+        if let Some(pct) = i.screen_brightness_pct {
+            out.push(
+                Setting::slider(
+                    SCREEN_BRIGHTNESS,
+                    "Luminosité écran intégré",
+                    Section::Lighting,
+                    (0.0, 100.0, 5.0),
+                    "%",
+                    f64::from(pct),
                 )
                 .stored_in_device(),
             );
         }
-        if let Some(pct) = i.headset.as_ref().and_then(|h| h.sidetone_pct) {
-            out.push(
-                Setting::slider(
-                    setting_ids::SIDETONE,
-                    "Retour micro (sidetone)",
+        if let Some(ref m) = i.mouse {
+            if let Some(level) = m.lift_height {
+                out.push(
+                    Setting::choice(
+                        LIFT_HEIGHT,
+                        "Distance de décrochage (LOD)",
+                        Section::Performance,
+                        vec![
+                            ChoiceOption::new("1", "Très basse"),
+                            ChoiceOption::new("2", "Basse"),
+                            ChoiceOption::new("3", "Moyenne"),
+                            ChoiceOption::new("4", "Haute"),
+                            ChoiceOption::new("5", "Très haute"),
+                            ChoiceOption::new("6", "Calibrée"),
+                            ChoiceOption::new("7", "Ultra-basse"),
+                        ],
+                        &level.to_string(),
+                    )
+                    .stored_in_device(),
+                );
+            }
+            if let Some(on) = m.angle_snapping {
+                out.push(
+                    Setting::toggle(
+                        setting_ids::ANGLE_SNAPPING,
+                        "Lissage d'angle (Angle Snapping)",
+                        Section::Performance,
+                        on,
+                    )
+                    .stored_in_device(),
+                );
+            }
+            if let Some(on) = m.motion_sync {
+                out.push(
+                    Setting::toggle(MOTION_SYNC, "Motion Sync", Section::Performance, on)
+                        .help("Synchronise les rapports capteur sur l'intervalle USB.")
+                        .stored_in_device(),
+                );
+            }
+            if let Some(on) = m.ripple_control {
+                out.push(
+                    Setting::toggle(
+                        RIPPLE_CONTROL,
+                        "Contrôle de tremblement (Ripple Control)",
+                        Section::Performance,
+                        on,
+                    )
+                    .expert()
+                    .stored_in_device(),
+                );
+            }
+            if let Some(rate) = m.wireless_pollrate {
+                out.push(
+                    Setting::choice(
+                        WIRELESS_POLLRATE,
+                        "Fréquence d'envoi sans-fil",
+                        Section::Performance,
+                        polling_rate_options([125, 250, 500, 1000, 2000, 4000, 8000]),
+                        &rate.hz().to_string(),
+                    )
+                    .stored_in_device(),
+                );
+            }
+            if let Some(algo) = m.button_debounce_algo {
+                out.push(
+                    Setting::choice(
+                        DEBOUNCE_ALGO,
+                        "Algorithme anti-rebond clics",
+                        Section::Input,
+                        vec![
+                            ChoiceOption::new("0", "Latence minimale"),
+                            ChoiceOption::new("1", "Anti-rebond renforcé (No-Slam)"),
+                        ],
+                        &algo.to_string(),
+                    )
+                    .expert()
+                    .stored_in_device(),
+                );
+            }
+            if let Some(mode) = m.sensor_power_mode {
+                out.push(
+                    Setting::choice(
+                        SENSOR_POWER_MODE,
+                        "Mode d'alimentation capteur",
+                        Section::Power,
+                        vec![
+                            ChoiceOption::new("0", "Standard"),
+                            ChoiceOption::new("1", "Haute performance"),
+                            ChoiceOption::new("2", "Économie d'énergie"),
+                        ],
+                        &mode.min(2).to_string(),
+                    )
+                    .expert()
+                    .stored_in_device(),
+                );
+            }
+            if let Some(on) = m.power_saving_enabled {
+                out.push(
+                    Setting::toggle(POWER_SAVING, "Mode économie d'énergie", Section::Power, on)
+                        .stored_in_device(),
+                );
+            }
+            if let Some(on) = m.motion_power_saving {
+                out.push(
+                    Setting::toggle(
+                        MOTION_POWER_SAVING,
+                        "Économie d'énergie au repos",
+                        Section::Power,
+                        on,
+                    )
+                    .stored_in_device(),
+                );
+            }
+            if let Some(on) = m.auto_sleep_enabled {
+                out.push(
+                    Setting::toggle(AUTO_SLEEP, "Mise en veille automatique", Section::Power, on)
+                        .stored_in_device(),
+                );
+                let mins = m.auto_sleep_min.unwrap_or(15);
+                out.push(
+                    Setting::slider(
+                        AUTO_SLEEP_MIN,
+                        "Délai avant veille",
+                        Section::Power,
+                        (1.0, 60.0, 1.0),
+                        "min",
+                        f64::from(mins),
+                    )
+                    .stored_in_device(),
+                );
+            }
+        }
+        if let Some(ref h) = i.headset {
+            if let Some(pct) = h.sidetone_pct {
+                out.push(
+                    Setting::slider(
+                        setting_ids::SIDETONE,
+                        "Retour micro (sidetone)",
+                        Section::Audio,
+                        (0.0, 100.0, 1.0),
+                        "%",
+                        f64::from(pct),
+                    )
+                    .help("T'entendre dans le casque quand tu parles."),
+                );
+            }
+            if let Some(muted) = h.mic_muted {
+                out.push(Setting::toggle(
+                    MIC_MUTE,
+                    "Couper le micro",
+                    Section::Audio,
+                    muted,
+                ));
+            }
+            if let Some(pct) = h.mic_level_pct {
+                out.push(Setting::slider(
+                    MIC_LEVEL,
+                    "Volume micro matériel",
                     Section::Audio,
                     (0.0, 100.0, 1.0),
                     "%",
                     f64::from(pct),
-                )
-                .help("T'entendre dans le casque quand tu parles."),
-            );
+                ));
+            }
+            if let Some(mode) = h.anc_mode {
+                out.push(
+                    Setting::choice(
+                        ANC_MODE,
+                        "Réduction de bruit (ANC)",
+                        Section::Audio,
+                        vec![
+                            ChoiceOption::new("0", "Désactivée"),
+                            ChoiceOption::new("1", "Réduction de bruit active"),
+                            ChoiceOption::new("2", "Mode transparence"),
+                        ],
+                        &mode.to_string(),
+                    )
+                    .stored_in_device(),
+                );
+            }
+            if let Some(preset) = h.active_eq_preset {
+                out.push(
+                    Setting::choice(
+                        EQ_PRESET,
+                        "Préréglage égaliseur matériel",
+                        Section::Audio,
+                        CORSAIR_EQ_PRESETS
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, (name, _))| ChoiceOption::new(idx.to_string(), *name))
+                            .collect(),
+                        &preset.min(4).to_string(),
+                    )
+                    .stored_in_device(),
+                );
+            }
         }
         if i.kind == CorsairDeviceKind::Keyboard {
             for (sid, label, _) in INDICATOR_COLORS {
@@ -420,7 +736,20 @@ impl Device for CorsairDevice {
     }
 
     fn lighting(&mut self) -> Option<&mut dyn Lighting> {
-        (self.info.kind == CorsairDeviceKind::Keyboard).then_some(self as &mut dyn Lighting)
+        matches!(
+            self.info.kind,
+            CorsairDeviceKind::Keyboard
+                | CorsairDeviceKind::Mouse
+                | CorsairDeviceKind::Headset
+                | CorsairDeviceKind::CoolerHub
+        )
+        .then_some(self as &mut dyn Lighting)
+    }
+
+    fn cooling(&mut self) -> Option<&mut dyn Cooling> {
+        self.cooling_state
+            .is_some()
+            .then_some(self as &mut dyn Cooling)
     }
 
     fn pointer(&mut self) -> Option<&mut dyn PointerDevice> {
@@ -430,6 +759,13 @@ impl Device for CorsairDevice {
             .then_some(self as &mut dyn PointerDevice)
     }
 
+    fn equalizer(&mut self) -> Option<&mut dyn Equalizer> {
+        self.info
+            .headset
+            .is_some()
+            .then_some(self as &mut dyn Equalizer)
+    }
+
     fn onboard(&mut self) -> Option<&mut dyn OnboardMemory> {
         (!self.info.hwp_profiles.is_empty() || self.info.kind == CorsairDeviceKind::Keyboard)
             .then_some(self as &mut dyn OnboardMemory)
@@ -437,7 +773,7 @@ impl Device for CorsairDevice {
 
     fn diagnostic_lines(&self) -> Vec<String> {
         vec![format!(
-            "Corsair Bragi : report {} o | FlashTap 0xF5 = {}",
+            "Corsair Bragi : report {} o | FlashTap 0xFB = {}",
             self.info.out_report_len, self.info.flashtap_probe
         )]
     }
@@ -476,6 +812,12 @@ impl Device for CorsairDevice {
             HW_PROFILE => self.set_active_hw_profile(parsed(value)?)?,
             setting_ids::WIN_LOCK => self.set_hw_winlock(flag(value)?)?,
             setting_ids::HW_SOCD => self.set_flashtap(flag(value)?)?,
+            FLASHTAP_MODE => self.set_flashtap_mode(parsed(value)?)?,
+            RAPID_TRIGGER => self.set_rapid_trigger(flag(value)?)?,
+            GAME_MODE => self.set_game_mode(flag(value)?)?,
+            FROW_LOCK => self.set_frow_lock(flag(value)?)?,
+            MS_DYNAMIC_LIGHTING => self.set_ms_dynamic_lighting(u8::from(flag(value)?))?,
+            SCREEN_BRIGHTNESS => self.set_screen_brightness_pct(number(value)? as u8)?,
             DEBOUNCE => {
                 let ms = self.info.debounce_timeout_ms.unwrap_or(30);
                 self.set_hw_debounce(flag(value)?, ms)?;
@@ -484,11 +826,52 @@ impl Device for CorsairDevice {
                 let on = self.info.debounce_enabled.unwrap_or(true);
                 self.set_hw_debounce(on, parsed(value)?)?;
             }
+            RELEASE_DEBOUNCE => {
+                let ms = self.info.release_debounce_timeout_ms.unwrap_or(5);
+                self.set_release_debounce(flag(value)?, ms)?;
+            }
+            RELEASE_DEBOUNCE_MS => {
+                let on = self.info.release_debounce_enabled.unwrap_or(true);
+                self.set_release_debounce(on, parsed(value)?)?;
+            }
             LIFT_HEIGHT => self.set_mouse_lift_height(parsed(value)?)?,
+            setting_ids::ANGLE_SNAPPING => self.set_mouse_angle_snapping(flag(value)?)?,
+            MOTION_SYNC => self.set_mouse_motion_sync(flag(value)?)?,
+            RIPPLE_CONTROL => self.set_mouse_ripple_control(flag(value)?)?,
+            POWER_SAVING => self.set_mouse_power_saving(flag(value)?)?,
+            MOTION_POWER_SAVING => self.set_mouse_motion_power_saving(flag(value)?)?,
+            AUTO_SLEEP => {
+                let mins = self
+                    .info
+                    .mouse
+                    .as_ref()
+                    .and_then(|m| m.auto_sleep_min)
+                    .unwrap_or(15);
+                self.set_mouse_auto_sleep(flag(value)?, mins)?;
+            }
+            AUTO_SLEEP_MIN => {
+                let on = self
+                    .info
+                    .mouse
+                    .as_ref()
+                    .and_then(|m| m.auto_sleep_enabled)
+                    .unwrap_or(true);
+                self.set_mouse_auto_sleep(on, number(value)? as u16)?;
+            }
+            SENSOR_POWER_MODE => self.set_mouse_sensor_power_mode(parsed(value)?)?,
+            DEBOUNCE_ALGO => self.set_mouse_debounce_algo(parsed(value)?)?,
+            WIRELESS_POLLRATE => {
+                let rate = PollingRate::from_hz(parsed(value)?).context("fréquence invalide")?;
+                self.set_mouse_wireless_pollrate(rate)?;
+            }
             setting_ids::SIDETONE => {
                 let pct = number(value)? as u8;
                 self.set_headset_sidetone(pct, pct == 0)?;
             }
+            MIC_MUTE => self.set_headset_mic_muted(flag(value)?)?,
+            MIC_LEVEL => self.set_headset_mic_level(number(value)? as u8)?,
+            ANC_MODE => self.set_headset_anc_mode(parsed(value)?)?,
+            EQ_PRESET => self.set_headset_eq_preset(parsed(value)?)?,
             other => {
                 if let Some(&(_, _, prop_id)) =
                     INDICATOR_COLORS.iter().find(|(sid, _, _)| *sid == other)
@@ -520,34 +903,77 @@ impl Device for CorsairDevice {
 
 impl Lighting for CorsairDevice {
     fn zones(&self) -> Vec<Zone> {
-        if self.info.kind != CorsairDeviceKind::Keyboard {
-            return Vec::new();
-        }
-        let (_, keys) = self.active_keymap();
-        let raw_keys = layout_for_device(self.info.vid, self.info.pid)
-            .map(|d| d.keys)
-            .unwrap_or(K70_TKL_KEYS);
-        let leds = keys
-            .iter()
-            .map(|k| {
-                let raw = raw_keys
+        match self.info.kind {
+            CorsairDeviceKind::Keyboard => {
+                let (_, keys) = self.active_keymap();
+                let raw_keys = layout_for_device(self.info.vid, self.info.pid)
+                    .map(|d| d.keys)
+                    .unwrap_or(K70_TKL_KEYS);
+                let leds = keys
                     .iter()
-                    .find(|r| r.led_index == k.led_index)
-                    .unwrap_or(k);
-                let mut led = Led::at(k.label_qwerty, raw.norm_x(), raw.norm_y());
-                if let Some(code) = k.code() {
-                    led = led.key(code);
-                }
-                led
-            })
-            .collect();
-        vec![Zone {
-            id: "keys".into(),
-            name: "Touches & voyants".into(),
-            kind: ZoneKind::Matrix,
-            leds,
-            resizable: None,
-        }]
+                    .map(|k| {
+                        let raw = raw_keys
+                            .iter()
+                            .find(|r| r.led_index == k.led_index)
+                            .unwrap_or(k);
+                        let mut led = Led::at(k.label_qwerty, raw.norm_x(), raw.norm_y());
+                        if let Some(code) = k.code() {
+                            led = led.key(code);
+                        }
+                        led
+                    })
+                    .collect();
+                vec![Zone {
+                    id: "keys".into(),
+                    name: "Touches & voyants".into(),
+                    kind: ZoneKind::Matrix,
+                    leds,
+                    resizable: None,
+                }]
+            }
+            CorsairDeviceKind::Mouse => {
+                let mut z = Zone::linear(
+                    "mouse_rgb",
+                    "Zones souris",
+                    self.info.generic_led_count.max(1),
+                    0.5,
+                );
+                z.resizable = Some((1, 20));
+                vec![z]
+            }
+            CorsairDeviceKind::Headset => {
+                let mut z = Zone::linear(
+                    "headset_rgb",
+                    "Zones casque",
+                    self.info.generic_led_count.max(1),
+                    0.5,
+                );
+                z.resizable = Some((1, 16));
+                vec![z]
+            }
+            CorsairDeviceKind::CoolerHub => {
+                let mut z = Zone::linear(
+                    "hub_rgb",
+                    "Éclairage hub / ventilateurs",
+                    self.info.generic_led_count.max(1),
+                    0.5,
+                );
+                z.resizable = Some((1, 520));
+                vec![z]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn resize_zone(&mut self, zone_id: &str, led_count: u16) -> Result<()> {
+        let max = match (self.info.kind, zone_id) {
+            (CorsairDeviceKind::Mouse, "mouse_rgb") => 20,
+            (CorsairDeviceKind::Headset, "headset_rgb") => 16,
+            (CorsairDeviceKind::CoolerHub, "hub_rgb") => 520,
+            _ => bail!("Zone « {zone_id} » non redimensionnable"),
+        };
+        self.info.generic_led_count = (led_count as usize).clamp(1, max);
+        Ok(())
     }
 
     fn hardware_effects(&self) -> Vec<HardwareEffect> {
@@ -591,18 +1017,30 @@ impl Lighting for CorsairDevice {
     }
 
     fn set_frame(&mut self, colors: &[Rgb]) -> Result<()> {
-        if self.info.kind != CorsairDeviceKind::Keyboard {
-            return Ok(());
-        }
-        let (led_count, keys) = self.active_keymap();
-        let mut frame = vec![Rgb::BLACK; led_count];
-        for (key, &col) in keys.iter().zip(colors) {
-            if key.led_index < led_count {
-                frame[key.led_index] = col;
+        match self.info.kind {
+            CorsairDeviceKind::Keyboard => {
+                let (led_count, keys) = self.active_keymap();
+                let mut frame = vec![Rgb::BLACK; led_count];
+                for (key, &col) in keys.iter().zip(colors) {
+                    if key.led_index < led_count {
+                        frame[key.led_index] = col;
+                    }
+                }
+                self.write_raw_frame(&frame)?;
+                Ok(())
             }
+            CorsairDeviceKind::Mouse
+            | CorsairDeviceKind::Headset
+            | CorsairDeviceKind::CoolerHub => {
+                let mut frame = colors.to_vec();
+                if self.info.pid == PID_ICUE_LINK_HUB {
+                    apply_icue_link_current_limit(&mut frame);
+                }
+                self.write_raw_frame(&frame)?;
+                Ok(())
+            }
+            _ => Ok(()),
         }
-        self.write_raw_frame(&frame)?;
-        Ok(())
     }
 
     fn apply_hardware_effect(&mut self, req: &EffectRequest) -> Result<()> {
@@ -627,6 +1065,142 @@ impl Lighting for CorsairDevice {
     }
 }
 
+/// Standard Corsair 10-band headset hardware EQ presets (32 Hz .. 16 kHz).
+pub(crate) const CORSAIR_EQ_FREQS_HZ: [u16; 10] =
+    [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
+pub(crate) const CORSAIR_EQ_PRESETS: [(&str, [i8; 10]); 5] = [
+    ("Pure Direct", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("Movie Theater", [2, 3, 2, 1, 0, 0, 1, 2, 3, 2]),
+    ("FPS Competition", [-2, -1, 0, 1, 2, 3, 4, 3, 2, 1]),
+    ("Clear Chat", [-3, -2, -1, 1, 3, 4, 3, 1, 0, -1]),
+    ("Bass Boost", [6, 5, 4, 2, 0, 0, 0, 1, 1, 0]),
+];
+
+impl Cooling for CorsairDevice {
+    fn fans(&self) -> Vec<FanInfo> {
+        self.cooling_state
+            .as_ref()
+            .map(|cs| cs.fans())
+            .unwrap_or_default()
+    }
+
+    fn refresh(&mut self) {
+        if let Some(ref mut cs) = self.cooling_state {
+            cs.refresh(&mut self.transport);
+        }
+    }
+
+    fn set_fan(&mut self, fan: Option<&str>, target: FanTarget) -> Result<()> {
+        let Some(ref mut cs) = self.cooling_state else {
+            bail!("Refroidissement non pris en charge sur cet appareil Corsair");
+        };
+        cs.set_fan(&mut self.transport, fan, target)
+    }
+
+    fn overridden(&self) -> bool {
+        self.cooling_state.as_ref().is_some_and(|cs| cs.overridden)
+    }
+
+    fn restore_firmware_control(&mut self) -> Result<()> {
+        let Some(ref mut cs) = self.cooling_state else {
+            return Ok(());
+        };
+        cs.restore_firmware_control(&mut self.transport)
+    }
+
+    fn keep_alive_interval(&self) -> Option<Duration> {
+        self.cooling_state
+            .as_ref()
+            .and_then(|cs| cs.keep_alive_interval())
+    }
+
+    fn keep_alive(&mut self) -> Result<()> {
+        if let Some(ref mut cs) = self.cooling_state {
+            cs.keep_alive(&mut self.transport)?;
+        }
+        Ok(())
+    }
+}
+
+impl Equalizer for CorsairDevice {
+    fn eq_info(&self) -> Option<EqInfo> {
+        let h = self.info.headset.as_ref()?;
+        let active_idx = h.active_eq_preset.unwrap_or(0).min(4) as usize;
+        let gains_db = CORSAIR_EQ_PRESETS[active_idx].1.to_vec();
+        let presets = CORSAIR_EQ_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(idx, (name, gains))| EqPresetInfo {
+                id: idx.to_string(),
+                name: (*name).to_string(),
+                gains_db: gains.to_vec(),
+            })
+            .collect();
+        Some(EqInfo {
+            band_count: CORSAIR_EQ_FREQS_HZ.len(),
+            min_db: -12,
+            max_db: 12,
+            frequencies_hz: CORSAIR_EQ_FREQS_HZ.to_vec(),
+            gains_db,
+            presets,
+        })
+    }
+
+    fn set_eq_gains(&mut self, gains: &[i8]) -> Result<()> {
+        if self.info.headset.is_none() {
+            bail!("Égaliseur indisponible sur cet appareil");
+        }
+        // Match the closest hardware EQ preset slot (0..=4) and activate it on the headset.
+        let mut best_idx = 0u8;
+        let mut best_dist = i32::MAX;
+        for (idx, (_, preset_gains)) in CORSAIR_EQ_PRESETS.iter().enumerate() {
+            let dist: i32 = preset_gains
+                .iter()
+                .zip(gains.iter())
+                .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs())
+                .sum();
+            if dist < best_dist {
+                best_dist = dist;
+                best_idx = idx as u8;
+            }
+        }
+        self.set_headset_eq_preset(best_idx)
+            .map_err(anyhow::Error::from)
+    }
+}
+
+fn lift_height_label(level: u8) -> &'static str {
+    match level {
+        1 => "Très basse",
+        2 => "Basse",
+        3 => "Moyenne",
+        4 => "Haute",
+        5 => "Très haute",
+        6 => "Calibrée",
+        7 => "Ultra-basse",
+        _ => "Moyenne",
+    }
+}
+
+fn lift_height_from_str(s: &str) -> Option<u8> {
+    if let Ok(n) = s.parse::<u8>()
+        && (1..=7).contains(&n)
+    {
+        return Some(n);
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "ultra-basse" | "lower" => Some(7),
+        "très basse" | "lowest" => Some(1),
+        "basse" | "low" => Some(2),
+        "moyenne" | "medium" => Some(3),
+        "haute" | "high" => Some(4),
+        "très haute" | "highest" => Some(5),
+        "calibrée" | "calibrated" => Some(6),
+        _ => None,
+    }
+}
+
 impl PointerDevice for CorsairDevice {
     fn pointer_info(&self) -> Option<PointerDpiInfo> {
         let m = self.info.mouse.as_ref()?;
@@ -644,9 +1218,9 @@ impl PointerDevice for CorsairDevice {
             min_dpi: 100,
             max_dpi: 30000,
             step_dpi: 50,
-            independent_xy: false,
-            supports_lod: false,
-            lod: None,
+            independent_xy: m.independent_xy,
+            supports_lod: m.lift_height.is_some(),
+            lod: m.lift_height.map(|l| lift_height_label(l).to_string()),
             stages: m.dpi_stages.to_vec(),
             active_stage: Some(active),
             report_rate_hz: self.info.pollrate.map(|p| p.hz()),
@@ -654,15 +1228,23 @@ impl PointerDevice for CorsairDevice {
         })
     }
 
-    fn set_dpi(&mut self, x: u16, _y: Option<u16>) -> Result<()> {
+    fn set_dpi(&mut self, x: u16, y: Option<u16>) -> Result<()> {
         let stage = self
             .info
             .mouse
             .as_ref()
             .map(|m| m.active_stage)
             .unwrap_or(0);
-        self.set_mouse_dpi_stage(stage, x)
+        self.set_mouse_dpi_stage_xy(stage, x, y.unwrap_or(x))
             .map_err(anyhow::Error::from)
+    }
+
+    fn set_dpi_with_lod(&mut self, x: u16, y: Option<u16>, lod: Option<&str>) -> Result<()> {
+        self.set_dpi(x, y)?;
+        if let Some(l) = lod.and_then(lift_height_from_str) {
+            self.set_mouse_lift_height(l)?;
+        }
+        Ok(())
     }
 
     fn set_dpi_stage(&mut self, stage: usize, dpi: u16) -> Result<()> {
@@ -729,16 +1311,7 @@ impl OnboardMemory for CorsairDevice {
     }
 
     fn onboard_backups(&self) -> Vec<OnboardBackupEntry> {
-        crate::list_corsair_backups()
-            .into_iter()
-            .map(|b| OnboardBackupEntry {
-                file: b.file,
-                tag: b.tag,
-                sector_hex: b.file_id_hex,
-                size: b.size,
-                created_ms: b.created_ms,
-            })
-            .collect()
+        crate::hwp::HWP_BACKUPS.list()
     }
 
     fn restore_onboard_backup(&mut self, file: &str) -> Result<String> {
@@ -824,20 +1397,29 @@ mod tests {
                 out_report_len: 1025,
                 in_report_len: 1025,
                 lighting_endpoint: endpoint,
+                generic_led_count: 0,
                 battery_pct: None,
                 battery_status: None,
                 hw_winlock: None,
                 winlock_shortcuts_mask: None,
                 debounce_enabled: None,
                 debounce_timeout_ms: None,
+                release_debounce_enabled: None,
+                release_debounce_timeout_ms: None,
                 esports_switch_on: None,
                 active_hw_profile: Some(0),
                 storage_total_kb: None,
                 storage_free_kb: None,
                 flashtap_supported: false,
                 flashtap_enabled: None,
+                flashtap_mode: None,
                 flashtap_probe: String::new(),
                 rapid_trigger_supported: false,
+                rapid_trigger_enabled: None,
+                game_mode_enabled: None,
+                frow_lock_enabled: None,
+                ms_dynamic_lighting: None,
+                screen_brightness_pct: None,
                 hwp_profiles: Vec::new(),
                 mouse: None,
                 headset: None,
@@ -933,5 +1515,100 @@ mod tests {
         };
         assert!(dev.apply_hardware_effect(&req).is_err());
         assert!(io.writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn bragi_v2_mouse_settings_pointer_and_rgb_work_end_to_end() {
+        let io = RecordingHid::new();
+        let mut dev = fake_kb(io.clone(), LightingEndpoint::Planar0x01);
+        dev.info.kind = CorsairDeviceKind::Mouse;
+        dev.info.generic_led_count = 4;
+        dev.info.battery_pct = Some(75);
+        dev.info.battery_status = Some(1); // Charging
+        dev.info.mouse = Some(crate::CorsairMouseCaps {
+            dpi_stages: [800, 1600, 3200, 6400, 12000],
+            sniper_dpi: Some(400),
+            active_stage: 1,
+            current_dpi_x: Some(1600),
+            current_dpi_y: Some(1600),
+            independent_xy: true,
+            lift_height: Some(3),
+            motion_sync: Some(false),
+            ripple_control: Some(false),
+            angle_snapping: Some(false),
+            power_saving_enabled: Some(false),
+            motion_power_saving: Some(false),
+            sensor_power_mode: Some(0),
+            button_debounce_algo: Some(0),
+            wireless_pollrate: Some(PollingRate::Hz1000),
+            wireless_pollrate_support: Some(0xFF),
+            auto_sleep_enabled: Some(true),
+            auto_sleep_min: Some(15),
+        });
+
+        assert_eq!(dev.status().charging, Some(true));
+        let pinfo = dev.pointer_info().unwrap();
+        assert!(pinfo.independent_xy);
+        assert!(pinfo.supports_lod);
+        assert_eq!(pinfo.lod.as_deref(), Some("Moyenne"));
+
+        // Verify corrected PropertyIds: AngleSnapping=0x07, MotionSync=0x0113, LiftHeight=0x06
+        dev.apply_setting(setting_ids::ANGLE_SNAPPING, &Value::Bool(true))
+            .unwrap();
+        dev.apply_setting(MOTION_SYNC, &Value::Bool(true)).unwrap();
+        dev.apply_setting(LIFT_HEIGHT, &Value::Text("2".into()))
+            .unwrap();
+        dev.set_frame(&[Rgb::RED, Rgb::GREEN, Rgb::BLUE, Rgb::WHITE])
+            .unwrap();
+
+        let w = io.writes.lock().unwrap();
+        assert!(
+            w.iter()
+                .any(|p| p[2] == CMD_SET && p[3] == PROP_ANGLE_SNAPPING_ENABLED && p[4] == 0)
+        );
+        assert!(w.iter().any(|p| p[2] == CMD_SET
+            && p[3] == (PROP_EXT_MOTION_SYNC & 0xFF) as u8
+            && p[4] == (PROP_EXT_MOTION_SYNC >> 8) as u8));
+        assert!(
+            w.iter()
+                .any(|p| p[2] == CMD_SET && p[3] == PROP_LIFT_HEIGHT && p[5] == 2)
+        );
+        assert!(w.iter().any(|p| p[2] == CMD_WRITE_DATA));
+    }
+
+    #[test]
+    fn bragi_v2_headset_eq_anc_and_rgb_work_end_to_end() {
+        let io = RecordingHid::new();
+        let mut dev = fake_kb(io.clone(), LightingEndpoint::Planar0x01);
+        dev.info.kind = CorsairDeviceKind::Headset;
+        dev.info.generic_led_count = 2;
+        dev.info.headset = Some(crate::CorsairHeadsetCaps {
+            sidetone_muted: Some(false),
+            sidetone_pct: Some(40),
+            mic_muted: Some(false),
+            mic_level_pct: Some(80),
+            active_eq_preset: Some(0),
+            anc_mode: Some(0),
+        });
+
+        assert!(dev.equalizer().is_some());
+        let eq = dev.eq_info().unwrap();
+        assert_eq!(eq.band_count, 10);
+        assert_eq!(eq.presets.len(), 5);
+
+        dev.apply_setting(ANC_MODE, &Value::Text("2".into()))
+            .unwrap();
+        dev.set_eq_gains(&CORSAIR_EQ_PRESETS[4].1).unwrap();
+        dev.set_frame(&[Rgb::CYAN, Rgb::new(255, 0, 255)]).unwrap();
+
+        let w = io.writes.lock().unwrap();
+        assert!(
+            w.iter()
+                .any(|p| p[2] == CMD_SET && p[3] == PROP_ANC_MODE && p[5] == 2)
+        );
+        assert!(
+            w.iter()
+                .any(|p| p[2] == CMD_SET && p[3] == PROP_ACTIVE_EQ_PRESET && p[5] == 4)
+        );
     }
 }

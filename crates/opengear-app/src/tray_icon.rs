@@ -1569,6 +1569,18 @@ pub fn install_to_windows(
     }
 }
 
+/// Validate an `OpenGear` uninstall target before interpolating it into `cmd.exe /C rmdir`.
+fn is_safe_install_dir_for_cmd(dir: &Path) -> bool {
+    let Some(s) = dir.to_str() else {
+        return false;
+    };
+    !s.chars()
+        .any(|c| matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '\n' | '\r'))
+        && dir.is_absolute()
+        && dir.file_name() == Some(std::ffi::OsStr::new("OpenGear"))
+        && dir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("Programs"))
+}
+
 /// Cleanly uninstall OpenGear shortcuts, elevated/legacy autostart entries, uninstall key, and install folder.
 pub fn uninstall_from_windows() -> Result<()> {
     #[cfg(windows)]
@@ -1607,11 +1619,8 @@ pub fn uninstall_from_windows() -> Result<()> {
         let install_dir = PathBuf::from(&local_app_data)
             .join("Programs")
             .join("OpenGear");
-        let is_expected_target = install_dir.file_name() == Some(OsStr::new("OpenGear"))
-            && install_dir.parent().and_then(|p| p.file_name()) == Some(OsStr::new("Programs"))
-            && install_dir.is_absolute();
         anyhow::ensure!(
-            is_expected_target,
+            is_safe_install_dir_for_cmd(&install_dir),
             "Chemin d'installation inattendu refusé : {}",
             install_dir.display()
         );
@@ -1696,5 +1705,18 @@ mod tests {
         let trunc = format_tray_tooltip(&long);
         assert!(trunc.chars().count() <= 120);
         assert!(trunc.ends_with('…'));
+    }
+
+    #[test]
+    fn install_dir_guard_rejects_cmd_metacharacters() {
+        assert!(is_safe_install_dir_for_cmd(Path::new(
+            r"C:\Users\Alice\AppData\Local\Programs\OpenGear"
+        )));
+        assert!(!is_safe_install_dir_for_cmd(Path::new(
+            r#"C:\Users\A" & calc\Programs\OpenGear"#
+        )));
+        assert!(!is_safe_install_dir_for_cmd(Path::new(
+            r"C:\Users\Alice\Desktop\OpenGear"
+        )));
     }
 }

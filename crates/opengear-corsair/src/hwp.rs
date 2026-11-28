@@ -233,15 +233,14 @@ pub struct HwpProfileInfo {
     pub raw_profile: Vec<u8>,
 }
 
+pub(crate) const HWP_BACKUPS: opengear_core::BackupStore = opengear_core::BackupStore {
+    subdir: "corsair",
+    prefix: "file",
+};
+
 /// Durable Corsair backup folder: `%APPDATA%\OpenGear\backups\corsair`.
 pub fn corsair_backup_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("OpenGear")
-        .join("backups")
-        .join("corsair")
+    HWP_BACKUPS.dir()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -254,50 +253,25 @@ pub struct CorsairFlashBackup {
 }
 
 fn parse_corsair_backup_name(name: &str) -> Option<(u16, String, u64)> {
-    let hex = name.strip_prefix("file")?.get(..4)?;
-    let fid = u16::from_str_radix(hex, 16).ok()?;
-    if name.as_bytes().get(8) != Some(&b'_') {
-        return None;
-    }
-    let rest = name.get(9..)?.strip_suffix(".bin")?;
-    let (tag, ms) = rest.rsplit_once('_')?;
-    let ms: u64 = ms.parse().ok()?;
-    if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return None;
-    }
-    Some((fid, tag.to_string(), ms))
+    HWP_BACKUPS.parse_name(name)
 }
 
 pub fn list_corsair_backups() -> Vec<CorsairFlashBackup> {
-    let Ok(rd) = std::fs::read_dir(corsair_backup_dir()) else {
-        return Vec::new();
-    };
-    let mut out: Vec<CorsairFlashBackup> = rd
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            let (fid, tag, ms) = parse_corsair_backup_name(&name)?;
-            let size = e.metadata().ok()?.len();
-            Some(CorsairFlashBackup {
-                file: name,
-                file_id_hex: format!("0x{fid:04X}"),
-                tag,
-                created_ms: ms,
-                size,
-            })
+    HWP_BACKUPS
+        .list()
+        .into_iter()
+        .map(|b| CorsairFlashBackup {
+            file: b.file,
+            file_id_hex: b.sector_hex,
+            tag: b.tag,
+            created_ms: b.created_ms,
+            size: b.size,
         })
-        .collect();
-    out.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
-    out
+        .collect()
 }
 
 pub fn corsair_backup_path_for(file_name: &str) -> Option<PathBuf> {
-    if file_name.contains(['/', '\\', ':']) || file_name.contains("..") {
-        return None;
-    }
-    parse_corsair_backup_name(file_name)?;
-    let path = corsair_backup_dir().join(file_name);
-    path.is_file().then_some(path)
+    HWP_BACKUPS.path_for(file_name)
 }
 
 pub(crate) fn save_corsair_backup_to(
@@ -306,18 +280,55 @@ pub(crate) fn save_corsair_backup_to(
     tag: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, BragiError> {
-    std::fs::create_dir_all(dir).map_err(|_| {
-        BragiError::Protocol(0x04, "Impossible de créer le dossier de sauvegarde Corsair")
-    })?;
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let path = dir.join(format!("file{file_id:04X}_{tag}_{ms}.bin"));
-    std::fs::write(&path, bytes).map_err(|_| {
-        BragiError::Protocol(0x04, "Impossible d'écrire la sauvegarde Flash Corsair")
-    })?;
-    Ok(path)
+    HWP_BACKUPS
+        .save_to(dir, file_id, tag, bytes, Some(20))
+        .map_err(|_| BragiError::Protocol(0x04, "Impossible d'écrire la sauvegarde Flash Corsair"))
+}
+
+pub(crate) fn write_verified_with_rollback<C, W, R>(
+    ctx: &mut C,
+    new_bytes: &[u8],
+    orig_bytes: &[u8],
+    fail_msg: &'static str,
+    mut write_fn: W,
+    mut read_fn: R,
+) -> Result<(), BragiError>
+where
+    W: FnMut(&mut C, &[u8]) -> Result<(), BragiError>,
+    R: FnMut(&mut C) -> Result<Vec<u8>, BragiError>,
+{
+    if let Err(e) = write_fn(ctx, new_bytes) {
+        let _ = write_fn(ctx, orig_bytes);
+        return Err(e);
+    }
+    match read_fn(ctx) {
+        Ok(verify) if verify == new_bytes => Ok(()),
+        Ok(_) => {
+            let _ = write_fn(ctx, orig_bytes);
+            Err(BragiError::Protocol(0x04, fail_msg))
+        }
+        Err(e) => {
+            let _ = write_fn(ctx, orig_bytes);
+            Err(e)
+        }
+    }
+}
+
+fn write_bragi_file_verified(
+    t: &mut BragiTransport,
+    file_id: u16,
+    new_bytes: &[u8],
+    orig_bytes: &[u8],
+    fail_msg: &'static str,
+) -> Result<(), BragiError> {
+    write_verified_with_rollback(
+        t,
+        new_bytes,
+        orig_bytes,
+        fail_msg,
+        |tr, b| tr.write_file(file_id, b),
+        |tr| tr.read_file(file_id),
+    )
 }
 
 pub fn restore_corsair_backup(t: &mut BragiTransport, file_name: &str) -> Result<u16, BragiError> {
@@ -337,14 +348,16 @@ pub fn restore_corsair_backup(t: &mut BragiTransport, file_name: &str) -> Result
             "Taille de sauvegarde Corsair invalide",
         ));
     }
-    t.write_file(file_id, &bytes)?;
-    let verify = t.read_file(file_id)?;
-    if verify != bytes {
-        return Err(BragiError::Protocol(
-            0x04,
-            "Vérification restauration Corsair échouée",
-        ));
-    }
+    // Backup current flash contents before restoring so verification failures roll back safely.
+    let orig = t.read_file(file_id)?;
+    save_corsair_backup_to(&corsair_backup_dir(), file_id, "prerestore", &orig)?;
+    write_bragi_file_verified(
+        t,
+        file_id,
+        &bytes,
+        &orig,
+        "Vérification restauration Corsair échouée (rollback appliqué)",
+    )?;
     Ok(file_id)
 }
 
@@ -529,36 +542,26 @@ pub fn flash_hwp_profile_lighting(
     let encoded = new_layer.encode();
 
     // 3. Write lighting file reliably & verify exact read-back, rolling back on failure
-    if let Err(e) = t.write_file(existing.file_id, &encoded) {
-        let _ = t.write_file(existing.file_id, &orig_l);
-        return Err(e);
-    }
-    let verify = t.read_file(existing.file_id)?;
-    if verify != encoded {
-        let _ = t.write_file(existing.file_id, &orig_l);
-        return Err(BragiError::Protocol(
-            0x04,
-            "Échec vérification lecture après écriture Flash HWP (rollback appliqué)",
-        ));
-    }
+    write_bragi_file_verified(
+        t,
+        existing.file_id,
+        &encoded,
+        &orig_l,
+        "Échec vérification lecture après écriture Flash HWP (rollback appliqué)",
+    )?;
 
     // 4. Optionally update UTF-8 profile name inside `Profile` (0xF11E) with read-back & rollback
     if let Some(name) = new_name {
         let trimmed = name.trim();
         if !trimmed.is_empty() && trimmed != profile.name {
             let new_prof = patch_profile_name_bytes(&orig_prof, trimmed)?;
-            if let Err(e) = t.write_file(profile.profile_file_id, &new_prof) {
-                let _ = t.write_file(profile.profile_file_id, &orig_prof);
-                return Err(e);
-            }
-            let verify_prof = t.read_file(profile.profile_file_id)?;
-            if verify_prof != new_prof {
-                let _ = t.write_file(profile.profile_file_id, &orig_prof);
-                return Err(BragiError::Protocol(
-                    0x04,
-                    "Échec vérification renommage profil Flash HWP (rollback appliqué)",
-                ));
-            }
+            write_bragi_file_verified(
+                t,
+                profile.profile_file_id,
+                &new_prof,
+                &orig_prof,
+                "Échec vérification renommage profil Flash HWP (rollback appliqué)",
+            )?;
         }
     }
 
@@ -616,5 +619,32 @@ mod tests {
         assert!(corsair_backup_path_for("file6D67_lighting_1.bin").is_none()); // missing in non-existent dir, valid syntax
         assert!(parse_corsair_backup_name("file6D67_lighting_1700000000.bin").is_some());
         assert!(parse_corsair_backup_name("bad_name.bin").is_none());
+    }
+
+    #[test]
+    fn rapid_backups_never_collide_and_verify_failure_rolls_back() {
+        let dir = std::env::temp_dir().join(format!("opengear_hwp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p1 = save_corsair_backup_to(&dir, 0x6D67, "prerestore", &[1, 2]).unwrap();
+        let p2 = save_corsair_backup_to(&dir, 0x6D67, "prerestore", &[3, 4]).unwrap();
+        assert_ne!(p1, p2);
+        assert!(parse_corsair_backup_name(p1.file_name().unwrap().to_str().unwrap()).is_some());
+        assert!(parse_corsair_backup_name(p2.file_name().unwrap().to_str().unwrap()).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut flash = vec![9u8, 8, 7];
+        let res = write_verified_with_rollback(
+            &mut flash,
+            &[1, 2, 3],
+            &[9, 8, 7],
+            "verify mismatch",
+            |f, b| {
+                *f = b.to_vec();
+                Ok(())
+            },
+            |_f| Ok(vec![0, 0, 0]),
+        );
+        assert!(res.is_err());
+        assert_eq!(flash, [9, 8, 7]);
     }
 }

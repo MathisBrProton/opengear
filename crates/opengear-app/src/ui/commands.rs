@@ -156,6 +156,14 @@ pub(crate) fn is_valid_power_guid(s: &str) -> bool {
         .all(|(p, len)| p.len() == len && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+pub(crate) fn normalize_profile_name(raw: &str) -> std::result::Result<String, String> {
+    let name = raw.trim().to_string();
+    if name.is_empty() {
+        return Err("Nom de profil manquant dans le JSON".into());
+    }
+    Ok(name)
+}
+
 pub(crate) fn check_import_size(raw: &str) -> std::result::Result<(), String> {
     if raw.len() > MAX_PROFILE_IMPORT_BYTES {
         return Err("Fichier profil trop volumineux (limite 2 Mo)".into());
@@ -269,16 +277,20 @@ impl BackendEngine {
         }
     }
 
+    fn cmd_device_id(p: &Value) -> std::result::Result<&str, String> {
+        p["device_id"]
+            .as_str()
+            .or_else(|| p["device"].as_str())
+            .ok_or_else(|| "device_id manquant".to_string())
+    }
+
     fn onboard_for_cmd(
         &mut self,
         p: &Value,
         missing_msg: &str,
     ) -> std::result::Result<&mut dyn opengear_core::onboard::OnboardMemory, String> {
-        let dev_id = p["device_id"]
-            .as_str()
-            .or_else(|| p["device"].as_str())
-            .ok_or("device_id manquant")?;
-        self.find_onboard_mut(Some(dev_id))
+        let dev_id = Self::cmd_device_id(p)?.to_string();
+        self.find_onboard_mut(Some(&dev_id))
             .ok_or_else(|| format!("{missing_msg} : {dev_id}"))
     }
 
@@ -287,11 +299,8 @@ impl BackendEngine {
         p: &Value,
         missing_msg: &str,
     ) -> std::result::Result<&mut dyn opengear_core::pointer::PointerDevice, String> {
-        let dev_id = p["device_id"]
-            .as_str()
-            .or_else(|| p["device"].as_str())
-            .ok_or("device_id manquant")?;
-        self.find_pointer_mut(Some(dev_id))
+        let dev_id = Self::cmd_device_id(p)?.to_string();
+        self.find_pointer_mut(Some(&dev_id))
             .ok_or_else(|| format!("{missing_msg} : {dev_id}"))
     }
 
@@ -1805,12 +1814,10 @@ impl BackendEngine {
             "profile_import_json" => {
                 let raw = p["json"].as_str().ok_or("JSON profil manquant")?;
                 check_import_size(raw)?;
-                let prof: KeyboardProfile =
+                let mut prof: KeyboardProfile =
                     serde_json::from_str(raw).map_err(|e| format!("JSON invalide : {e}"))?;
-                let name = prof.name.trim().to_string();
-                if name.is_empty() {
-                    return Err("Nom de profil manquant dans le JSON".into());
-                }
+                let name = normalize_profile_name(&prof.name)?;
+                prof.name = name.clone();
                 if let Some(existing) = self.config.profiles.iter_mut().find(|pr| pr.name == name) {
                     *existing = prof;
                 } else {
@@ -2252,7 +2259,8 @@ mod tests {
     use super::super::{is_allowed_origin, resolve_static_asset};
     use super::{
         battery_alert_step, changed_vendors, check_import_size, is_valid_power_guid,
-        mask_sensitive_data, mask_user_profile, parse_temp_source, pump_channel_index,
+        mask_sensitive_data, mask_user_profile, normalize_profile_name, parse_temp_source,
+        pump_channel_index,
     };
     use opengear_core::cooling::{FanChannelConfig, FanHeaderKind, FanTempSource};
 
@@ -2362,6 +2370,8 @@ mod tests {
         assert!(!is_valid_power_guid("not-a-guid"));
         assert!(check_import_size("ok").is_ok());
         assert!(check_import_size(&"x".repeat(2 * 1024 * 1024 + 1)).is_err());
+        assert_eq!(normalize_profile_name("  FPS  ").unwrap(), "FPS");
+        assert!(normalize_profile_name("   ").is_err());
     }
 
     #[test]

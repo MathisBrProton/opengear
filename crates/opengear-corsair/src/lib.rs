@@ -1,10 +1,15 @@
+pub mod asetek;
+pub mod bragi_cooling;
 pub mod commander;
 pub mod device;
 pub mod hwp;
 pub mod k70_tkl;
 pub mod keymap;
+pub mod legacy_headset;
 pub mod model;
+pub mod platinum;
 pub mod proto;
+pub mod psu;
 pub mod transport;
 
 pub use device::{

@@ -212,7 +212,26 @@ impl BragiTransport {
             }
         };
 
-        let dev = api.open_path(&cand.path_cstr)?;
+        let mut last_err = None;
+        let mut dev = None;
+        for attempt in 0..3 {
+            match api.open_path(&cand.path_cstr) {
+                Ok(d) => {
+                    dev = Some(d);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(60 * (attempt as u64 + 1)));
+                    }
+                }
+            }
+        }
+        let dev = match dev {
+            Some(d) => d,
+            None => return Err(BragiError::Hid(last_err.unwrap())),
+        };
 
         let mut transport = Self {
             dev: Box::new(HidApiIo(dev)),
@@ -249,22 +268,21 @@ impl BragiTransport {
         self.out_report_len.saturating_sub(1)
     }
 
-    pub fn drain_input(&mut self) {
-        for _ in 0..8 {
-            match self.dev.read_timeout(&mut self.rx_buf, 2) {
+    fn drain(&mut self, max_reads: usize, timeout_ms: i32) {
+        for _ in 0..max_reads {
+            match self.dev.read_timeout(&mut self.rx_buf, timeout_ms) {
                 Ok(n) if n > 0 => continue,
                 _ => break,
             }
         }
     }
 
+    pub fn drain_input(&mut self) {
+        self.drain(8, 2);
+    }
+
     pub fn drain_pending(&mut self) {
-        for _ in 0..64 {
-            match self.dev.read_timeout(&mut self.rx_buf, 0) {
-                Ok(n) if n > 0 => continue,
-                _ => break,
-            }
-        }
+        self.drain(64, 0);
     }
 
     /// Wait for the device to finish a USB re-enumeration (e.g. after a polling rate change)
@@ -556,6 +574,20 @@ impl BragiTransport {
     pub fn send_keepalive(&mut self) -> Result<(), BragiError> {
         let _ = self.exchange(&[self.magic(), CMD_KEEPALIVE])?;
         Ok(())
+    }
+
+    /// Send a Bragi command with optional payload bytes and verify `ERR_OK`.
+    pub fn send_command(&mut self, cmd: u8, args: &[u8]) -> Result<Vec<u8>, BragiError> {
+        let mut pkt = Vec::with_capacity(2 + args.len());
+        pkt.push(self.magic());
+        pkt.push(cmd);
+        pkt.extend_from_slice(args);
+        let rx = self.exchange(&pkt)?;
+        let err = rx.get(2).copied().unwrap_or(ERR_FAILED_OR_OPEN);
+        if err != ERR_OK {
+            return Err(BragiError::from_code(err));
+        }
+        Ok(rx)
     }
 
     pub fn describe_handle(&mut self, handle: u8) -> Result<usize, BragiError> {

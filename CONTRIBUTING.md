@@ -13,6 +13,19 @@ Ce document explique comment participer. Les règles techniques détaillées son
 | **Rédacteur technique** | Compléter les fiches de `docs/protocols/` à partir de sources publiques, sans code |
 | **Documentaliste** | Améliorer le README, traduire, clarifier les messages d'erreur |
 
+## Tâches ouvertes aux contributeurs
+
+Voir aussi [`docs/DEBT.md`](docs/DEBT.md) pour la liste complète des chantiers techniques :
+
+- **RGB RAM Corsair en SMBus natif (`opengear-corsair`)** : implémenter un `RamRgbBackend` pour
+  les barrettes Corsair Vengeance / Dominator (DDR4 `Kopis` et DDR5 `Falcata`) via `SmbusBus`
+  (avec support `I2C_SMBUS_BLOCK_DATA` dans `opengear-mainboard`, empreinte vérifiée en lecture
+  seule, verrou `lock_smbus()`, exclusion stricte des plages SPD/PMIC `0x50..=0x57` et tests
+  unitaires sur bus simulé).
+- **Validation sur matériel physique** : tester les pilotes Corsair récemment ajoutés (hubs Bragi /
+  iCUE LINK, AIOs Platinum / Pro XT / Elite / Asetek Pro, alimentations HXi / RMi, casques Legacy)
+  et remonter les logs de diagnostic.
+
 ## Avant de commencer
 
 1. Ouvre une issue (ou commente une issue existante) pour dire ce que tu veux faire, surtout
