@@ -11,3 +11,4 @@ serde.workspace = true
 hidapi.workspace = true
 tracing.workspace = true
 opengear-core.workspace = true
+opengear-platform.workspace = true

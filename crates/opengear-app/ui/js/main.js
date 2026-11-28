@@ -8,6 +8,7 @@ import { startRgbPreviewLoop } from "./rgb-preview.js";
 import { presetCard, viewHome } from "./views/home.js";
 import { viewLighting, buildOverridePayload } from "./views/lighting.js";
 import { renderFanCurve, renderSwFanCurve, getSwFanDraft, unifiedCoolingFans, viewPerformance } from "./views/performance.js";
+import { openVoiceCalibrationModal, renderVoiceEqSvg, viewVoice } from "./views/voice.js";
 import { startSocdPolling, viewInput } from "./views/input.js";
 import { viewProfiles } from "./views/profiles.js";
 import { renderEqSvg, viewDevices } from "./views/devices.js";
@@ -45,6 +46,7 @@ function render() {
       case "home": html = viewHome(); break;
       case "lighting": html = viewLighting(); break;
       case "performance": html = viewPerformance(); break;
+      case "voice": html = viewVoice(); break;
       case "input": html = viewInput(); break;
       case "profiles": html = viewProfiles(); break;
       case "devices": html = viewDevices(); break;
@@ -76,6 +78,7 @@ function afterRender() {
   local.lastPreviewSig = "";
   renderFanCurve();
   renderSwFanCurve();
+  renderVoiceEqSvg();
   document.querySelectorAll("[data-eq-svg]").forEach((svg) => renderEqSvg(svg.dataset.eqSvg));
   updateTelemetryDom(S.telemetry);
 }
@@ -837,6 +840,7 @@ const ACT = {
   selftest: (el) => call("run_selftest", {}, { btn: el, ok: "Auto-test terminé : rapport enregistré." }),
   "scan-hid": (el) => call("scan_hid", { all: el.dataset.all === "1" }, { btn: el, ok: "Bus HID analysé" }),
   "backups-refresh": () => loadBackups(),
+  "voice-calibrate": () => openVoiceCalibrationModal(),
   "ob-backup-restore": async (el) => {
     const r = await call("device_restore_backup", { device_id: devId(el), file: el.dataset.file, _label: el.dataset.label }, { btn: el });
     if (r) { Object.keys(local.drafts).forEach((k) => delete local.drafts[k]); loadBackups(); }
@@ -1080,6 +1084,29 @@ const CHANGE = {
 
 const INPUT = {
   label: (el) => updateLabel(el),
+  "range-val": (el) => {
+    const t = document.getElementById(el.dataset.target);
+    if (!t) return;
+    const v = Number(el.value);
+    const u = el.dataset.unit || "";
+    const txt = u === " dB" && el.min < 0 && v > 0 ? `+${v}${u}` : `${v}${u}`;
+    t.textContent = txt;
+  },
+  "voice-eq": (el) => {
+    const band = el.dataset.band;
+    const v = Number(el.value);
+    const lbl = document.getElementById(`vs-eq-${band}`);
+    if (lbl) lbl.textContent = `${v > 0 ? "+" : ""}${v.toFixed(1).replace(/\.0$/, "")} dB`;
+    const svg = document.getElementById("vs-eq-svg");
+    if (svg) {
+      svg.dataset[band] = String(v);
+      renderVoiceEqSvg({
+        low: Number(svg.dataset.low || 0),
+        mid: Number(svg.dataset.mid || 0),
+        high: Number(svg.dataset.high || 0),
+      });
+    }
+  },
   "lgt-draft": (el) => {
     updateLabel(el);
     const k = `${el.dataset.devId}|${el.dataset.zoneId || ""}`;

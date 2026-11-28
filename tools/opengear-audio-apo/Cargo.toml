@@ -1,0 +1,20 @@
+[package]
+name = "opengear-audio-apo"
+version = "0.5.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "opengear_audio_apo"
+crate-type = ["cdylib"]
+
+[dependencies]
+nnnoiseless = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[workspace]

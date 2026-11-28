@@ -41,6 +41,7 @@ const JS_RGB_PREVIEW: &[u8] = include_bytes!("../../ui/js/rgb-preview.js");
 const JS_VIEW_HOME: &[u8] = include_bytes!("../../ui/js/views/home.js");
 const JS_VIEW_LIGHTING: &[u8] = include_bytes!("../../ui/js/views/lighting.js");
 const JS_VIEW_PERFORMANCE: &[u8] = include_bytes!("../../ui/js/views/performance.js");
+const JS_VIEW_VOICE: &[u8] = include_bytes!("../../ui/js/views/voice.js");
 const JS_VIEW_INPUT: &[u8] = include_bytes!("../../ui/js/views/input.js");
 const JS_VIEW_PROFILES: &[u8] = include_bytes!("../../ui/js/views/profiles.js");
 const JS_VIEW_DEVICES: &[u8] = include_bytes!("../../ui/js/views/devices.js");
@@ -135,6 +136,11 @@ pub(crate) fn resolve_static_asset(path: &str) -> Option<(&'static [u8], &'stati
         )),
         "/js/views/performance.js" => Some((
             JS_VIEW_PERFORMANCE,
+            "application/javascript; charset=utf-8",
+            false,
+        )),
+        "/js/views/voice.js" => Some((
+            JS_VIEW_VOICE,
             "application/javascript; charset=utf-8",
             false,
         )),

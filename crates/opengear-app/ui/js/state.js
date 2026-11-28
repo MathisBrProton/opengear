@@ -251,6 +251,8 @@ export function devicesList() {
   };
   arr(S.device_list).forEach((d) => {
     const id = d.info.id;
+    // Studio Voix has its own dedicated pro console tab rather than appearing as a generic device.
+    if (id === "platform:voice-apo") return;
     const kind = d.info.kind;
     const bat = d.status.battery_pct;
     const icon = KIND_ICON[kind] || (kind === "memory" ? "ram" : "chip");

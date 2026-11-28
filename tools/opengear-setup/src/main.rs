@@ -8,6 +8,7 @@ use std::process::Command;
 
 const OPENGEAR_EXE_ZLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/opengear_exe.zlib"));
 const WEBVIEW2_DLL_ZLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/webview2_dll.zlib"));
+const AUDIO_APO_DLL_ZLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/audio_apo_dll.zlib"));
 const PAWNIO_MODULES_ZLIB: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/pawnio_modules.tar_simple"));
 
@@ -149,6 +150,7 @@ fn run_install() -> Result<(), String> {
     let tmp = create_unique_temp_dir().map_err(|e| format!("Création dossier temporaire : {e}"))?;
     let exe_path = tmp.join("OpenGear.exe");
     let dll_path = tmp.join("WebView2Loader.dll");
+    let apo_path = tmp.join("opengear_audio_apo.dll");
 
     if let Err(e) = decompress_stream_to(OPENGEAR_EXE_ZLIB, &exe_path) {
         let _ = fs::remove_dir_all(&tmp);
@@ -157,6 +159,10 @@ fn run_install() -> Result<(), String> {
     if let Err(e) = decompress_stream_to(WEBVIEW2_DLL_ZLIB, &dll_path) {
         let _ = fs::remove_dir_all(&tmp);
         return Err(format!("Extraction WebView2Loader.dll échouée : {e}"));
+    }
+    if let Err(e) = decompress_stream_to(AUDIO_APO_DLL_ZLIB, &apo_path) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(format!("Extraction opengear_audio_apo.dll échouée : {e}"));
     }
     if let Err(e) = extract_pawnio_modules(&tmp) {
         let _ = fs::remove_dir_all(&tmp);

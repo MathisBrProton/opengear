@@ -174,15 +174,15 @@ const V1_FIRMWARES: &[&str] = &[
 ];
 
 fn read_reg(bus: &(impl SmbusBus + ?Sized), addr: u8, reg: u16) -> Option<u8> {
-    for attempt in 0..2 {
+    for attempt in 0..4 {
         if bus.write_word_data(addr, 0x00, reg.swap_bytes()).is_ok()
             && let Some(val) = bus.read_byte_data(addr, 0x81)
         {
             return Some(val);
         }
-        if attempt == 0 {
+        if attempt < 3 {
             #[cfg(not(test))]
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
     None
@@ -193,12 +193,19 @@ fn write_reg(bus: &(impl SmbusBus + ?Sized), addr: u8, reg: u16, val: u8) -> Res
     bus.write_byte_data(addr, 0x01, val)
 }
 
-/// Read-only ENE fingerprint check (retries a single transient read miss per byte).
+/// Read-only ENE fingerprint check (retries transient read misses per byte).
 pub fn fingerprint_ok(bus: &(impl SmbusBus + ?Sized), addr: u8) -> bool {
     (0u8..16).all(|i| {
-        bus.read_byte_data(addr, 0xA0 + i)
-            .or_else(|| bus.read_byte_data(addr, 0xA0 + i))
-            == Some(i)
+        for attempt in 0..3 {
+            if bus.read_byte_data(addr, 0xA0 + i) == Some(i) {
+                return true;
+            }
+            if attempt < 2 {
+                #[cfg(not(test))]
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        false
     })
 }
 
@@ -262,20 +269,32 @@ pub fn read_module(
         }
         return None;
     }
-    let mut name = Vec::with_capacity(16);
-    for i in 0..16u16 {
-        match read_reg(bus, addr, REG_FIRMWARE + i) {
-            Some(b) if (32..=126).contains(&b) => name.push(b),
-            _ => break,
+    let mut firmware = String::new();
+    let mut last_raw_len = 0usize;
+    for fw_try in 0..2 {
+        let mut name = Vec::with_capacity(16);
+        for i in 0..16u16 {
+            match read_reg(bus, addr, REG_FIRMWARE + i) {
+                Some(b) if (32..=126).contains(&b) => name.push(b),
+                _ => break,
+            }
+        }
+        last_raw_len = name.len();
+        firmware = String::from_utf8_lossy(&name).trim().to_string();
+        if firmware.len() >= 4 {
+            break;
+        }
+        if fw_try == 0 {
+            #[cfg(not(test))]
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-    let firmware = String::from_utf8_lossy(&name).trim().to_string();
     if firmware.len() < 4 {
         warn!(
             addr = format_args!("0x{addr:02X}"),
             bus_arg,
             backend,
-            raw_len = name.len(),
+            raw_len = last_raw_len,
             firmware = %firmware,
             "Empreinte ENE valide mais nom de firmware trop court"
         );

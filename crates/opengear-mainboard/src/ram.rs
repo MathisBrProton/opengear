@@ -761,7 +761,19 @@ mod pawnio_backend {
                     continue;
                 }
                 ene::remap_from_0x77(&bus);
-                let modules = ene::scan(&bus, ene::ENE_RAM_ADDRESSES, port, controller.tag());
+                let mut modules = ene::scan(&bus, ene::ENE_RAM_ADDRESSES, port, controller.tag());
+                // If an ENE stick was missed due to transient SMBus contention on boot/resume,
+                // retry the remaining addresses once after a brief settle window.
+                if modules.len() == 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    let remaining: Vec<u8> = ene::ENE_RAM_ADDRESSES
+                        .iter()
+                        .copied()
+                        .filter(|&a| !modules.iter().any(|m| m.address_7bit == a))
+                        .collect();
+                    let extra = ene::scan(&bus, &remaining, port, controller.tag());
+                    merge_port_modules(&mut modules, extra);
+                }
                 if !modules.is_empty() {
                     info!(
                         controller = controller.label(),

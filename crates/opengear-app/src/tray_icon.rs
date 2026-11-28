@@ -1469,6 +1469,11 @@ pub fn install_to_windows(
         if src_dll.exists() && src_dll != dst_dll {
             let _ = std::fs::copy(&src_dll, &dst_dll);
         }
+        let src_apo = src_dir.join(opengear_platform::voice_apo::OPENGEAR_APO_DLL_NAME);
+        let dst_apo = install_dir.join(opengear_platform::voice_apo::OPENGEAR_APO_DLL_NAME);
+        if src_apo.exists() && src_apo != dst_apo {
+            let _ = std::fs::copy(&src_apo, &dst_apo);
+        }
         copy_dir_files(
             &src_dir.join("pawnio_modules"),
             &install_dir.join("pawnio_modules"),
@@ -1478,6 +1483,9 @@ pub fn install_to_windows(
         // Configure zero-UAC elevated autostart + direct-launch Task Scheduler tasks when installed as Admin.
         let is_admin = opengear_platform::is_elevated();
         if is_admin {
+            if dst_apo.exists() {
+                let _ = opengear_platform::voice_apo::install_and_register_apo_dll(&dst_apo);
+            }
             let _ = set_run_autostart_enabled(false, false);
             let autostart_enabled = task_enabled_state(TASK_AUTOSTART).unwrap_or(true);
             let _ = register_elevated_task(

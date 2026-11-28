@@ -12,7 +12,7 @@ use opengear_logitech::LogitechDriver;
 use opengear_mainboard::{PawnIoRamBackend, RamRgb, RamRgbDriver, SuperIoCoolingDriver};
 use opengear_nzxt::NzxtDriver;
 use opengear_openrgb::{OpenRgbDriver, OpenRgbRamBackend};
-use opengear_platform::{GpuCoolingDriver, LaptopDisplayDriver};
+use opengear_platform::{GpuCoolingDriver, LaptopDisplayDriver, VoiceMicDriver};
 use opengear_razer::RazerDriver;
 use opengear_steelseries::SteelSeriesDriver;
 
@@ -32,6 +32,7 @@ pub fn device_drivers() -> Vec<Box<dyn Driver>> {
         Box::new(RamRgbDriver::new(ram_rgb())),
         Box::new(HpOmenDriver),
         Box::new(LaptopDisplayDriver),
+        Box::new(VoiceMicDriver),
         Box::new(RazerDriver),
         Box::new(SteelSeriesDriver),
         Box::new(HyperXDriver),

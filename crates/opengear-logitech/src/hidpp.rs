@@ -50,7 +50,8 @@ pub struct BatteryInfo {
     pub estimated_hours: Option<u16>,
 }
 
-/// Tag ID verified from `Feature8103GlobalDeviceSettings` (`lghub_agent.exe`).
+/// Tag IDs verified from `Feature8103GlobalDeviceSettings` (`lghub_agent.exe`).
+pub(crate) const TAG_POWER_SAVING_TIMEOUT: u16 = 0x0001;
 pub(crate) const TAG_POWER_OFF_TIMEOUT: u16 = 0x0002;
 
 /// Read a single-byte global setting via `0x8103` `fn 2` (`readGlobalDeviceSettingsTag`).

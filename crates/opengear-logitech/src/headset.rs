@@ -81,11 +81,21 @@ pub struct LogitechHeadsetInfo {
     pub sidetone_pct: u8,
     pub supports_mic_mute: bool,
     pub mic_muted: Option<bool>,
+    pub mic_gain_pct: Option<u8>,
     pub bass_tone: Option<u8>,
+    pub anc_mode: Option<u8>,
+    pub headset_tones: Option<bool>,
+    pub ai_noise_reduction: Option<bool>,
+    pub battery_saver: Option<bool>,
+    pub footstep_detection: Option<bool>,
+    pub logivoice_enabled: Option<bool>,
+    pub bt_gaming_mode: Option<bool>,
+    pub led_brightness_pct: Option<u8>,
     pub eq_preset: Option<String>,
     pub power_off_minutes: Option<u8>,
     pub led_zones_count: u8,
     pub equalizer: Option<EqualizerInfo>,
+    pub blue_voice: Option<crate::bluevoice::BlueVoiceState>,
 }
 
 pub struct LogitechHeadset {
@@ -170,10 +180,24 @@ impl LogitechHeadset {
             || (transport.get_feature_index(FEAT_SIDETONE).is_some()
                 && transport.request_feature(FEAT_SIDETONE, 0x20, &[]).is_ok());
         let mic_muted = Self::read_mic_mute_inner(&transport);
+        let mic_gain_pct = Self::read_mic_gain_inner(&transport);
         let bass_tone = Self::read_bass_tone_inner(&transport);
+        let anc_mode = Self::read_anc_mode_inner(&transport);
+        let headset_tones = Self::read_headset_tones_inner(&transport);
+        let ai_noise_reduction = Self::read_ai_noise_reduction_inner(&transport);
+        let battery_saver = Self::read_battery_saver_inner(&transport);
+        let footstep_detection = Self::read_footstep_detection_inner(&transport);
+        let logivoice_enabled = Self::read_logivoice_inner(&transport);
+        let bt_gaming_mode = Self::read_bt_gaming_mode_inner(&transport);
+        let led_brightness_pct = Self::read_led_brightness_inner(&transport);
         let power_off_minutes = read_global_setting_u8(&transport, TAG_POWER_OFF_TIMEOUT)
             .or_else(|| Self::read_centurion_sleep_inner(&transport));
         let led_zones_count = Self::read_led_zone_count(&transport);
+        let blue_voice = if transport.path.starts_with("mock://") {
+            None
+        } else {
+            crate::bluevoice::BlueVoiceState::probe()
+        };
 
         let info = LogitechHeadsetInfo {
             vid: transport.vid,
@@ -189,11 +213,21 @@ impl LogitechHeadset {
             sidetone_pct,
             supports_mic_mute,
             mic_muted,
+            mic_gain_pct,
             bass_tone,
+            anc_mode,
+            headset_tones,
+            ai_noise_reduction,
+            battery_saver,
+            footstep_detection,
+            logivoice_enabled,
+            bt_gaming_mode,
+            led_brightness_pct,
             eq_preset,
             power_off_minutes,
             led_zones_count,
             equalizer,
+            blue_voice,
         };
 
         info!(
@@ -270,44 +304,73 @@ impl LogitechHeadset {
     }
 
     fn read_equalizer_inner(t: &HidppTransport) -> Option<EqualizerInfo> {
-        t.get_feature_index(FEAT_EQUALIZER)?;
-        let info_r = t.request_feature(FEAT_EQUALIZER, 0x00, &[]).ok()?;
-        let (count, min_db, max_db) = Self::parse_equalizer_info(&info_r)?;
+        if t.get_feature_index(FEAT_EQUALIZER).is_some() {
+            let info_r = t.request_feature(FEAT_EQUALIZER, 0x00, &[]).ok()?;
+            let (count, min_db, max_db) = Self::parse_equalizer_info(&info_r)?;
 
-        let mut frequencies_hz = Vec::with_capacity(count);
-        for g in 0..count.div_ceil(7) {
-            if let Ok(fr) = t.request_feature(FEAT_EQUALIZER, 0x10, &[(g * 7) as u8]) {
-                for b in 0..7 {
-                    if g * 7 + b >= count {
-                        break;
-                    }
-                    let off = 1 + b * 2;
-                    if off + 1 < fr.len() {
-                        frequencies_hz.push(u16::from_be_bytes([fr[off], fr[off + 1]]));
+            let mut frequencies_hz = Vec::with_capacity(count);
+            for g in 0..count.div_ceil(7) {
+                if let Ok(fr) = t.request_feature(FEAT_EQUALIZER, 0x10, &[(g * 7) as u8]) {
+                    for b in 0..7 {
+                        if g * 7 + b >= count {
+                            break;
+                        }
+                        let off = 1 + b * 2;
+                        if off + 1 < fr.len() {
+                            frequencies_hz.push(u16::from_be_bytes([fr[off], fr[off + 1]]));
+                        }
                     }
                 }
             }
-        }
 
-        let mut gains_db = vec![0i8; count];
-        if let Ok(gr) = t.request_feature(FEAT_EQUALIZER, 0x20, &[0x00]) {
-            for (i, slot) in gains_db.iter_mut().enumerate() {
-                if let Some(&b) = gr.get(i + 1) {
-                    *slot = b as i8;
+            let mut gains_db = vec![0i8; count];
+            if let Ok(gr) = t.request_feature(FEAT_EQUALIZER, 0x20, &[0x00]) {
+                for (i, slot) in gains_db.iter_mut().enumerate() {
+                    if let Some(&b) = gr.get(i + 1) {
+                        *slot = b as i8;
+                    }
                 }
             }
-        }
 
-        Some(EqualizerInfo {
-            band_count: count,
-            min_db,
-            max_db,
-            frequencies_hz,
-            gains_db,
-        })
+            return Some(EqualizerInfo {
+                band_count: count,
+                min_db,
+                max_db,
+                frequencies_hz,
+                gains_db,
+            });
+        }
+        // Fallback: Centurion 0x0636 OnboardEQ (fn 0 getEQInfos, fn 1 getEQParameters)
+        if t.get_feature_index(FEAT_CENTURION_ONBOARD_EQ).is_some() {
+            let info_r = t
+                .request_feature(FEAT_CENTURION_ONBOARD_EQ, 0x00, &[])
+                .ok()?;
+            let count = info_r.first().copied().unwrap_or(5).clamp(3, 10) as usize;
+            let mut gains_db = vec![0i8; count];
+            if let Ok(gr) = t.request_feature(FEAT_CENTURION_ONBOARD_EQ, 0x10, &[0x00]) {
+                for (i, slot) in gains_db.iter_mut().enumerate() {
+                    if let Some(&b) = gr.get(i + 1) {
+                        *slot = (b as i8).clamp(-12, 12);
+                    }
+                }
+            }
+            let default_freqs: &[u16] = if count <= 5 {
+                &[80, 240, 750, 2200, 6600]
+            } else {
+                &[32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+            };
+            return Some(EqualizerInfo {
+                band_count: count,
+                min_db: -12,
+                max_db: 12,
+                frequencies_hz: default_freqs[..count].to_vec(),
+                gains_db,
+            });
+        }
+        None
     }
 
-    /// Write hardware equalizer band gains (in dB) to the headset via `0x8310`.
+    /// Write hardware equalizer band gains (in dB) to the headset via `0x8310` or Centurion `0x0636` `fn 2`.
     pub fn set_equalizer_gains(&mut self, gains: &[i8]) -> Result<(), HidppError> {
         let Some(ref eq) = self.info.equalizer.clone() else {
             return Err(HidppError::UnsupportedFeature(FEAT_EQUALIZER));
@@ -319,18 +382,39 @@ impl LogitechHeadset {
                 "Égaliseur à plus de 15 bandes non supporté (rapport HID++ trop court)",
             ));
         }
-        let mut payload = Vec::with_capacity(1 + eq.band_count);
-        payload.push(0x02); // Solaar write_prefix_bytes = 0x02 (save/apply)
-        for i in 0..eq.band_count {
-            let g = gains
-                .get(i)
-                .copied()
-                .unwrap_or(0)
-                .clamp(eq.min_db, eq.max_db);
-            payload.push(g as u8);
+        if self.transport.get_feature_index(FEAT_EQUALIZER).is_some() {
+            let mut payload = Vec::with_capacity(1 + eq.band_count);
+            payload.push(0x02); // Solaar write_prefix_bytes = 0x02 (save/apply)
+            for i in 0..eq.band_count {
+                let g = gains
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0)
+                    .clamp(eq.min_db, eq.max_db);
+                payload.push(g as u8);
+            }
+            self.transport
+                .request_feature(FEAT_EQUALIZER, 0x30, &payload)?;
+        } else if self
+            .transport
+            .get_feature_index(FEAT_CENTURION_ONBOARD_EQ)
+            .is_some()
+        {
+            let mut payload = Vec::with_capacity(1 + eq.band_count);
+            payload.push(0x00); // Active slot
+            for i in 0..eq.band_count {
+                let g = gains
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0)
+                    .clamp(eq.min_db, eq.max_db);
+                payload.push(g as u8);
+            }
+            self.transport
+                .request_feature(FEAT_CENTURION_ONBOARD_EQ, 0x20, &payload)?;
+        } else {
+            return Err(HidppError::UnsupportedFeature(FEAT_EQUALIZER));
         }
-        self.transport
-            .request_feature(FEAT_EQUALIZER, 0x30, &payload)?;
         if let Some(cur) = self.info.equalizer.as_mut() {
             for i in 0..cur.band_count {
                 cur.gains_db[i] = gains
@@ -452,6 +536,149 @@ impl LogitechHeadset {
         Ok(())
     }
 
+    fn read_mic_gain_inner(t: &HidppTransport) -> Option<u8> {
+        let r = t.request_feature(FEAT_HEADSET_MIC_GAIN, 0x10, &[]).ok()?;
+        r.first().copied().map(|v| v.min(100))
+    }
+
+    /// Set Centurion hardware microphone gain (`0..=100%`) via `0x0611` `fn 2` (verified in G HUB 43.8.4).
+    pub fn set_mic_gain(&mut self, pct: u8) -> Result<(), HidppError> {
+        let clamped = pct.min(100);
+        self.transport
+            .request_feature(FEAT_HEADSET_MIC_GAIN, 0x20, &[clamped])?;
+        self.info.mic_gain_pct = Some(clamped);
+        Ok(())
+    }
+
+    fn read_anc_mode_inner(t: &HidppTransport) -> Option<u8> {
+        let r = t.request_feature(FEAT_CENTURION_ANC, 0x00, &[]).ok()?;
+        r.first().copied().filter(|&m| m <= 2)
+    }
+
+    /// Set Centurion ANC mode (`0=Off`, `1=ANC`, `2=Transparency`) via `0x0605` `fn 1`.
+    pub fn set_anc_mode(&mut self, mode: u8) -> Result<(), HidppError> {
+        let clamped = mode.min(2);
+        self.transport
+            .request_feature(FEAT_CENTURION_ANC, 0x10, &[clamped])?;
+        self.info.anc_mode = Some(clamped);
+        Ok(())
+    }
+
+    fn read_headset_tones_inner(t: &HidppTransport) -> Option<bool> {
+        let r = t
+            .request_feature(FEAT_CENTURION_HEADSET_TONES, 0x00, &[])
+            .ok()?;
+        Some(r.first().copied().unwrap_or(0) != 0)
+    }
+
+    /// Toggle Centurion headset audio prompts / tones via `0x060B` `fn 1`.
+    pub fn set_headset_tones(&mut self, enabled: bool) -> Result<(), HidppError> {
+        self.transport
+            .request_feature(FEAT_CENTURION_HEADSET_TONES, 0x10, &[u8::from(enabled)])?;
+        self.info.headset_tones = Some(enabled);
+        Ok(())
+    }
+
+    fn read_ai_noise_reduction_inner(t: &HidppTransport) -> Option<bool> {
+        let r = t
+            .request_feature(FEAT_CENTURION_AI_NOISE_REDUCTION, 0x00, &[])
+            .ok()?;
+        Some(r.first().copied().unwrap_or(0) != 0)
+    }
+
+    /// Toggle Centurion hardware AI Noise Reduction via `0x060E` `fn 1`.
+    pub fn set_ai_noise_reduction(&mut self, enabled: bool) -> Result<(), HidppError> {
+        self.transport.request_feature(
+            FEAT_CENTURION_AI_NOISE_REDUCTION,
+            0x10,
+            &[u8::from(enabled)],
+        )?;
+        self.info.ai_noise_reduction = Some(enabled);
+        Ok(())
+    }
+
+    fn read_battery_saver_inner(t: &HidppTransport) -> Option<bool> {
+        let r = t
+            .request_feature(FEAT_CENTURION_BATTERY_SAVER, 0x00, &[])
+            .ok()?;
+        Some(r.first().copied().unwrap_or(0) != 0)
+    }
+
+    /// Toggle Centurion Headset Battery Saver (Eco mode) via `0x0618` `fn 1`.
+    pub fn set_battery_saver(&mut self, enabled: bool) -> Result<(), HidppError> {
+        self.transport
+            .request_feature(FEAT_CENTURION_BATTERY_SAVER, 0x10, &[u8::from(enabled)])?;
+        self.info.battery_saver = Some(enabled);
+        Ok(())
+    }
+
+    fn read_footstep_detection_inner(t: &HidppTransport) -> Option<bool> {
+        let r = t
+            .request_feature(FEAT_CENTURION_FOOTSTEP_DETECTION, 0x00, &[])
+            .ok()?;
+        Some(r.first().copied().unwrap_or(0) != 0)
+    }
+
+    /// Toggle Centurion FPS Footstep Detection boost via `0x0639` `fn 1`.
+    pub fn set_footstep_detection(&mut self, enabled: bool) -> Result<(), HidppError> {
+        self.transport.request_feature(
+            FEAT_CENTURION_FOOTSTEP_DETECTION,
+            0x10,
+            &[u8::from(enabled)],
+        )?;
+        self.info.footstep_detection = Some(enabled);
+        Ok(())
+    }
+
+    fn read_logivoice_inner(t: &HidppTransport) -> Option<bool> {
+        let r = t
+            .request_feature(FEAT_CENTURION_LOGIVOICE, 0x00, &[])
+            .ok()?;
+        Some(r.first().copied().unwrap_or(0) != 0)
+    }
+
+    /// Toggle Centurion Blue VO!CE / LogiVoice hardware DSP via `0x0900` `fn 1`.
+    pub fn set_logivoice(&mut self, enabled: bool) -> Result<(), HidppError> {
+        self.transport
+            .request_feature(FEAT_CENTURION_LOGIVOICE, 0x10, &[u8::from(enabled)])?;
+        self.info.logivoice_enabled = Some(enabled);
+        Ok(())
+    }
+
+    fn read_bt_gaming_mode_inner(t: &HidppTransport) -> Option<bool> {
+        let r = t
+            .request_feature(FEAT_CENTURION_BT_GAMING_MODE, 0x00, &[])
+            .ok()?;
+        Some(r.first().copied().unwrap_or(0) != 0)
+    }
+
+    /// Toggle Bluetooth low-latency Gaming Mode via `0x030A` `fn 1`.
+    pub fn set_bt_gaming_mode(&mut self, enabled: bool) -> Result<(), HidppError> {
+        self.transport.request_feature(
+            FEAT_CENTURION_BT_GAMING_MODE,
+            0x10,
+            &[u8::from(enabled)],
+        )?;
+        self.info.bt_gaming_mode = Some(enabled);
+        Ok(())
+    }
+
+    fn read_led_brightness_inner(t: &HidppTransport) -> Option<u8> {
+        let r = t
+            .request_feature(FEAT_CENTURION_LED_BRIGHTNESS, 0x00, &[])
+            .ok()?;
+        r.first().copied().map(|v| v.min(100))
+    }
+
+    /// Set Centurion headset LED brightness (`0..=100%`) via `0x0110` `fn 1`.
+    pub fn set_led_brightness(&mut self, pct: u8) -> Result<(), HidppError> {
+        let clamped = pct.min(100);
+        self.transport
+            .request_feature(FEAT_CENTURION_LED_BRIGHTNESS, 0x10, &[clamped])?;
+        self.info.led_brightness_pct = Some(clamped);
+        Ok(())
+    }
+
     fn read_centurion_sleep_inner(t: &HidppTransport) -> Option<u8> {
         let r = t
             .request_feature(FEAT_CENTURION_AUTO_SLEEP, 0x00, &[])
@@ -547,6 +774,97 @@ mod tests {
         assert_eq!(
             LogitechHeadset::parse_equalizer_info(&[0, 12, 0, 0, 0]),
             None
+        );
+    }
+
+    #[test]
+    fn centurion_headset_features_use_verified_function_ids() {
+        use crate::hidpp::HidIo;
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingHid(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl HidIo for RecordingHid {
+            fn write(&self, data: &[u8]) -> Result<usize, hidapi::HidError> {
+                self.0.lock().unwrap().push(data.to_vec());
+                Ok(data.len())
+            }
+            fn read_timeout(
+                &self,
+                buf: &mut [u8],
+                _timeout_ms: i32,
+            ) -> Result<usize, hidapi::HidError> {
+                let writes = self.0.lock().unwrap();
+                let last = writes.last().cloned().unwrap_or_default();
+                let mut r = vec![
+                    0x11,
+                    0xFF,
+                    last.get(2).copied().unwrap_or(0),
+                    last.get(3).copied().unwrap_or(0),
+                ];
+                r.resize(20, 0);
+                let n = r.len().min(buf.len());
+                buf[..n].copy_from_slice(&r[..n]);
+                Ok(n)
+            }
+        }
+
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut t = HidppTransport::from_io(Box::new(RecordingHid(writes.clone())), 0xFF, true);
+        t.features = vec![
+            FeatureEntry {
+                index: 1,
+                id: FEAT_CENTURION_ANC,
+                flags: 0,
+                version: 0,
+                name: "ANC".into(),
+            },
+            FeatureEntry {
+                index: 2,
+                id: FEAT_HEADSET_MIC_GAIN,
+                flags: 0,
+                version: 0,
+                name: "MicGain".into(),
+            },
+            FeatureEntry {
+                index: 3,
+                id: FEAT_CENTURION_LOGIVOICE,
+                flags: 0,
+                version: 0,
+                name: "LogiVoice".into(),
+            },
+            FeatureEntry {
+                index: 4,
+                id: FEAT_CENTURION_BATTERY_SAVER,
+                flags: 0,
+                version: 0,
+                name: "Eco".into(),
+            },
+        ];
+        let mut hs = LogitechHeadset::from_test_transport(t);
+        writes.lock().unwrap().clear();
+
+        hs.set_anc_mode(2).unwrap();
+        hs.set_mic_gain(75).unwrap();
+        hs.set_logivoice(true).unwrap();
+        hs.set_battery_saver(true).unwrap();
+
+        let log = writes.lock().unwrap();
+        // ANC fn 1 (0x10), MicGain fn 2 (0x20!), LogiVoice fn 1 (0x10), Eco fn 1 (0x10)
+        assert!(
+            log.iter()
+                .any(|p| p[2] == 1 && (p[3] & 0xF0) == 0x10 && p[4] == 2)
+        );
+        assert!(
+            log.iter()
+                .any(|p| p[2] == 2 && (p[3] & 0xF0) == 0x20 && p[4] == 75)
+        );
+        assert!(
+            log.iter()
+                .any(|p| p[2] == 3 && (p[3] & 0xF0) == 0x10 && p[4] == 1)
+        );
+        assert!(
+            log.iter()
+                .any(|p| p[2] == 4 && (p[3] & 0xF0) == 0x10 && p[4] == 1)
         );
     }
 }

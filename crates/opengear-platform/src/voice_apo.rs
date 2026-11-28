@@ -1,0 +1,1352 @@
+//! Vendor-neutral OpenGear Voice APO controller & `VoiceMicDriver`.
+//!
+//! Works with ANY Windows microphone — zero vendor driver (G HUB / iCUE / Synapse) required.
+//! Publishes real-time [`VoiceDspParams`] to:
+//! 1. Shared memory (`Global\OpenGearVoiceApoState`) for instant lock-free updates in `audiodg.exe`
+//! 2. `%ProgramData%\OpenGear\voice_apo.bin` so settings persist across reboots before the UI starts
+//!
+//! And manages COM / `AudioProcessingObjects` registration + per-endpoint `FxProperties` attachment
+//! (with automatic backup/restore of any previous APO CLSID).
+
+use crate::mic_monitor::{MicMonitor, auto_calibrate_4s};
+use crate::voice_dsp::VoiceDspParams;
+use anyhow::{Context, Result, bail};
+use opengear_core::driver::{
+    ChoiceOption, Connection, Device, DeviceInfo, DeviceKind, DeviceSpec, DeviceStatus, Driver,
+    Section, Setting, Value,
+};
+use std::path::{Path, PathBuf};
+
+/// COM CLSID of `opengear_audio_apo.dll`.
+pub const OPENGEAR_APO_CLSID_STR: &str = "{A7E3C910-5B2F-4E8A-9C1D-7F3E2A1B4C5D}";
+pub const OPENGEAR_APO_DLL_NAME: &str = "opengear_audio_apo.dll";
+pub const SHARED_MEM_NAME: &str = "Global\\OpenGearVoiceApoState";
+
+const S_TARGET_MIC: &str = "voice.apo.target_mic";
+const S_MIC_TEST: &str = "voice.apo.mic_test";
+const S_AUTO_CALIBRATE: &str = "voice.apo.auto_calibrate";
+const S_ENABLE: &str = "voice.apo.enable";
+const S_PRESET: &str = "voice.apo.preset";
+const S_GAIN: &str = "voice.apo.gain_db";
+const S_HPF_ENABLE: &str = "voice.apo.hpf_enable";
+const S_HPF_FREQ: &str = "voice.apo.hpf_freq";
+const S_NR_ENABLE: &str = "voice.apo.nr_enable";
+const S_NR_STRENGTH: &str = "voice.apo.nr_strength";
+const S_GATE_ENABLE: &str = "voice.apo.gate_enable";
+const S_GATE_THRESH: &str = "voice.apo.gate_thresh";
+const S_VEQ_ENABLE: &str = "voice.apo.veq_enable";
+const S_VEQ_LOW: &str = "voice.apo.veq_low";
+const S_VEQ_MID: &str = "voice.apo.veq_mid";
+const S_VEQ_HIGH: &str = "voice.apo.veq_high";
+const S_DEESSER_ENABLE: &str = "voice.apo.deesser_enable";
+const S_DEESSER_THRESH: &str = "voice.apo.deesser_thresh";
+const S_COMP_ENABLE: &str = "voice.apo.comp_enable";
+const S_COMP_THRESH: &str = "voice.apo.comp_thresh";
+const S_COMP_RATIO: &str = "voice.apo.comp_ratio";
+const S_LIMITER_BOOST: &str = "voice.apo.limiter_boost";
+
+pub fn programdata_opengear_dir() -> PathBuf {
+    let base = std::env::var("ProgramData")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\ProgramData".to_string());
+    PathBuf::from(base).join("OpenGear")
+}
+
+/// System-readable path for `opengear_audio_apo.dll` (`audiodg.exe` runs as `LOCAL SERVICE`
+/// and cannot read DLLs inside a user's `%LOCALAPPDATA%` folder).
+pub fn installed_apo_dll_path() -> PathBuf {
+    programdata_opengear_dir().join(OPENGEAR_APO_DLL_NAME)
+}
+
+pub fn config_file_path() -> PathBuf {
+    programdata_opengear_dir().join("voice_apo.bin")
+}
+
+pub fn load_persisted_params() -> VoiceDspParams {
+    std::fs::read(config_file_path())
+        .ok()
+        .and_then(|bytes| VoiceDspParams::from_bytes(&bytes))
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::process::CommandExt;
+    use std::sync::{Mutex, OnceLock};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+    };
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE,
+    };
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
+        REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+        RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    const MMDEVICES_CAPTURE: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
+    const PKEY_FRIENDLY_NAME: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},14";
+    const PKEY_DEVICE_DESC: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
+    const PKEY_IFACE_NAME: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6";
+    const PKEY_FX_ASSOCIATION: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},0";
+    const KSNODETYPE_MICROPHONE: &str = "{DFF21BE1-F70F-11D0-B917-00A0C9223196}";
+    const PKEY_FX_LFX_CLSID: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},1";
+    const PKEY_FX_SFX_CLSID: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5";
+    const PKEY_FX_EFX_CLSID: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},7";
+    const PKEY_FX_LFX_BACKUP: &str = "OpenGearBackup_LFX";
+    const PKEY_FX_SFX_BACKUP: &str = "OpenGearBackup_SFX";
+    const PKEY_FX_EFX_BACKUP: &str = "OpenGearBackup_EFX";
+    const PKEY_FX_SFX_MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},5";
+    const PKEY_FX_EFX_MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},7";
+    const PKEY_FX_SFX_MODES_BACKUP: &str = "OpenGearBackup_SFX_Modes";
+    const PKEY_DISABLE_SYSFX: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
+    const AUDIO_SIGNALPROCESSINGMODE_DEFAULT: &str = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
+    const AUDIO_SIGNALPROCESSINGMODE_SPEECH: &str = "{FC1CFC9B-B9D6-4CFA-B5E0-4BB2166878B2}";
+    const AUDIO_SIGNALPROCESSINGMODE_COMM: &str = "{98951333-B9CD-48B1-A0A3-FF40682D73F7}";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    struct SharedMemSlot {
+        _handle: isize,
+        ptr: *mut u8,
+    }
+    unsafe impl Send for SharedMemSlot {}
+
+    static SHARED_MEM: OnceLock<Mutex<Option<SharedMemSlot>>> = OnceLock::new();
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn set_reg_sz(root: HKEY, subkey: &str, name: Option<&str>, val: &str) -> Result<()> {
+        let sub_w = to_wide(subkey);
+        let mut h = HKEY::default();
+        let rc = unsafe {
+            RegCreateKeyExW(
+                root,
+                PCWSTR(sub_w.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut h,
+                None,
+            )
+        };
+        if rc.is_err() {
+            bail!("Impossible d'ouvrir/créer la clé registre {subkey} ({rc:?})");
+        }
+        let name_w = name.map(to_wide);
+        let val_w = to_wide(val);
+        let bytes =
+            unsafe { std::slice::from_raw_parts(val_w.as_ptr() as *const u8, val_w.len() * 2) };
+        let wr = unsafe {
+            RegSetValueExW(
+                h,
+                name_w
+                    .as_ref()
+                    .map(|v| PCWSTR(v.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                Some(0),
+                REG_SZ,
+                Some(bytes),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(h);
+        }
+        if wr.is_err() {
+            bail!("Échec écriture valeur registre {subkey} ({wr:?})");
+        }
+        Ok(())
+    }
+
+    fn set_reg_multi_sz(root: HKEY, subkey: &str, name: &str, vals: &[&str]) -> Result<()> {
+        let sub_w = to_wide(subkey);
+        let mut h = HKEY::default();
+        let rc = unsafe {
+            RegCreateKeyExW(
+                root,
+                PCWSTR(sub_w.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut h,
+                None,
+            )
+        };
+        if rc.is_err() {
+            bail!("Impossible d'ouvrir {subkey} ({rc:?})");
+        }
+        let mut wbuf: Vec<u16> = Vec::new();
+        for s in vals {
+            wbuf.extend(s.encode_utf16());
+            wbuf.push(0);
+        }
+        wbuf.push(0);
+        let name_w = to_wide(name);
+        let bytes =
+            unsafe { std::slice::from_raw_parts(wbuf.as_ptr() as *const u8, wbuf.len() * 2) };
+        let wr = unsafe {
+            RegSetValueExW(
+                h,
+                PCWSTR(name_w.as_ptr()),
+                Some(0),
+                REG_MULTI_SZ,
+                Some(bytes),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(h);
+        }
+        if wr.is_err() {
+            bail!("Échec écriture REG_MULTI_SZ {subkey}\\{name} ({wr:?})");
+        }
+        Ok(())
+    }
+
+    fn set_reg_dword(root: HKEY, subkey: &str, name: &str, val: u32) -> Result<()> {
+        let sub_w = to_wide(subkey);
+        let mut h = HKEY::default();
+        let rc = unsafe {
+            RegCreateKeyExW(
+                root,
+                PCWSTR(sub_w.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut h,
+                None,
+            )
+        };
+        if rc.is_err() {
+            bail!("Impossible d'ouvrir {subkey} ({rc:?})");
+        }
+        let name_w = to_wide(name);
+        let bytes = val.to_le_bytes();
+        let wr =
+            unsafe { RegSetValueExW(h, PCWSTR(name_w.as_ptr()), Some(0), REG_DWORD, Some(&bytes)) };
+        unsafe {
+            let _ = RegCloseKey(h);
+        }
+        if wr.is_err() {
+            bail!("Échec écriture DWORD {subkey}\\{name} ({wr:?})");
+        }
+        Ok(())
+    }
+
+    fn read_reg_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+        let sub_w = to_wide(subkey);
+        let mut h = HKEY::default();
+        if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut h) }
+            .is_err()
+        {
+            return None;
+        }
+        let name_w = to_wide(name);
+        let mut vtype = REG_VALUE_TYPE(0);
+        let mut buf = [0u8; 512];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            RegQueryValueExW(
+                h,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                Some(&mut vtype),
+                Some(buf.as_mut_ptr()),
+                Some(&mut len),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(h);
+        }
+        if ok.is_err() || (vtype != REG_SZ && vtype != REG_MULTI_SZ) {
+            return None;
+        }
+        let u16s: Vec<u16> = buf[..len as usize]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&c| c != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&u16s))
+    }
+
+    fn read_reg_dword(root: HKEY, subkey: &str, name: &str) -> Option<u32> {
+        let sub_w = to_wide(subkey);
+        let mut h = HKEY::default();
+        if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut h) }
+            .is_err()
+        {
+            return None;
+        }
+        let name_w = to_wide(name);
+        let mut vtype = REG_VALUE_TYPE(0);
+        let mut buf = [0u8; 4];
+        let mut len = 4u32;
+        let ok = unsafe {
+            RegQueryValueExW(
+                h,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                Some(&mut vtype),
+                Some(buf.as_mut_ptr()),
+                Some(&mut len),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(h);
+        }
+        if ok.is_err() || vtype != REG_DWORD || len < 4 {
+            return None;
+        }
+        Some(u32::from_le_bytes(buf))
+    }
+
+    fn delete_reg_value(root: HKEY, subkey: &str, name: &str) {
+        let sub_w = to_wide(subkey);
+        let mut h = HKEY::default();
+        if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_WRITE, &mut h) }
+            .is_ok()
+        {
+            let name_w = to_wide(name);
+            unsafe {
+                let _ = RegDeleteValueW(h, PCWSTR(name_w.as_ptr()));
+                let _ = RegCloseKey(h);
+            }
+        }
+    }
+
+    pub fn publish_shared_memory(params: &VoiceDspParams) {
+        let cell = SHARED_MEM.get_or_init(|| Mutex::new(None));
+        let Ok(mut guard) = cell.lock() else {
+            return;
+        };
+        if guard.is_none() {
+            let name_w = to_wide(SHARED_MEM_NAME);
+            let sz = std::mem::size_of::<VoiceDspParams>() as u32;
+            // Grant LOCAL SERVICE (audiodg.exe) read access to the shared parameter block.
+            let mut sd = SECURITY_DESCRIPTOR::default();
+            let sd_ptr = PSECURITY_DESCRIPTOR(&mut sd as *mut _ as *mut c_void);
+            let sa = unsafe {
+                let _ = InitializeSecurityDescriptor(sd_ptr, 1);
+                let _ = SetSecurityDescriptorDacl(sd_ptr, true, None, false);
+                SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd_ptr.0,
+                    bInheritHandle: false.into(),
+                }
+            };
+            let h = unsafe {
+                CreateFileMappingW(
+                    HANDLE(-1isize as *mut c_void),
+                    Some(&sa),
+                    PAGE_READWRITE,
+                    0,
+                    sz,
+                    PCWSTR(name_w.as_ptr()),
+                )
+            };
+            if let Ok(handle) = h {
+                let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, sz as usize) };
+                if !view.Value.is_null() {
+                    *guard = Some(SharedMemSlot {
+                        _handle: handle.0 as isize,
+                        ptr: view.Value as *mut u8,
+                    });
+                } else {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                }
+            }
+        }
+        if let Some(slot) = guard.as_ref() {
+            let bytes = params.to_bytes();
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot.ptr, bytes.len());
+            }
+        }
+    }
+
+    /// Grant `NT AUTHORITY\LOCAL SERVICE` (`*S-1-5-19`, which `audiodg.exe` runs under)
+    /// and `Everyone` (`*S-1-1-0`) Read & Execute on `C:\ProgramData\OpenGear` so `audiodg.exe`
+    /// can always load `opengear_audio_apo.dll` and read `voice_apo.bin`.
+    fn grant_audio_service_read_acl(path: &Path) {
+        let _ = std::process::Command::new("icacls")
+            .arg(path)
+            .args([
+                "/grant",
+                "*S-1-5-19:(OI)(CI)RX",
+                "/grant",
+                "*S-1-1-0:(OI)(CI)RX",
+                "/T",
+                "/Q",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+
+    /// Copy `src_dll` to `%ProgramData%\OpenGear\opengear_audio_apo.dll` and register the COM sAPO.
+    pub fn install_and_register_apo_dll(src_dll: &Path) -> Result<PathBuf> {
+        let dir = programdata_opengear_dir();
+        std::fs::create_dir_all(&dir)?;
+        let dst = installed_apo_dll_path();
+        let mut replaced_locked = false;
+        if src_dll.exists() && src_dll != dst && std::fs::copy(src_dll, &dst).is_err() {
+            // If audiodg.exe holds the old DLL open, rename it out of the way first.
+            let old = dir.join("opengear_audio_apo.dll.old");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&dst, &old);
+            if std::fs::copy(src_dll, &dst).is_err() && !dst.exists() {
+                bail!("Impossible de copier {}", dst.display());
+            }
+            replaced_locked = true;
+        }
+        if !dst.exists() {
+            bail!("DLL OpenGear Audio APO introuvable : {}", dst.display());
+        }
+        grant_audio_service_read_acl(&dir);
+        register_apo_com(&dst)?;
+        if replaced_locked {
+            restart_audio_service();
+        }
+        Ok(dst)
+    }
+
+    pub fn register_apo_com(dll_path: &Path) -> Result<()> {
+        let dll_str = dll_path.to_string_lossy();
+        let clsid_key = format!(r"CLSID\{OPENGEAR_APO_CLSID_STR}");
+        let inproc_key = format!(r"{clsid_key}\InprocServer32");
+        set_reg_sz(
+            HKEY_CLASSES_ROOT,
+            &clsid_key,
+            None,
+            "OpenGear Voice DSP Audio Processing Object",
+        )?;
+        set_reg_sz(HKEY_CLASSES_ROOT, &inproc_key, None, &dll_str)?;
+        set_reg_sz(
+            HKEY_CLASSES_ROOT,
+            &inproc_key,
+            Some("ThreadingModel"),
+            "Both",
+        )?;
+
+        let apo_key = format!(
+            r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{OPENGEAR_APO_CLSID_STR}"
+        );
+        set_reg_sz(
+            HKEY_LOCAL_MACHINE,
+            &apo_key,
+            Some("FriendlyName"),
+            "OpenGear Voice DSP APO",
+        )?;
+        set_reg_sz(
+            HKEY_LOCAL_MACHINE,
+            &apo_key,
+            Some("Copyright"),
+            "OpenGear Contributors",
+        )?;
+        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MajorVersion", 1)?;
+        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MinorVersion", 0)?;
+        // APO_FLAG_INPLACE (1) | SAMPLESPERFRAME (2) | FRAMESPERSECOND (4) | BITSPERSAMPLE (8) = 0x0F
+        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "Flags", 0x0F)?;
+        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MinInputConnections", 1)?;
+        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MaxInputConnections", 1)?;
+        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MinOutputConnections", 1)?;
+        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MaxOutputConnections", 1)?;
+        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MaxInstances", 0xFFFF_FFFF)?;
+        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "NumAPOInterfaces", 1)?;
+        set_reg_sz(
+            HKEY_LOCAL_MACHINE,
+            &apo_key,
+            Some("APOInterface0"),
+            "{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}",
+        )?;
+        Ok(())
+    }
+
+    pub fn list_active_capture_endpoints() -> Vec<(String, String)> {
+        let root_w = to_wide(MMDEVICES_CAPTURE);
+        let mut h_root = HKEY::default();
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(root_w.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut h_root,
+            )
+        }
+        .is_err()
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut idx = 0u32;
+        let mut name_buf = [0u16; 128];
+        loop {
+            let mut len = name_buf.len() as u32;
+            let res = unsafe {
+                RegEnumKeyExW(
+                    h_root,
+                    idx,
+                    Some(PWSTR(name_buf.as_mut_ptr())),
+                    &mut len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if res.is_err() {
+                break;
+            }
+            idx += 1;
+            let guid = String::from_utf16_lossy(&name_buf[..len as usize]);
+            let ep_key = format!(r"{MMDEVICES_CAPTURE}\{guid}");
+            if read_reg_dword(HKEY_LOCAL_MACHINE, &ep_key, "DeviceState") != Some(1) {
+                continue;
+            }
+            let props_key = format!(r"{ep_key}\Properties");
+            let desc = read_reg_sz(HKEY_LOCAL_MACHINE, &props_key, PKEY_DEVICE_DESC)
+                .or_else(|| read_reg_sz(HKEY_LOCAL_MACHINE, &props_key, PKEY_FRIENDLY_NAME))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| guid.clone());
+            let iface = read_reg_sz(HKEY_LOCAL_MACHINE, &props_key, PKEY_IFACE_NAME)
+                .filter(|s| !s.trim().is_empty());
+            let name = match iface {
+                Some(ifn)
+                    if !desc
+                        .to_ascii_lowercase()
+                        .contains(&ifn.to_ascii_lowercase()) =>
+                {
+                    format!("{desc} ({ifn})")
+                }
+                _ => desc,
+            };
+            out.push((guid, name));
+        }
+        unsafe {
+            let _ = RegCloseKey(h_root);
+        }
+        out
+    }
+
+    pub fn read_apo_heartbeat() -> u32 {
+        let cell = SHARED_MEM.get_or_init(|| Mutex::new(None));
+        let Ok(guard) = cell.lock() else {
+            return 0;
+        };
+        if let Some(slot) = guard.as_ref() {
+            let off = std::mem::size_of::<VoiceDspParams>() - 4;
+            let mut b = [0u8; 4];
+            unsafe {
+                std::ptr::copy_nonoverlapping(slot.ptr.add(off), b.as_mut_ptr(), 4);
+            }
+            return u32::from_le_bytes(b);
+        }
+        0
+    }
+
+    pub fn attached_endpoint_guid() -> Option<String> {
+        let needle = OPENGEAR_APO_CLSID_STR.to_ascii_lowercase();
+        for (guid, _) in list_active_capture_endpoints() {
+            let fx_key = format!(r"{MMDEVICES_CAPTURE}\{guid}\FxProperties");
+            for key in [PKEY_FX_EFX_CLSID, PKEY_FX_LFX_CLSID, PKEY_FX_SFX_CLSID] {
+                if let Some(val) = read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, key)
+                    && val.to_ascii_lowercase().contains(&needle)
+                {
+                    return Some(guid);
+                }
+            }
+        }
+        None
+    }
+
+    /// `MMDevices\...\FxProperties` is owned by `TrustedInstaller`/`SYSTEM` by default on Windows 10/11.
+    /// Take ownership for `BUILTIN\Administrators` (`S-1-5-32-544`) and grant `KEY_ALL_ACCESS`
+    /// (same documented Win32 Security API mechanism used by Equalizer APO).
+    fn ensure_fx_key_writable(subkey: &str) -> Result<()> {
+        if !crate::is_elevated() {
+            bail!("Droits administrateur requis pour attacher l'APO audio sur ce micro.");
+        }
+        #[repr(C)]
+        struct Luid {
+            low_part: u32,
+            high_part: i32,
+        }
+        #[repr(C)]
+        struct LuidAndAttributes {
+            luid: Luid,
+            attributes: u32,
+        }
+        #[repr(C)]
+        struct TokenPrivileges {
+            privilege_count: u32,
+            privileges: [LuidAndAttributes; 1],
+        }
+        #[repr(C)]
+        struct TrusteeW {
+            p_multiple_trustee: *mut c_void,
+            multiple_trustee_operation: u32,
+            trustee_form: u32,
+            trustee_type: u32,
+            ptstr_name: *mut c_void,
+        }
+        #[repr(C)]
+        struct ExplicitAccessW {
+            grf_access_permissions: u32,
+            grf_access_mode: u32,
+            grf_inheritance: u32,
+            trustee: TrusteeW,
+        }
+        #[link(name = "kernel32", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+        }
+        #[link(name = "advapi32", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn OpenProcessToken(
+                process_handle: *mut c_void,
+                desired_access: u32,
+                token_handle: *mut *mut c_void,
+            ) -> i32;
+            fn LookupPrivilegeValueW(
+                lp_system_name: *const u16,
+                lp_name: *const u16,
+                lp_luid: *mut Luid,
+            ) -> i32;
+            fn AdjustTokenPrivileges(
+                token_handle: *mut c_void,
+                disable_all: i32,
+                new_state: *const TokenPrivileges,
+                buffer_length: u32,
+                previous_state: *mut c_void,
+                return_length: *mut u32,
+            ) -> i32;
+            fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
+            fn GetNamedSecurityInfoW(
+                object_name: *const u16,
+                object_type: u32,
+                security_info: u32,
+                ppsid_owner: *mut *mut c_void,
+                ppsid_group: *mut *mut c_void,
+                pp_dacl: *mut *mut c_void,
+                pp_sacl: *mut *mut c_void,
+                pp_sd: *mut *mut c_void,
+            ) -> u32;
+            fn SetEntriesInAclW(
+                count: u32,
+                explicit_entries: *const ExplicitAccessW,
+                old_acl: *mut c_void,
+                new_acl: *mut *mut c_void,
+            ) -> u32;
+            fn SetNamedSecurityInfoW(
+                object_name: *mut u16,
+                object_type: u32,
+                security_info: u32,
+                psid_owner: *mut c_void,
+                psid_group: *mut c_void,
+                p_dacl: *mut c_void,
+                p_sacl: *mut c_void,
+            ) -> u32;
+        }
+
+        const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+        const TOKEN_QUERY: u32 = 0x0008;
+        const SE_PRIVILEGE_ENABLED: u32 = 0x0002;
+        const SE_REGISTRY_KEY: u32 = 4;
+        const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        const KEY_ALL_ACCESS: u32 = 0x000F_003F;
+        const GRANT_ACCESS: u32 = 1;
+        const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 0x3;
+        const TRUSTEE_IS_SID: u32 = 0;
+        const TRUSTEE_IS_WELL_KNOWN_GROUP: u32 = 5;
+
+        unsafe {
+            let mut h_token: *mut c_void = std::ptr::null_mut();
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut h_token,
+            ) != 0
+            {
+                let priv_w = to_wide("SeTakeOwnershipPrivilege");
+                let mut luid = Luid {
+                    low_part: 0,
+                    high_part: 0,
+                };
+                if LookupPrivilegeValueW(std::ptr::null(), priv_w.as_ptr(), &mut luid) != 0 {
+                    let tp = TokenPrivileges {
+                        privilege_count: 1,
+                        privileges: [LuidAndAttributes {
+                            luid,
+                            attributes: SE_PRIVILEGE_ENABLED,
+                        }],
+                    };
+                    let _ = AdjustTokenPrivileges(
+                        h_token,
+                        0,
+                        &tp,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                }
+                let _ = CloseHandle(HANDLE(h_token));
+            }
+
+            let sid_str = to_wide("S-1-5-32-544");
+            let mut admin_sid: *mut c_void = std::ptr::null_mut();
+            if ConvertStringSidToSidW(sid_str.as_ptr(), &mut admin_sid) == 0 || admin_sid.is_null()
+            {
+                bail!("Impossible de résoudre le SID Administrateurs");
+            }
+
+            let mut obj_w = to_wide(&format!(r"MACHINE\{subkey}"));
+            let err_owner = SetNamedSecurityInfoW(
+                obj_w.as_mut_ptr(),
+                SE_REGISTRY_KEY,
+                OWNER_SECURITY_INFORMATION,
+                admin_sid,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if err_owner != 0 {
+                LocalFree(admin_sid);
+                bail!("Prise de propriété FxProperties refusée (code {err_owner})");
+            }
+
+            let mut old_dacl: *mut c_void = std::ptr::null_mut();
+            let mut sd: *mut c_void = std::ptr::null_mut();
+            let err_get = GetNamedSecurityInfoW(
+                obj_w.as_ptr(),
+                SE_REGISTRY_KEY,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old_dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            );
+            if err_get == 0 {
+                let ea = ExplicitAccessW {
+                    grf_access_permissions: KEY_ALL_ACCESS,
+                    grf_access_mode: GRANT_ACCESS,
+                    grf_inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                    trustee: TrusteeW {
+                        p_multiple_trustee: std::ptr::null_mut(),
+                        multiple_trustee_operation: 0,
+                        trustee_form: TRUSTEE_IS_SID,
+                        trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                        ptstr_name: admin_sid,
+                    },
+                };
+                let mut new_dacl: *mut c_void = std::ptr::null_mut();
+                if SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) == 0 && !new_dacl.is_null() {
+                    let _ = SetNamedSecurityInfoW(
+                        obj_w.as_mut_ptr(),
+                        SE_REGISTRY_KEY,
+                        DACL_SECURITY_INFORMATION,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        new_dacl,
+                        std::ptr::null_mut(),
+                    );
+                    LocalFree(new_dacl);
+                }
+                if !sd.is_null() {
+                    LocalFree(sd);
+                }
+            }
+            LocalFree(admin_sid);
+        }
+        Ok(())
+    }
+
+    fn restart_audio_service() {
+        // Restarting Audiosrv forces audiodg.exe to reload FxProperties immediately.
+        let _ = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Restart-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+
+    pub fn detach_apo_from_all_endpoints(restart_service: bool) -> Result<()> {
+        let needle = OPENGEAR_APO_CLSID_STR.to_ascii_lowercase();
+        let mut changed = false;
+        for (guid, _) in list_active_capture_endpoints() {
+            let fx_key = format!(r"{MMDEVICES_CAPTURE}\{guid}\FxProperties");
+            let has_ours = [PKEY_FX_EFX_CLSID, PKEY_FX_LFX_CLSID, PKEY_FX_SFX_CLSID]
+                .iter()
+                .any(|k| {
+                    read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, k)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                });
+            if !has_ours {
+                continue;
+            }
+            let _ = ensure_fx_key_writable(&fx_key);
+            for (pkey, backup) in [
+                (PKEY_FX_EFX_CLSID, PKEY_FX_EFX_BACKUP),
+                (PKEY_FX_LFX_CLSID, PKEY_FX_LFX_BACKUP),
+                (PKEY_FX_SFX_CLSID, PKEY_FX_SFX_BACKUP),
+            ] {
+                if let Some(prev) = read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, backup) {
+                    let _ = set_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, Some(pkey), &prev);
+                    delete_reg_value(HKEY_LOCAL_MACHINE, &fx_key, backup);
+                } else if read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, pkey)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+                {
+                    delete_reg_value(HKEY_LOCAL_MACHINE, &fx_key, pkey);
+                }
+            }
+            if let Some(prev_m) = read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, PKEY_FX_SFX_MODES_BACKUP)
+            {
+                let _ = set_reg_sz(
+                    HKEY_LOCAL_MACHINE,
+                    &fx_key,
+                    Some(PKEY_FX_SFX_MODES),
+                    &prev_m,
+                );
+                delete_reg_value(HKEY_LOCAL_MACHINE, &fx_key, PKEY_FX_SFX_MODES_BACKUP);
+            }
+            changed = true;
+        }
+        if changed && restart_service {
+            restart_audio_service();
+        }
+        Ok(())
+    }
+
+    pub fn attach_apo_to_endpoint(endpoint_guid: &str) -> Result<()> {
+        let dll = installed_apo_dll_path();
+        if !dll.exists() {
+            // Try installing from next to OpenGear.exe
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                let candidate = dir.join(OPENGEAR_APO_DLL_NAME);
+                if candidate.exists() {
+                    install_and_register_apo_dll(&candidate)?;
+                }
+            }
+        }
+        if !dll.exists() {
+            bail!(
+                "opengear_audio_apo.dll introuvable dans {} — relance l'installeur OpenGear-Setup.exe en administrateur.",
+                dll.display()
+            );
+        }
+        grant_audio_service_read_acl(&programdata_opengear_dir());
+        register_apo_com(&dll)?;
+        detach_apo_from_all_endpoints(false)?;
+
+        let fx_key = format!(r"{MMDEVICES_CAPTURE}\{endpoint_guid}\FxProperties");
+        ensure_fx_key_writable(&fx_key)?;
+        for (pkey, backup) in [
+            (PKEY_FX_EFX_CLSID, PKEY_FX_EFX_BACKUP),
+            (PKEY_FX_LFX_CLSID, PKEY_FX_LFX_BACKUP),
+            (PKEY_FX_SFX_CLSID, PKEY_FX_SFX_BACKUP),
+        ] {
+            if let Some(prev) = read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, pkey)
+                && !prev.eq_ignore_ascii_case(OPENGEAR_APO_CLSID_STR)
+                && read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, backup).is_none()
+            {
+                let _ = set_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, Some(backup), &prev);
+            }
+        }
+        // Match the exact Windows 11 Capture APO schema (KSNODETYPE_MICROPHONE + EFX/LFX + modes).
+        let _ = set_reg_dword(HKEY_LOCAL_MACHINE, &fx_key, PKEY_DISABLE_SYSFX, 0);
+        let _ = set_reg_sz(
+            HKEY_LOCAL_MACHINE,
+            &fx_key,
+            Some(PKEY_FX_ASSOCIATION),
+            KSNODETYPE_MICROPHONE,
+        );
+        set_reg_sz(
+            HKEY_LOCAL_MACHINE,
+            &fx_key,
+            Some(PKEY_FX_EFX_CLSID),
+            OPENGEAR_APO_CLSID_STR,
+        )?;
+        set_reg_sz(
+            HKEY_LOCAL_MACHINE,
+            &fx_key,
+            Some(PKEY_FX_LFX_CLSID),
+            OPENGEAR_APO_CLSID_STR,
+        )?;
+        let modes = &[
+            AUDIO_SIGNALPROCESSINGMODE_DEFAULT,
+            AUDIO_SIGNALPROCESSINGMODE_SPEECH,
+            AUDIO_SIGNALPROCESSINGMODE_COMM,
+        ];
+        set_reg_multi_sz(HKEY_LOCAL_MACHINE, &fx_key, PKEY_FX_EFX_MODES, modes)?;
+        let _ = set_reg_multi_sz(HKEY_LOCAL_MACHINE, &fx_key, PKEY_FX_SFX_MODES, modes);
+        restart_audio_service();
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use super::*;
+    pub fn publish_shared_memory(_params: &VoiceDspParams) {}
+    pub fn install_and_register_apo_dll(_src_dll: &Path) -> Result<PathBuf> {
+        bail!("OpenGear Voice APO disponible sous Windows uniquement")
+    }
+    pub fn list_active_capture_endpoints() -> Vec<(String, String)> {
+        Vec::new()
+    }
+    pub fn read_apo_heartbeat() -> u32 {
+        0
+    }
+    pub fn attached_endpoint_guid() -> Option<String> {
+        None
+    }
+    pub fn detach_apo_from_all_endpoints(_restart_service: bool) -> Result<()> {
+        Ok(())
+    }
+    pub fn attach_apo_to_endpoint(_endpoint_guid: &str) -> Result<()> {
+        bail!("OpenGear Voice APO disponible sous Windows uniquement")
+    }
+}
+
+pub use imp::{
+    attach_apo_to_endpoint, attached_endpoint_guid, detach_apo_from_all_endpoints,
+    install_and_register_apo_dll, list_active_capture_endpoints,
+};
+
+pub fn save_and_publish_params(params: &mut VoiceDspParams) -> Result<()> {
+    params.seq = params.seq.wrapping_add(2);
+    let clean = params.sanitized();
+    *params = clean;
+    let dir = programdata_opengear_dir();
+    std::fs::create_dir_all(&dir).ok();
+    let _ = std::fs::write(config_file_path(), clean.to_bytes());
+    imp::publish_shared_memory(&clean);
+    Ok(())
+}
+
+/// Generic OpenGear Voice DSP device (works with any Windows microphone, zero vendor driver).
+pub struct VoiceMicDevice {
+    info: DeviceInfo,
+    endpoints: Vec<(String, String)>,
+    target_mic: String,
+    preset: String,
+    params: VoiceDspParams,
+    monitor: Option<MicMonitor>,
+}
+
+impl VoiceMicDevice {
+    pub fn discover() -> Option<Self> {
+        let endpoints = list_active_capture_endpoints();
+        if endpoints.is_empty() {
+            return None;
+        }
+        let target_mic = attached_endpoint_guid().unwrap_or_else(|| "none".to_string());
+        let mut params = load_persisted_params();
+        imp::publish_shared_memory(&params);
+        // Keep seq even
+        params.seq &= !1;
+        Some(Self {
+            info: DeviceInfo {
+                id: "platform:voice-apo".to_string(),
+                vendor: "OpenGear".to_string(),
+                model: "Traitement vocal micro (APO autonome)".to_string(),
+                kind: DeviceKind::Other,
+                connection: Connection::Internal,
+                firmware: Some("DSP v1 + RNNoise".to_string()),
+            },
+            endpoints,
+            target_mic,
+            preset: "custom".to_string(),
+            params,
+            monitor: None,
+        })
+    }
+}
+
+impl Device for VoiceMicDevice {
+    fn info(&self) -> DeviceInfo {
+        self.info.clone()
+    }
+
+    fn status(&self) -> DeviceStatus {
+        DeviceStatus::default()
+    }
+
+    fn specs(&self) -> Vec<DeviceSpec> {
+        let dll_ok = installed_apo_dll_path().exists();
+        let hb = imp::read_apo_heartbeat();
+        vec![
+            DeviceSpec::simple(
+                "Moteur DSP",
+                if dll_ok {
+                    "OpenGear Voice APO (RNNoise IA + VAD Gate, sans G HUB)"
+                } else {
+                    "DLL APO non installée (lancer OpenGear-Setup.exe en admin)"
+                },
+            ),
+            DeviceSpec::simple(
+                "Statut temps réel",
+                if hb > 0 {
+                    format!("Actif dans audiodg.exe ({hb} trames traitées)")
+                } else {
+                    "En attente d'un flux micro (attacher un micro puis parler)".to_string()
+                },
+            ),
+            DeviceSpec::simple(
+                "Micros détectés",
+                format!("{} périphérique(s) de capture", self.endpoints.len()),
+            ),
+        ]
+    }
+
+    fn settings(&self) -> Vec<Setting> {
+        let mut mic_choices = vec![ChoiceOption::new("none", "Désactivé (aucun micro attaché)")];
+        for (guid, name) in &self.endpoints {
+            mic_choices.push(ChoiceOption::new(guid, name));
+        }
+
+        vec![
+            Setting::choice(
+                S_TARGET_MIC,
+                "Microphone cible (OpenGear APO)",
+                Section::Audio,
+                mic_choices,
+                &self.target_mic,
+            )
+            .help("Attache le pilote audio autonome OpenGear sur ce micro (nécessite les droits administrateur, redémarre le service audio Windows)."),
+            Setting::toggle(
+                S_MIC_TEST,
+                "Tester mon micro (écoute en direct)",
+                Section::Audio,
+                self.monitor.is_some(),
+            )
+            .help("Renvoie le son traité de ton micro dans ton casque en temps réel pour régler tes filtres."),
+            Setting::toggle(
+                S_AUTO_CALIBRATE,
+                "Calibration automatique du micro (4 s)",
+                Section::Audio,
+                false,
+            )
+            .help("Reste silencieux 2 s (tape sur ton clavier/souris), puis parle normalement 2 s : OpenGear règle tout automatiquement (gain, RNNoise IA + VAD Gate, Noise Gate, EQ, De-Esser, compresseur)."),
+            Setting::toggle(
+                S_ENABLE,
+                "Activer les filtres vocaux OpenGear",
+                Section::Audio,
+                self.params.enabled != 0,
+            )
+            .help("Active le traitement vocal temps réel (RNNoise IA, HPF, gate, EQ, de-esser, compresseur, limiteur) sans aucun pilote constructeur."),
+            Setting::choice(
+                S_PRESET,
+                "Préréglage vocal",
+                Section::Audio,
+                vec![
+                    ChoiceOption::new("broadcaster1", "Broadcaster 1 (Chaud & équilibré)"),
+                    ChoiceOption::new("broadcaster2", "Broadcaster 2 (Présence & clarté)"),
+                    ChoiceOption::new("discord", "Voix claire / Discord"),
+                    ChoiceOption::new("fm_radio", "Station FM"),
+                    ChoiceOption::new("default", "Plat (Neutre)"),
+                    ChoiceOption::new("custom", "Personnalisé"),
+                ],
+                &self.preset,
+            ),
+            Setting::slider(
+                S_GAIN,
+                "Gain micro",
+                Section::Audio,
+                (-12.0, 20.0, 0.5),
+                "dB",
+                f64::from(self.params.gain_db),
+            ),
+            Setting::toggle(
+                S_HPF_ENABLE,
+                "Filtre passe-haut / De-Popper",
+                Section::Audio,
+                self.params.hpf_enabled != 0,
+            ),
+            Setting::slider(
+                S_HPF_FREQ,
+                "Fréquence passe-haut",
+                Section::Audio,
+                (50.0, 250.0, 5.0),
+                "Hz",
+                f64::from(self.params.hpf_freq_hz),
+            )
+            .expert(),
+            Setting::toggle(
+                S_NR_ENABLE,
+                "Réduction de bruit IA (RNNoise)",
+                Section::Audio,
+                self.params.nr_enabled != 0,
+            ),
+            Setting::slider(
+                S_NR_STRENGTH,
+                "Intensité RNNoise IA",
+                Section::Audio,
+                (0.0, 24.0, 0.5),
+                "dB",
+                f64::from(self.params.nr_strength_db),
+            )
+            .expert(),
+            Setting::toggle(
+                S_GATE_ENABLE,
+                "Noise Gate / Expander",
+                Section::Audio,
+                self.params.gate_enabled != 0,
+            ),
+            Setting::slider(
+                S_GATE_THRESH,
+                "Seuil Noise Gate",
+                Section::Audio,
+                (-60.0, 0.0, 1.0),
+                "dB",
+                f64::from(self.params.gate_thresh_db),
+            )
+            .expert(),
+            Setting::toggle(
+                S_VEQ_ENABLE,
+                "Égaliseur voix (3 bandes)",
+                Section::Audio,
+                self.params.veq_enabled != 0,
+            ),
+            Setting::slider(
+                S_VEQ_LOW,
+                "EQ Voix : Graves",
+                Section::Audio,
+                (-12.0, 12.0, 0.5),
+                "dB",
+                f64::from(self.params.veq_low_db),
+            ),
+            Setting::slider(
+                S_VEQ_MID,
+                "EQ Voix : Médiums",
+                Section::Audio,
+                (-12.0, 12.0, 0.5),
+                "dB",
+                f64::from(self.params.veq_mid_db),
+            ),
+            Setting::slider(
+                S_VEQ_HIGH,
+                "EQ Voix : Aigus",
+                Section::Audio,
+                (-12.0, 12.0, 0.5),
+                "dB",
+                f64::from(self.params.veq_high_db),
+            ),
+            Setting::toggle(
+                S_DEESSER_ENABLE,
+                "De-Esser",
+                Section::Audio,
+                self.params.deesser_enabled != 0,
+            )
+            .expert(),
+            Setting::slider(
+                S_DEESSER_THRESH,
+                "Seuil De-Esser",
+                Section::Audio,
+                (-40.0, 0.0, 1.0),
+                "dB",
+                f64::from(self.params.deesser_thresh_db),
+            )
+            .expert(),
+            Setting::toggle(
+                S_COMP_ENABLE,
+                "Compresseur",
+                Section::Audio,
+                self.params.comp_enabled != 0,
+            )
+            .expert(),
+            Setting::slider(
+                S_COMP_THRESH,
+                "Seuil Compresseur",
+                Section::Audio,
+                (-40.0, 0.0, 1.0),
+                "dB",
+                f64::from(self.params.comp_thresh_db),
+            )
+            .expert(),
+            Setting::slider(
+                S_COMP_RATIO,
+                "Ratio Compresseur",
+                Section::Audio,
+                (1.0, 10.0, 0.5),
+                ":1",
+                f64::from(self.params.comp_ratio),
+            )
+            .expert(),
+            Setting::slider(
+                S_LIMITER_BOOST,
+                "Boost Limiteur",
+                Section::Audio,
+                (0.0, 12.0, 0.5),
+                "dB",
+                f64::from(self.params.limiter_boost_db),
+            )
+            .expert(),
+        ]
+    }
+
+    fn apply_setting(&mut self, setting_id: &str, value: &Value) -> Result<()> {
+        match setting_id {
+            S_TARGET_MIC => {
+                let target = value.as_str().context("micro cible attendu")?;
+                // Stop live mic monitor cleanly before restarting Audiosrv
+                self.monitor = None;
+                if target == "none" {
+                    detach_apo_from_all_endpoints(true)?;
+                    self.target_mic = "none".to_string();
+                } else {
+                    attach_apo_to_endpoint(target)?;
+                    self.target_mic = target.to_string();
+                }
+                return Ok(());
+            }
+            S_MIC_TEST => {
+                let on = value.as_bool().context("booléen attendu")?;
+                if on {
+                    if self.monitor.is_none() {
+                        self.monitor = Some(MicMonitor::start()?);
+                    }
+                } else {
+                    self.monitor = None;
+                }
+                return Ok(());
+            }
+            "voice.apo.reload_persisted" => {
+                self.params = load_persisted_params();
+                self.preset = "custom".to_string();
+                return Ok(());
+            }
+            S_AUTO_CALIBRATE => {
+                let run = value.as_bool().context("booléen attendu")?;
+                if !run {
+                    return Ok(());
+                }
+                // Temporarily bypass APO during raw 4s measurement, then apply optimal settings.
+                let was_monitoring = self.monitor.is_some();
+                self.monitor = None;
+                self.params.enabled = 0;
+                let _ = save_and_publish_params(&mut self.params);
+                let calibrated = auto_calibrate_4s()?;
+                self.params = calibrated;
+                self.preset = "custom".to_string();
+                save_and_publish_params(&mut self.params)?;
+                if was_monitoring {
+                    self.monitor = MicMonitor::start().ok();
+                }
+                return Ok(());
+            }
+            S_ENABLE => {
+                self.params.enabled = u32::from(value.as_bool().context("booléen attendu")?);
+            }
+            S_PRESET => {
+                let p = value.as_str().context("préréglage attendu")?;
+                if self.params.apply_preset(p) {
+                    self.preset = p.to_string();
+                } else {
+                    self.preset = "custom".to_string();
+                }
+            }
+            S_GAIN => {
+                self.params.gain_db = value.as_f64().context("nombre attendu")? as f32;
+            }
+            S_HPF_ENABLE => {
+                self.params.hpf_enabled = u32::from(value.as_bool().context("booléen attendu")?);
+            }
+            S_HPF_FREQ => {
+                self.params.hpf_freq_hz = value.as_f64().context("nombre attendu")? as f32;
+            }
+            S_NR_ENABLE => {
+                self.params.nr_enabled = u32::from(value.as_bool().context("booléen attendu")?);
+            }
+            S_NR_STRENGTH => {
+                self.params.nr_strength_db = value.as_f64().context("nombre attendu")? as f32;
+            }
+            S_GATE_ENABLE => {
+                self.params.gate_enabled = u32::from(value.as_bool().context("booléen attendu")?);
+            }
+            S_GATE_THRESH => {
+                self.params.gate_thresh_db = value.as_f64().context("nombre attendu")? as f32;
+            }
+            S_VEQ_ENABLE => {
+                self.params.veq_enabled = u32::from(value.as_bool().context("booléen attendu")?);
+            }
+            S_VEQ_LOW => {
+                self.params.veq_low_db = value.as_f64().context("nombre attendu")? as f32;
+                self.preset = "custom".to_string();
+            }
+            S_VEQ_MID => {
+                self.params.veq_mid_db = value.as_f64().context("nombre attendu")? as f32;
+                self.preset = "custom".to_string();
+            }
+            S_VEQ_HIGH => {
+                self.params.veq_high_db = value.as_f64().context("nombre attendu")? as f32;
+                self.preset = "custom".to_string();
+            }
+            S_DEESSER_ENABLE => {
+                self.params.deesser_enabled =
+                    u32::from(value.as_bool().context("booléen attendu")?);
+            }
+            S_DEESSER_THRESH => {
+                self.params.deesser_thresh_db = value.as_f64().context("nombre attendu")? as f32;
+            }
+            S_COMP_ENABLE => {
+                self.params.comp_enabled = u32::from(value.as_bool().context("booléen attendu")?);
+            }
+            S_COMP_THRESH => {
+                self.params.comp_thresh_db = value.as_f64().context("nombre attendu")? as f32;
+            }
+            S_COMP_RATIO => {
+                self.params.comp_ratio = value.as_f64().context("nombre attendu")? as f32;
+            }
+            S_LIMITER_BOOST => {
+                self.params.limiter_boost_db = value.as_f64().context("nombre attendu")? as f32;
+            }
+            other => bail!("Réglage Voice APO inconnu : {other}"),
+        }
+        save_and_publish_params(&mut self.params)
+    }
+}
+
+pub struct VoiceMicDriver;
+
+impl Driver for VoiceMicDriver {
+    fn name(&self) -> &'static str {
+        "OpenGear Voice APO"
+    }
+
+    fn discover(&self) -> Vec<Box<dyn Device>> {
+        VoiceMicDevice::discover()
+            .map(|d| vec![Box::new(d) as Box<dyn Device>])
+            .unwrap_or_default()
+    }
+}

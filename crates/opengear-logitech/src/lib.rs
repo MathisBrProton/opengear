@@ -1,3 +1,4 @@
+pub mod bluevoice;
 pub mod features;
 pub mod headset;
 pub mod hidpp;

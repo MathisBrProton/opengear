@@ -1,7 +1,8 @@
 use crate::features::*;
 use crate::hidpp::{
-    BatteryInfo, HidppError, HidppTransport, TAG_POWER_OFF_TIMEOUT, estimate_rated_battery_hours,
-    read_battery_info, read_global_setting_u8, write_global_setting_u8,
+    BatteryInfo, HidppError, HidppTransport, TAG_POWER_OFF_TIMEOUT, TAG_POWER_SAVING_TIMEOUT,
+    estimate_rated_battery_hours, read_battery_info, read_global_setting_u8,
+    write_global_setting_u8,
 };
 use opengear_core::Rgb;
 use serde::{Deserialize, Serialize};
@@ -36,7 +37,10 @@ pub struct LogitechKeyboardInfo {
     pub supports_fn_inversion: bool,
     pub fn_inversion: Option<bool>,
     pub supports_per_key_rgb: bool,
+    pub supports_analog_keys: bool,
+    pub kb_layout: Option<u8>,
     pub power_off_minutes: Option<u8>,
+    pub power_saving_minutes: Option<u8>,
 }
 
 /// Universal Logitech G Keyboard HID++ 2.0 driver (`0x8071` RGB Effects, `0x8040` Brightness, `0x4521`/`0x4522` Game Mode).
@@ -119,8 +123,15 @@ impl LogitechKeyboard {
 
         let supports_brightness = transport
             .get_feature_index(FEAT_BRIGHTNESS_CONTROL)
-            .is_some();
-        let max_brightness = if supports_brightness {
+            .is_some()
+            || transport.get_feature_index(FEAT_BACKLIGHT).is_some()
+            || transport
+                .get_feature_index(FEAT_KEYBOARD_BACKLIGHT)
+                .is_some();
+        let max_brightness = if transport
+            .get_feature_index(FEAT_BRIGHTNESS_CONTROL)
+            .is_some()
+        {
             transport
                 .request_feature(FEAT_BRIGHTNESS_CONTROL, 0x00, &[])
                 .ok()
@@ -134,9 +145,12 @@ impl LogitechKeyboard {
                 })
                 .unwrap_or(1000)
         } else {
-            1000
+            100
         };
-        let brightness_pct = if supports_brightness {
+        let brightness_pct = if transport
+            .get_feature_index(FEAT_BRIGHTNESS_CONTROL)
+            .is_some()
+        {
             transport
                 .request_feature(FEAT_BRIGHTNESS_CONTROL, 0x10, &[])
                 .ok()
@@ -150,6 +164,22 @@ impl LogitechKeyboard {
                     } else {
                         None
                     }
+                })
+        } else if transport.get_feature_index(FEAT_BACKLIGHT).is_some() {
+            transport
+                .request_feature(FEAT_BACKLIGHT, 0x00, &[])
+                .ok()
+                .and_then(|r| r.first().map(|&on| if on != 0 { 100 } else { 0 }))
+        } else if transport
+            .get_feature_index(FEAT_KEYBOARD_BACKLIGHT)
+            .is_some()
+        {
+            transport
+                .request_feature(FEAT_KEYBOARD_BACKLIGHT, 0x00, &[])
+                .ok()
+                .and_then(|r| {
+                    r.get(2)
+                        .map(|&lvl| (u16::from(lvl) * 100 / 7).min(100) as u8)
                 })
         } else {
             None
@@ -172,7 +202,13 @@ impl LogitechKeyboard {
                 .get_feature_index(FEAT_MULTI_HOST_FN_INVERSION)
                 .is_some();
         let fn_inversion = Self::read_fn_inversion_inner(&transport);
+        let supports_analog_keys = transport.get_feature_index(FEAT_ANALOG_KEYS).is_some();
+        let kb_layout = transport
+            .request_feature(FEAT_KB_LAYOUT, 0x00, &[])
+            .ok()
+            .and_then(|r| r.first().copied());
         let power_off_minutes = read_global_setting_u8(&transport, TAG_POWER_OFF_TIMEOUT);
+        let power_saving_minutes = read_global_setting_u8(&transport, TAG_POWER_SAVING_TIMEOUT);
 
         let id = format!(
             "logi_kb_{:04X}_{:04X}_s{:02X}",
@@ -197,7 +233,10 @@ impl LogitechKeyboard {
             supports_fn_inversion,
             fn_inversion,
             supports_per_key_rgb,
+            supports_analog_keys,
+            kb_layout,
             power_off_minutes,
+            power_saving_minutes,
         };
         info!(
             "Clavier Logitech HID++ connecté : {} (slot 0x{:02X}, {} features)",
@@ -242,7 +281,10 @@ impl LogitechKeyboard {
             supports_fn_inversion: false,
             fn_inversion: None,
             supports_per_key_rgb: false,
+            supports_analog_keys: false,
+            kb_layout: None,
             power_off_minutes: None,
+            power_saving_minutes: None,
         };
         Self {
             transport,
@@ -327,14 +369,36 @@ impl LogitechKeyboard {
         self.set_cluster_rgb(0, mode, color, speed_ms)
     }
 
-    /// Set keyboard backlight brightness (0..=100%) via `0x8040`.
+    /// Set keyboard backlight brightness (0..=100%) via `0x8040`, or fallback `0x1982`/`0x1983`.
     pub fn set_brightness_pct(&mut self, pct: u8) -> Result<(), HidppError> {
         let clamped = pct.min(100);
-        let raw_val = (((clamped as u32) * (self.max_brightness as u32) + 50) / 100)
-            .min(self.max_brightness as u32) as u16;
-        let raw = raw_val.to_be_bytes();
-        self.transport
-            .request_feature(FEAT_BRIGHTNESS_CONTROL, 0x20, &raw)?;
+        if self
+            .transport
+            .get_feature_index(FEAT_BRIGHTNESS_CONTROL)
+            .is_some()
+        {
+            let raw_val = (((clamped as u32) * (self.max_brightness as u32) + 50) / 100)
+                .min(self.max_brightness as u32) as u16;
+            let raw = raw_val.to_be_bytes();
+            self.transport
+                .request_feature(FEAT_BRIGHTNESS_CONTROL, 0x20, &raw)?;
+        } else if self
+            .transport
+            .get_feature_index(FEAT_KEYBOARD_BACKLIGHT)
+            .is_some()
+        {
+            let level = ((u16::from(clamped) * 7 + 50) / 100).min(7) as u8;
+            self.transport.request_feature(
+                FEAT_KEYBOARD_BACKLIGHT,
+                0x10,
+                &[u8::from(clamped > 0), 0x00, level],
+            )?;
+        } else if self.transport.get_feature_index(FEAT_BACKLIGHT).is_some() {
+            self.transport
+                .request_feature(FEAT_BACKLIGHT, 0x10, &[u8::from(clamped > 0)])?;
+        } else {
+            return Err(HidppError::UnsupportedFeature(FEAT_BRIGHTNESS_CONTROL));
+        }
         self.info.brightness_pct = Some(clamped);
         Ok(())
     }
@@ -428,6 +492,13 @@ impl LogitechKeyboard {
     pub fn set_power_off_minutes(&mut self, minutes: u8) -> Result<(), HidppError> {
         write_global_setting_u8(&self.transport, TAG_POWER_OFF_TIMEOUT, minutes)?;
         self.info.power_off_minutes = Some(minutes);
+        Ok(())
+    }
+
+    /// Set wireless keyboard power-saving timeout in minutes (`0 = Never`) via `0x8103` tag `0x0001`.
+    pub fn set_power_saving_minutes(&mut self, minutes: u8) -> Result<(), HidppError> {
+        write_global_setting_u8(&self.transport, TAG_POWER_SAVING_TIMEOUT, minutes)?;
+        self.info.power_saving_minutes = Some(minutes);
         Ok(())
     }
 

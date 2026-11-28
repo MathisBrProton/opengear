@@ -1,8 +1,9 @@
 use crate::features::*;
 pub use crate::hidpp::{BatteryInfo, BatteryState};
 use crate::hidpp::{
-    HidppError, HidppTransport, TAG_POWER_OFF_TIMEOUT, estimate_rated_battery_hours,
-    read_battery_info, read_global_setting_u8, write_global_setting_u8, write_led_zone_raw,
+    HidppError, HidppTransport, TAG_POWER_OFF_TIMEOUT, TAG_POWER_SAVING_TIMEOUT,
+    estimate_rated_battery_hours, read_battery_info, read_global_setting_u8,
+    write_global_setting_u8, write_led_zone_raw,
 };
 use crate::onboard::{OnboardMemoryDesc, OnboardProfile};
 use opengear_core::Rgb;
@@ -178,9 +179,15 @@ pub struct LogitechMouseInfo {
     pub onboard_desc: Option<OnboardMemoryDesc>,
     pub onboard_profiles: Vec<OnboardProfile>,
     pub angle_snapping: Option<bool>,
+    pub hybrid_tracking: Option<bool>,
+    pub button_swap: Option<bool>,
+    pub hires_wheel_mode: Option<u8>,
+    pub ratchet_wheel_freespin: Option<bool>,
+    pub pointer_speed_raw: Option<u16>,
     pub led_zones: Vec<LedZoneInfo>,
     pub smart_shift: Option<SmartShiftInfo>,
     pub power_off_minutes: Option<u8>,
+    pub power_saving_minutes: Option<u8>,
 }
 
 pub struct LogitechMouse {
@@ -240,9 +247,15 @@ impl LogitechMouse {
             (None, Vec::new())
         };
         let angle_snapping = Self::read_angle_snapping_inner(&transport);
+        let hybrid_tracking = Self::read_hybrid_tracking_inner(&transport);
+        let button_swap = Self::read_button_swap_inner(&transport);
+        let hires_wheel_mode = Self::read_hires_wheel_inner(&transport);
+        let ratchet_wheel_freespin = Self::read_ratchet_wheel_inner(&transport);
+        let pointer_speed_raw = Self::read_pointer_speed_inner(&transport);
         let led_zones = Self::read_led_zones_inner(&transport);
         let smart_shift = Self::read_smart_shift_inner(&transport);
         let power_off_minutes = read_global_setting_u8(&transport, TAG_POWER_OFF_TIMEOUT);
+        let power_saving_minutes = read_global_setting_u8(&transport, TAG_POWER_SAVING_TIMEOUT);
 
         let info = LogitechMouseInfo {
             vid: transport.vid,
@@ -259,9 +272,15 @@ impl LogitechMouse {
             onboard_desc,
             onboard_profiles,
             angle_snapping,
+            hybrid_tracking,
+            button_swap,
+            hires_wheel_mode,
+            ratchet_wheel_freespin,
+            pointer_speed_raw,
             led_zones,
             smart_shift,
             power_off_minutes,
+            power_saving_minutes,
         };
 
         info!(
@@ -299,9 +318,15 @@ impl LogitechMouse {
             onboard_desc: None,
             onboard_profiles: Vec::new(),
             angle_snapping: None,
+            hybrid_tracking: None,
+            button_swap: None,
+            hires_wheel_mode: None,
+            ratchet_wheel_freespin: None,
+            pointer_speed_raw: None,
             led_zones,
             smart_shift: None,
             power_off_minutes: None,
+            power_saving_minutes: None,
         };
         Self {
             transport,
@@ -1001,6 +1026,85 @@ impl LogitechMouse {
         self.info.power_off_minutes = Some(minutes);
         Ok(())
     }
+
+    /// Set wireless power-saving timeout in minutes (`0 = Never`) via `0x8103` tag `0x0001`.
+    pub fn set_power_saving_minutes(&mut self, minutes: u8) -> Result<(), HidppError> {
+        write_global_setting_u8(&self.transport, TAG_POWER_SAVING_TIMEOUT, minutes)?;
+        self.info.power_saving_minutes = Some(minutes);
+        Ok(())
+    }
+
+    fn read_hybrid_tracking_inner(t: &HidppTransport) -> Option<bool> {
+        let r = t.request_feature(FEAT_HYBRID_TRACKING, 0x00, &[]).ok()?;
+        Some(r.first().copied().unwrap_or(0) != 0)
+    }
+
+    /// Toggle BHOT (Hybrid Optical-Mechanical Switch power-saving engine) via `0x2400` `fn 1`.
+    pub fn set_hybrid_tracking(&mut self, enabled: bool) -> Result<(), HidppError> {
+        self.transport
+            .request_feature(FEAT_HYBRID_TRACKING, 0x10, &[u8::from(enabled)])?;
+        self.info.hybrid_tracking = Some(enabled);
+        Ok(())
+    }
+
+    fn read_button_swap_inner(t: &HidppTransport) -> Option<bool> {
+        let r = t.request_feature(FEAT_BUTTON_SWAP_CANCEL, 0x00, &[]).ok()?;
+        Some(r.first().copied().unwrap_or(0) != 0)
+    }
+
+    /// Swap primary left/right mouse buttons via `0x2005` `fn 1`.
+    pub fn set_button_swap(&mut self, swapped: bool) -> Result<(), HidppError> {
+        self.transport
+            .request_feature(FEAT_BUTTON_SWAP_CANCEL, 0x10, &[u8::from(swapped)])?;
+        self.info.button_swap = Some(swapped);
+        Ok(())
+    }
+
+    fn read_hires_wheel_inner(t: &HidppTransport) -> Option<u8> {
+        let r = t.request_feature(FEAT_HIRES_WHEEL, 0x10, &[]).ok()?;
+        r.first().copied()
+    }
+
+    /// Configure `0x2121` HiRes wheel mode bitmask (`bit 0 = invert`, `bit 1 = hires`, `bit 2 = divert`).
+    pub fn set_hires_wheel_mode(&mut self, mode_mask: u8) -> Result<(), HidppError> {
+        self.transport
+            .request_feature(FEAT_HIRES_WHEEL, 0x20, &[mode_mask])?;
+        self.info.hires_wheel_mode = Some(mode_mask);
+        Ok(())
+    }
+
+    fn read_ratchet_wheel_inner(t: &HidppTransport) -> Option<bool> {
+        let r = t.request_feature(FEAT_RATCHET_WHEEL, 0x00, &[]).ok()?;
+        Some(r.first().copied().unwrap_or(0) != 0)
+    }
+
+    /// Toggle `0x2130` Ratchet Wheel mode (`false` = ratchet, `true` = free-spin).
+    pub fn set_ratchet_wheel_freespin(&mut self, freespin: bool) -> Result<(), HidppError> {
+        self.transport
+            .request_feature(FEAT_RATCHET_WHEEL, 0x10, &[u8::from(freespin)])?;
+        self.info.ratchet_wheel_freespin = Some(freespin);
+        Ok(())
+    }
+
+    fn read_pointer_speed_inner(t: &HidppTransport) -> Option<u16> {
+        let r = t.request_feature(FEAT_POINTER_SPEED, 0x00, &[]).ok()?;
+        if r.len() >= 2 {
+            Some(u16::from_be_bytes([r[0], r[1]]))
+        } else {
+            None
+        }
+    }
+
+    /// Set `0x2205` Pointer Motion Scaling (`50..=200%`, encoded as 8.8 fixed point where `256 = 100%`).
+    pub fn set_pointer_speed_pct(&mut self, pct: u16) -> Result<(), HidppError> {
+        let clamped = pct.clamp(50, 200);
+        let raw = ((u32::from(clamped) * 256) / 100) as u16;
+        let b = raw.to_be_bytes();
+        self.transport
+            .request_feature(FEAT_POINTER_SPEED, 0x10, &[b[0], b[1]])?;
+        self.info.pointer_speed_raw = Some(raw);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1187,9 +1291,15 @@ mod tests {
                 onboard_desc: None,
                 onboard_profiles: vec![],
                 angle_snapping: None,
+                hybrid_tracking: None,
+                button_swap: None,
+                hires_wheel_mode: None,
+                ratchet_wheel_freespin: None,
+                pointer_speed_raw: None,
                 led_zones: vec![],
                 smart_shift: None,
                 power_off_minutes: None,
+                power_saving_minutes: None,
             },
             last_frame: vec![],
         };
@@ -1224,5 +1334,58 @@ mod tests {
         assert!(rr.extended);
         assert_eq!(rr.current_hz, 4000);
         assert_eq!(rr.supported_hz, vec![125, 250, 500, 1000, 4000]);
+    }
+
+    #[test]
+    fn hybrid_tracking_button_swap_hires_and_pointer_speed_wire_cmds() {
+        let mut t = HidppTransport::from_io(
+            Box::new(ScriptedHid::new(vec![
+                resp(1, 0x1A, &[]),
+                resp(2, 0x1A, &[]),
+                resp(3, 0x2A, &[]),
+                resp(4, 0x1A, &[]),
+            ])),
+            0xFF,
+            true,
+        );
+        t.features = vec![
+            FeatureEntry {
+                index: 1,
+                id: FEAT_HYBRID_TRACKING,
+                flags: 0,
+                version: 0,
+                name: "BHOT".into(),
+            },
+            FeatureEntry {
+                index: 2,
+                id: FEAT_BUTTON_SWAP_CANCEL,
+                flags: 0,
+                version: 0,
+                name: "Swap".into(),
+            },
+            FeatureEntry {
+                index: 3,
+                id: FEAT_HIRES_WHEEL,
+                flags: 0,
+                version: 0,
+                name: "HiRes".into(),
+            },
+            FeatureEntry {
+                index: 4,
+                id: FEAT_POINTER_SPEED,
+                flags: 0,
+                version: 0,
+                name: "Speed".into(),
+            },
+        ];
+        let mut mouse = LogitechMouse::from_test_transport(t, vec![]);
+        mouse.set_hybrid_tracking(true).unwrap();
+        mouse.set_button_swap(true).unwrap();
+        mouse.set_hires_wheel_mode(0x03).unwrap();
+        mouse.set_pointer_speed_pct(150).unwrap();
+        assert_eq!(mouse.info.hybrid_tracking, Some(true));
+        assert_eq!(mouse.info.button_swap, Some(true));
+        assert_eq!(mouse.info.hires_wheel_mode, Some(0x03));
+        assert_eq!(mouse.info.pointer_speed_raw, Some(384));
     }
 }

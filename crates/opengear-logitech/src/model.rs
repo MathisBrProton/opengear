@@ -100,11 +100,27 @@ fn hidpp_speed_ms(speed: Option<u8>) -> u16 {
 
 const ONBOARD_MODE: &str = "logitech.onboard_mode";
 const POWER_OFF_MINUTES: &str = "logitech.power_off_minutes";
+const POWER_SAVING_MINUTES: &str = "logitech.power_saving_minutes";
+const HYBRID_TRACKING: &str = "logitech.hybrid_tracking";
+const BUTTON_SWAP: &str = "logitech.button_swap";
+const HIRES_SCROLL: &str = "logitech.hires_scroll";
+const INVERT_SCROLL: &str = "logitech.invert_scroll";
+const RATCHET_FREESPIN: &str = "logitech.ratchet_freespin";
+const POINTER_SPEED: &str = "logitech.pointer_speed";
 const SMARTSHIFT_MODE: &str = "logitech.smartshift_mode";
 const SMARTSHIFT_TORQUE: &str = "logitech.smartshift_torque";
 const FN_INVERSION: &str = "logitech.fn_inversion";
 const HEADSET_MIC_MUTE: &str = "logitech.mic_mute";
+const HEADSET_MIC_GAIN: &str = "logitech.mic_gain";
 const HEADSET_BASS_TONE: &str = "logitech.bass_tone";
+const HEADSET_ANC_MODE: &str = "logitech.anc_mode";
+const HEADSET_TONES: &str = "logitech.headset_tones";
+const HEADSET_AI_NR: &str = "logitech.ai_noise_reduction";
+const HEADSET_BATTERY_SAVER: &str = "logitech.battery_saver";
+const HEADSET_FOOTSTEP: &str = "logitech.footstep_detection";
+const HEADSET_LOGIVOICE: &str = "logitech.logivoice";
+const HEADSET_BT_GAMING: &str = "logitech.bt_gaming_mode";
+const HEADSET_LED_BRIGHTNESS: &str = "logitech.led_brightness";
 const HEADSET_EQ_PRESET: &str = "logitech.eq_preset";
 /// HID++ device index of a device plugged in by cable (receivers use 1..=6).
 const WIRED_INDEX: u8 = 0xFF;
@@ -293,6 +309,88 @@ impl Device for LogitechMouse {
                 );
             }
         }
+        if let Some(on) = i.hybrid_tracking {
+            out.push(
+                Setting::toggle(
+                    HYBRID_TRACKING,
+                    "Switchs hybrides BHOT (mode optique-mécanique)",
+                    Section::Power,
+                    on,
+                )
+                .help("Active le mode hybride basse consommation des switchs LIGHTFORCE.")
+                .stored_in_device(),
+            );
+        }
+        if let Some(swapped) = i.button_swap {
+            out.push(
+                Setting::toggle(
+                    BUTTON_SWAP,
+                    "Inverser clic gauche / droit (matériel)",
+                    Section::Input,
+                    swapped,
+                )
+                .stored_in_device(),
+            );
+        }
+        if let Some(mask) = i.hires_wheel_mode {
+            out.push(
+                Setting::toggle(
+                    HIRES_SCROLL,
+                    "Défilement haute résolution (HiRes)",
+                    Section::Input,
+                    (mask & 0x02) != 0,
+                )
+                .expert(),
+            );
+            out.push(
+                Setting::toggle(
+                    INVERT_SCROLL,
+                    "Inverser le sens de défilement",
+                    Section::Input,
+                    (mask & 0x01) != 0,
+                )
+                .expert(),
+            );
+        }
+        if let Some(freespin) = i.ratchet_wheel_freespin {
+            out.push(
+                Setting::toggle(
+                    RATCHET_FREESPIN,
+                    "Molette en défilement libre",
+                    Section::Input,
+                    freespin,
+                )
+                .expert(),
+            );
+        }
+        if let Some(raw) = i.pointer_speed_raw {
+            let pct = ((u32::from(raw) * 100 + 128) / 256).clamp(50, 200);
+            out.push(
+                Setting::slider(
+                    POINTER_SPEED,
+                    "Vitesse pointeur matérielle",
+                    Section::Performance,
+                    (50.0, 200.0, 5.0),
+                    "%",
+                    f64::from(pct),
+                )
+                .expert(),
+            );
+        }
+        if let Some(mins) = i.power_saving_minutes {
+            out.push(
+                Setting::slider(
+                    POWER_SAVING_MINUTES,
+                    "Délai mode économie d'énergie",
+                    Section::Power,
+                    (0.0, 60.0, 1.0),
+                    "min",
+                    f64::from(mins),
+                )
+                .expert()
+                .stored_in_device(),
+            );
+        }
         if let Some(mins) = i.power_off_minutes {
             out.push(sleep_timer_setting(mins));
         }
@@ -373,6 +471,37 @@ impl Device for LogitechMouse {
                 let tq = (value.as_f64().context("nombre attendu")? as u8).clamp(1, ss.max_torque);
                 let (wheel, disengage) = (ss.wheel_mode, ss.auto_disengage);
                 self.set_smart_shift(wheel, disengage, Some(tq))?;
+            }
+            HYBRID_TRACKING => {
+                self.set_hybrid_tracking(value.as_bool().context("booléen attendu")?)?
+            }
+            BUTTON_SWAP => self.set_button_swap(value.as_bool().context("booléen attendu")?)?,
+            HIRES_SCROLL => {
+                let cur = self.info.hires_wheel_mode.unwrap_or(0);
+                let next = if value.as_bool().context("booléen attendu")? {
+                    cur | 0x02
+                } else {
+                    cur & !0x02
+                };
+                self.set_hires_wheel_mode(next)?;
+            }
+            INVERT_SCROLL => {
+                let cur = self.info.hires_wheel_mode.unwrap_or(0);
+                let next = if value.as_bool().context("booléen attendu")? {
+                    cur | 0x01
+                } else {
+                    cur & !0x01
+                };
+                self.set_hires_wheel_mode(next)?;
+            }
+            RATCHET_FREESPIN => {
+                self.set_ratchet_wheel_freespin(value.as_bool().context("booléen attendu")?)?
+            }
+            POINTER_SPEED => {
+                self.set_pointer_speed_pct(value.as_f64().context("nombre attendu")? as u16)?
+            }
+            POWER_SAVING_MINUTES => {
+                self.set_power_saving_minutes(value.as_f64().context("nombre attendu")? as u8)?
             }
             POWER_OFF_MINUTES => {
                 let mins = value
@@ -462,6 +591,20 @@ impl Device for LogitechKeyboard {
                 .expert(),
             );
         }
+        if let Some(mins) = i.power_saving_minutes {
+            out.push(
+                Setting::slider(
+                    POWER_SAVING_MINUTES,
+                    "Délai mode économie d'énergie",
+                    Section::Power,
+                    (0.0, 60.0, 1.0),
+                    "min",
+                    f64::from(mins),
+                )
+                .expert()
+                .stored_in_device(),
+            );
+        }
         if let Some(mins) = i.power_off_minutes {
             out.push(sleep_timer_setting(mins));
         }
@@ -487,6 +630,9 @@ impl Device for LogitechKeyboard {
                 self.set_game_mode(value.as_bool().context("booléen attendu")?)?
             }
             FN_INVERSION => self.set_fn_inversion(value.as_bool().context("booléen attendu")?)?,
+            POWER_SAVING_MINUTES => {
+                self.set_power_saving_minutes(value.as_f64().context("nombre attendu")? as u8)?
+            }
             POWER_OFF_MINUTES => {
                 let mins = value
                     .as_str()
@@ -563,6 +709,19 @@ impl Device for LogitechHeadset {
                 i.mic_muted.unwrap_or(false),
             ));
         }
+        if let Some(gain) = i.mic_gain_pct {
+            out.push(
+                Setting::slider(
+                    HEADSET_MIC_GAIN,
+                    "Gain micro matériel",
+                    Section::Audio,
+                    (0.0, 100.0, 1.0),
+                    "%",
+                    f64::from(gain),
+                )
+                .stored_in_device(),
+            );
+        }
         if let Some(bass) = i.bass_tone {
             out.push(Setting::slider(
                 HEADSET_BASS_TONE,
@@ -572,6 +731,101 @@ impl Device for LogitechHeadset {
                 "%",
                 f64::from(bass),
             ));
+        }
+        if let Some(mode) = i.anc_mode {
+            out.push(
+                Setting::choice(
+                    HEADSET_ANC_MODE,
+                    "Réduction de bruit (ANC)",
+                    Section::Audio,
+                    vec![
+                        ChoiceOption::new("0", "Désactivée"),
+                        ChoiceOption::new("1", "Réduction de bruit active"),
+                        ChoiceOption::new("2", "Mode transparence"),
+                    ],
+                    &mode.to_string(),
+                )
+                .stored_in_device(),
+            );
+        }
+        if let Some(on) = i.logivoice_enabled {
+            out.push(
+                Setting::toggle(
+                    HEADSET_LOGIVOICE,
+                    "Blue VO!CE / LogiVoice matériel",
+                    Section::Audio,
+                    on,
+                )
+                .stored_in_device(),
+            );
+        }
+        if let Some(on) = i.ai_noise_reduction {
+            out.push(
+                Setting::toggle(
+                    HEADSET_AI_NR,
+                    "Réduction de bruit micro IA",
+                    Section::Audio,
+                    on,
+                )
+                .stored_in_device(),
+            );
+        }
+        if let Some(on) = i.footstep_detection {
+            out.push(
+                Setting::toggle(
+                    HEADSET_FOOTSTEP,
+                    "Amplification des bruits de pas (FPS)",
+                    Section::Audio,
+                    on,
+                )
+                .stored_in_device(),
+            );
+        }
+        if let Some(on) = i.headset_tones {
+            out.push(
+                Setting::toggle(
+                    HEADSET_TONES,
+                    "Annonces vocales / bips casque",
+                    Section::Audio,
+                    on,
+                )
+                .stored_in_device(),
+            );
+        }
+        if let Some(on) = i.bt_gaming_mode {
+            out.push(
+                Setting::toggle(
+                    HEADSET_BT_GAMING,
+                    "Mode Jeu Bluetooth basse latence",
+                    Section::Performance,
+                    on,
+                )
+                .stored_in_device(),
+            );
+        }
+        if let Some(on) = i.battery_saver {
+            out.push(
+                Setting::toggle(
+                    HEADSET_BATTERY_SAVER,
+                    "Mode économie de batterie",
+                    Section::Power,
+                    on,
+                )
+                .stored_in_device(),
+            );
+        }
+        if let Some(pct) = i.led_brightness_pct {
+            out.push(
+                Setting::slider(
+                    HEADSET_LED_BRIGHTNESS,
+                    "Luminosité LED casque",
+                    Section::Lighting,
+                    (0.0, 100.0, 5.0),
+                    "%",
+                    f64::from(pct),
+                )
+                .stored_in_device(),
+            );
         }
         if i.equalizer.is_some() {
             let opts: Vec<ChoiceOption> = crate::EQ_PRESETS
@@ -588,6 +842,9 @@ impl Device for LogitechHeadset {
                     cur,
                 ));
             }
+        }
+        if let Some(ref bv) = i.blue_voice {
+            out.extend(bv.settings());
         }
         if let Some(mins) = i.power_off_minutes {
             out.push(sleep_timer_setting(mins));
@@ -616,12 +873,47 @@ impl Device for LogitechHeadset {
                 self.set_sidetone(value.as_f64().context("nombre attendu")? as u8)?
             }
             HEADSET_MIC_MUTE => self.set_mic_mute(value.as_bool().context("booléen attendu")?)?,
+            HEADSET_MIC_GAIN => {
+                self.set_mic_gain(value.as_f64().context("nombre attendu")? as u8)?
+            }
             HEADSET_BASS_TONE => {
                 self.set_bass_tone(value.as_f64().context("nombre attendu")? as u8)?
+            }
+            HEADSET_ANC_MODE => {
+                let mode: u8 = value
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .context("mode ANC invalide")?;
+                self.set_anc_mode(mode)?;
+            }
+            HEADSET_TONES => self.set_headset_tones(value.as_bool().context("booléen attendu")?)?,
+            HEADSET_AI_NR => {
+                self.set_ai_noise_reduction(value.as_bool().context("booléen attendu")?)?
+            }
+            HEADSET_BATTERY_SAVER => {
+                self.set_battery_saver(value.as_bool().context("booléen attendu")?)?
+            }
+            HEADSET_FOOTSTEP => {
+                self.set_footstep_detection(value.as_bool().context("booléen attendu")?)?
+            }
+            HEADSET_LOGIVOICE => self.set_logivoice(value.as_bool().context("booléen attendu")?)?,
+            HEADSET_BT_GAMING => {
+                self.set_bt_gaming_mode(value.as_bool().context("booléen attendu")?)?
+            }
+            HEADSET_LED_BRIGHTNESS => {
+                self.set_led_brightness(value.as_f64().context("nombre attendu")? as u8)?
             }
             HEADSET_EQ_PRESET => {
                 let name = value.as_str().context("nom de profil attendu")?;
                 self.apply_eq_preset(name)?;
+            }
+            other if crate::bluevoice::BlueVoiceState::owns_setting(other) => {
+                let bv = self
+                    .info
+                    .blue_voice
+                    .as_mut()
+                    .context("Pilote audio Blue VO!CE APO introuvable")?;
+                bv.apply_setting(other, value)?;
             }
             POWER_OFF_MINUTES => {
                 let mins = value

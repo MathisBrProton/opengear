@@ -7,15 +7,18 @@ fn main() {
     let stage = PathBuf::from("../../dist/stage");
     let exe_src = stage.join("OpenGear.exe");
     let dll_src = stage.join("WebView2Loader.dll");
+    let apo_src = stage.join("opengear_audio_apo.dll");
     let pawnio_dir = stage.join("pawnio_modules");
 
     println!("cargo:rerun-if-changed={}", exe_src.display());
     println!("cargo:rerun-if-changed={}", dll_src.display());
+    println!("cargo:rerun-if-changed={}", apo_src.display());
     println!("cargo:rerun-if-changed={}", pawnio_dir.display());
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     compress(&exe_src, &out_dir.join("opengear_exe.zlib"));
     compress(&dll_src, &out_dir.join("webview2_dll.zlib"));
+    compress(&apo_src, &out_dir.join("audio_apo_dll.zlib"));
     bundle_pawnio_modules(&pawnio_dir, &out_dir.join("pawnio_modules.tar_simple"));
 }
 

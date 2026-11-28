@@ -1806,6 +1806,64 @@ impl BackendEngine {
                 set_endpoint_mute(is_mic, muted).map_err(|e| e.to_string())?;
                 Ok(self.full_state_json())
             }
+            "voice_calibrate_step" => {
+                let phase = p["phase"].as_str().unwrap_or("noise");
+                match phase {
+                    "noise" => {
+                        // Bypass APO temporarily so we measure true raw ambient noise & clicks.
+                        let mut cur = opengear_platform::voice_apo::load_persisted_params();
+                        cur.enabled = 0;
+                        let _ = opengear_platform::voice_apo::save_and_publish_params(&mut cur);
+                        let sample = opengear_platform::mic_monitor::measure_noise_step(2600)
+                            .map_err(|e| e.to_string())?;
+                        Ok(json!({
+                            "noise_peak_db": sample.noise_peak_db,
+                            "noise_rms_db": sample.noise_rms_db,
+                        }))
+                    }
+                    "voice" => {
+                        let noise_peak = p["noise_peak_db"].as_f64().unwrap_or(-45.0) as f32;
+                        let summary =
+                            opengear_platform::mic_monitor::measure_voice_step(noise_peak, 2600)
+                                .map_err(|e| e.to_string())?;
+                        let mut params = summary.params;
+                        opengear_platform::voice_apo::save_and_publish_params(&mut params)
+                            .map_err(|e| e.to_string())?;
+                        // Refresh VoiceMicDevice cached state so UI sliders immediately reflect calibrated values
+                        if let Some(dev) = self
+                            .driver_devices
+                            .iter_mut()
+                            .find(|d| d.info().id == "platform:voice-apo")
+                        {
+                            let _ = dev.apply_setting(
+                                "voice.apo.reload_persisted",
+                                &opengear_core::driver::Value::Bool(true),
+                            );
+                        }
+                        Ok(json!({
+                            "summary": {
+                                "noise_peak_db": summary.noise_peak_db,
+                                "voice_rms_db": summary.voice_rms_db,
+                                "gain_db": params.gain_db,
+                                "gate_thresh_db": params.gate_thresh_db,
+                                "nr_strength_db": params.nr_strength_db,
+                                "hpf_freq_hz": params.hpf_freq_hz,
+                                "veq_low_db": params.veq_low_db,
+                                "veq_mid_db": params.veq_mid_db,
+                                "veq_high_db": params.veq_high_db,
+                            },
+                            "state": self.full_state_json(),
+                        }))
+                    }
+                    "cancel" => {
+                        let mut cur = opengear_platform::voice_apo::load_persisted_params();
+                        cur.enabled = 1;
+                        let _ = opengear_platform::voice_apo::save_and_publish_params(&mut cur);
+                        Ok(self.full_state_json())
+                    }
+                    other => Err(format!("Phase de calibration inconnue : {other}")),
+                }
+            }
             "profile_export_json" => {
                 let prof = self.config.active_profile_mut().clone();
                 let pretty = serde_json::to_string_pretty(&prof).map_err(|e| e.to_string())?;
