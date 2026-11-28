@@ -181,16 +181,9 @@ where
             }
         }
     }
-    let superio_logs = if marker.superio_restore.is_empty() {
-        Vec::new()
-    } else {
-        restore_superio_saved_states(&marker.superio_restore)
-    };
-    let superio_failed = superio_logs.iter().any(|l| {
-        let low = l.to_ascii_lowercase();
-        low.contains("échou") || low.contains("erreur") || low.contains("impossible")
-    });
-    log.extend(superio_logs);
+    // Structured per-channel outcome: only channels actually restored leave the marker.
+    let superio = restore_superio_saved_states(&marker.superio_restore);
+    log.extend(superio.logs);
     let mut remaining_cooling = Vec::new();
     if !marker.cooling_devices.is_empty() {
         for (id, res) in restore_cooling(&marker.cooling_devices) {
@@ -206,11 +199,7 @@ where
     let rem = FanOverrideMarker {
         pid: marker.pid,
         wmi_restore: remaining_wmi,
-        superio_restore: if superio_failed {
-            marker.superio_restore.clone()
-        } else {
-            Vec::new()
-        },
+        superio_restore: superio.failed,
         cooling_devices: remaining_cooling,
     };
     let remaining = if rem.is_empty() { None } else { Some(rem) };

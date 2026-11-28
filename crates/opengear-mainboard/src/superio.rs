@@ -284,6 +284,20 @@ pub fn safe_superio_duty_with_floor(duty_pct: u8, floor_pct: u8) -> u8 {
     duty_pct.clamp(floor, 100)
 }
 
+/// Minimum duty for a SuperIO header that drives a pump (AGENTS.md: pump >= 45 %).
+pub const SUPERIO_PUMP_MIN_PWM_PCT: u8 = 45;
+
+/// Safety floor for a SuperIO header given its board label: pump headers (`W_PUMP`,
+/// `AIO_PUMP`, …) get the pump floor, everything else the direct-PWM floor (which already
+/// covers the 20 % CPU floor).
+pub fn superio_floor_for_label(label: &str) -> u8 {
+    if label.to_ascii_uppercase().contains("PUMP") {
+        SUPERIO_PUMP_MIN_PWM_PCT
+    } else {
+        SUPERIO_MIN_PWM_PCT
+    }
+}
+
 /// Clamp a requested manual duty into the safe range `SUPERIO_MIN_PWM_PCT..=100`.
 pub fn safe_superio_duty(duty_pct: u8) -> u8 {
     safe_superio_duty_with_floor(duty_pct, SUPERIO_MIN_PWM_PCT)
@@ -309,6 +323,41 @@ pub struct SuperIoSavedState {
     /// Optional auxiliary register state (e.g. ITE `FAN_MAIN_CTRL` 0x13 bit).
     #[serde(default)]
     pub extra: u8,
+}
+
+/// Outcome of a SuperIO BIOS restore: human-readable logs plus the channels that were NOT
+/// restored, so callers keep them in the crash marker instead of guessing from log text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SuperIoRestoreReport {
+    pub logs: Vec<String>,
+    pub failed: Vec<SuperIoSavedState>,
+}
+
+impl SuperIoRestoreReport {
+    /// Every channel failed for one shared reason (bus busy, chip not detected…).
+    pub fn all_failed(states: &[SuperIoSavedState], reason: String) -> Self {
+        Self {
+            logs: vec![reason],
+            failed: states.to_vec(),
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
+/// Forget saved BIOS states only for channels that were actually restored.
+fn forget_restored(
+    guard: &mut [Option<SavedFanState>],
+    states: &[SuperIoSavedState],
+    failed: &[SuperIoSavedState],
+) {
+    for s in states {
+        if s.index < guard.len() && !failed.iter().any(|f| f.index == s.index) {
+            guard[s.index] = None;
+        }
+    }
 }
 
 pub fn saved_superio_states() -> Vec<SuperIoSavedState> {
@@ -1595,7 +1644,9 @@ mod win_sio {
                     cur_ctrl & 0x7F
                 };
                 let main_ctrl = if channel_idx < 3 {
-                    ite_ec_read(&sess, chip.hwm_base, ITE_FAN_MAIN_CTRL_REG).unwrap_or(0)
+                    // A failed read aborts: writing `0 | bit` would drop the other
+                    // channels out of smart mode.
+                    ite_ec_read(&sess, chip.hwm_base, ITE_FAN_MAIN_CTRL_REG)?
                 } else {
                     0
                 };
@@ -1811,22 +1862,21 @@ mod win_sio {
                 }
                 ite_ec_write(&sess, chip.hwm_base, ctrl_regs[channel_idx], saved.mode)?;
                 if saved.extra != 0 && channel_idx < 3 {
-                    let cur_main =
-                        ite_ec_read(&sess, chip.hwm_base, ITE_FAN_MAIN_CTRL_REG).unwrap_or(0);
-                    let _ = ite_ec_write(
+                    // Abort on a failed read rather than clearing other channels' bits.
+                    let cur_main = ite_ec_read(&sess, chip.hwm_base, ITE_FAN_MAIN_CTRL_REG)?;
+                    ite_ec_write(
                         &sess,
                         chip.hwm_base,
                         ITE_FAN_MAIN_CTRL_REG,
                         cur_main & !(1 << channel_idx),
-                    );
+                    )?;
                 }
             }
             ChipFamily::Fintek(spec) => {
                 if channel_idx < FINTEK_PWM_REGS.len() {
                     if spec.has_pwm_enable {
                         let mask = fintek_pwm_enable_mask(channel_idx);
-                        let cur_enable =
-                            ite_ec_read(&sess, chip.hwm_base, FINTEK_PWM_ENABLE_REG).unwrap_or(0);
+                        let cur_enable = ite_ec_read(&sess, chip.hwm_base, FINTEK_PWM_ENABLE_REG)?;
                         ite_ec_write(
                             &sess,
                             chip.hwm_base,
@@ -1861,20 +1911,25 @@ mod win_sio {
         ))
     }
 
-    pub fn restore_saved_states(states: &[SuperIoSavedState]) -> Vec<String> {
+    pub fn restore_saved_states(states: &[SuperIoSavedState]) -> SuperIoRestoreReport {
         if states.is_empty() {
-            return Vec::new();
+            return SuperIoRestoreReport::default();
         }
         let Some(_lock) = NamedMutexGuard::acquire(ISA_MUTEX, 3000) else {
-            return vec!["SuperIO : bus ISA occupé, restauration impossible".into()];
+            return SuperIoRestoreReport::all_failed(
+                states,
+                "SuperIO : bus ISA occupé, restauration impossible".into(),
+            );
         };
         let (sess, chip) = match detect_and_prepare() {
             Ok(v) => v,
-            Err(e) => return vec![format!("SuperIO : {e}")],
+            Err(e) => {
+                return SuperIoRestoreReport::all_failed(states, format!("SuperIO : {e}"));
+            }
         };
-        states
-            .iter()
-            .map(|s| {
+        let mut report = SuperIoRestoreReport::default();
+        for s in states {
+            {
                 let r = match chip.family {
                     ChipFamily::NuvotonBank { .. } => {
                         if s.index >= chip.fan_count {
@@ -1931,15 +1986,17 @@ mod win_sio {
                             })
                             .and_then(|_| {
                                 if s.extra != 0 && s.index < 3 {
-                                    let cur_main =
-                                        ite_ec_read(&sess, chip.hwm_base, ITE_FAN_MAIN_CTRL_REG)
-                                            .unwrap_or(0);
-                                    ite_ec_write(
-                                        &sess,
-                                        chip.hwm_base,
-                                        ITE_FAN_MAIN_CTRL_REG,
-                                        cur_main & !(1 << s.index),
-                                    )
+                                    // Never read-modify-write from a default: a failed read
+                                    // must abort, not clear the other channels' bits.
+                                    ite_ec_read(&sess, chip.hwm_base, ITE_FAN_MAIN_CTRL_REG)
+                                        .and_then(|cur_main| {
+                                            ite_ec_write(
+                                                &sess,
+                                                chip.hwm_base,
+                                                ITE_FAN_MAIN_CTRL_REG,
+                                                cur_main & !(1 << s.index),
+                                            )
+                                        })
                                 } else {
                                     Ok(())
                                 }
@@ -1952,23 +2009,23 @@ mod win_sio {
                         } else {
                             let res = if spec.has_pwm_enable {
                                 let mask = fintek_pwm_enable_mask(s.index);
-                                let cur_enable =
-                                    ite_ec_read(&sess, chip.hwm_base, FINTEK_PWM_ENABLE_REG)
-                                        .unwrap_or(0);
-                                ite_ec_write(
-                                    &sess,
-                                    chip.hwm_base,
-                                    FINTEK_PWM_ENABLE_REG,
-                                    (cur_enable & !mask) | (s.mode & mask),
-                                )
-                                .and_then(|_| {
-                                    ite_ec_write(
-                                        &sess,
-                                        chip.hwm_base,
-                                        FINTEK_TARGET_REGS[s.index],
-                                        s.extra,
-                                    )
-                                })
+                                ite_ec_read(&sess, chip.hwm_base, FINTEK_PWM_ENABLE_REG)
+                                    .and_then(|cur_enable| {
+                                        ite_ec_write(
+                                            &sess,
+                                            chip.hwm_base,
+                                            FINTEK_PWM_ENABLE_REG,
+                                            (cur_enable & !mask) | (s.mode & mask),
+                                        )
+                                    })
+                                    .and_then(|_| {
+                                        ite_ec_write(
+                                            &sess,
+                                            chip.hwm_base,
+                                            FINTEK_TARGET_REGS[s.index],
+                                            s.extra,
+                                        )
+                                    })
                             } else {
                                 Ok(())
                             };
@@ -1979,33 +2036,34 @@ mod win_sio {
                     }
                 };
                 match r {
-                    Ok(()) => {
-                        format!(
-                            "SuperIO ch#{} restauré (mode=0x{:02X})",
-                            s.index + 1,
-                            s.mode
-                        )
+                    Ok(()) => report.logs.push(format!(
+                        "SuperIO ch#{} restauré (mode=0x{:02X})",
+                        s.index + 1,
+                        s.mode
+                    )),
+                    Err(e) => {
+                        report.logs.push(format!(
+                            "SuperIO ch#{} : restauration échouée : {e}",
+                            s.index + 1
+                        ));
+                        report.failed.push(*s);
                     }
-                    Err(e) => format!("SuperIO ch#{} : restauration échouée : {e}", s.index + 1),
-                }
-            })
-            .collect()
-    }
-
-    pub fn restore_all_fans_auto() -> Vec<String> {
-        let states = saved_superio_states();
-        if states.is_empty() {
-            return Vec::new();
-        }
-        let out = restore_saved_states(&states);
-        if let Ok(mut guard) = saved_states().lock() {
-            for s in &states {
-                if s.index < guard.len() {
-                    guard[s.index] = None;
                 }
             }
         }
-        out
+        report
+    }
+
+    pub fn restore_all_fans_auto() -> SuperIoRestoreReport {
+        let states = saved_superio_states();
+        if states.is_empty() {
+            return SuperIoRestoreReport::default();
+        }
+        let report = restore_saved_states(&states);
+        if let Ok(mut guard) = saved_states().lock() {
+            forget_restored(&mut guard[..], &states, &report.failed);
+        }
+        report
     }
 }
 
@@ -2038,25 +2096,28 @@ pub fn set_superio_fan_pwm_with_floor(
     }
 }
 
-pub fn restore_superio_saved_states(states: &[SuperIoSavedState]) -> Vec<String> {
+pub fn restore_superio_saved_states(states: &[SuperIoSavedState]) -> SuperIoRestoreReport {
     #[cfg(windows)]
     {
         win_sio::restore_saved_states(states)
     }
     #[cfg(not(windows))]
     {
-        let _ = states;
-        Vec::new()
+        if states.is_empty() {
+            SuperIoRestoreReport::default()
+        } else {
+            SuperIoRestoreReport::all_failed(states, "SuperIO : non supporté hors Windows".into())
+        }
     }
 }
 
-pub fn restore_all_superio_fans_auto() -> Vec<String> {
+pub fn restore_all_superio_fans_auto() -> SuperIoRestoreReport {
     #[cfg(windows)]
     {
         win_sio::restore_all_fans_auto()
     }
     #[cfg(not(windows))]
-    Vec::new()
+    SuperIoRestoreReport::default()
 }
 
 pub fn restore_superio_fan_auto(channel_idx: usize) -> Result<String> {
@@ -2108,7 +2169,7 @@ impl SuperIoCoolingDevice {
             name: f.label.clone(),
             rpm: Some(f.rpm),
             max_rpm: None,
-            min_pct: SUPERIO_MIN_PWM_PCT,
+            min_pct: superio_floor_for_label(&f.label),
             manual_pct: f.is_manual.then_some(f.pwm_pct),
         }
     }
@@ -2178,7 +2239,7 @@ impl Cooling for SuperIoCoolingDevice {
                     restore_superio_fan_auto(idx)?;
                 }
                 FanTarget::Fixed(pct) => {
-                    set_superio_fan_pwm_with_floor(idx, pct, SUPERIO_MIN_PWM_PCT)?;
+                    set_superio_fan_pwm_with_floor(idx, pct, info.min_pct)?;
                 }
             }
         }
@@ -2191,8 +2252,14 @@ impl Cooling for SuperIoCoolingDevice {
     }
 
     fn restore_firmware_control(&mut self) -> Result<()> {
-        let _ = restore_all_superio_fans_auto();
+        let report = restore_all_superio_fans_auto();
         self.refresh();
+        anyhow::ensure!(
+            report.is_ok(),
+            "SuperIO : {} canal(aux) non rendu(s) au BIOS : {}",
+            report.failed.len(),
+            report.logs.join(" ; ")
+        );
         Ok(())
     }
 }
@@ -2284,6 +2351,52 @@ mod tests {
         assert_eq!(info.id, "fan_1");
         assert_eq!(info.min_pct, SUPERIO_MIN_PWM_PCT);
         assert_eq!(info.manual_pct, Some(40));
+
+        let pump = SuperIoFanChannel {
+            label: "AIO_Pump".into(),
+            ..ch
+        };
+        let info = SuperIoCoolingDevice::fan_info(&pump);
+        assert_eq!(info.min_pct, SUPERIO_PUMP_MIN_PWM_PCT);
+        assert_eq!(
+            clamp_target(&info, FanTarget::Fixed(30)),
+            FanTarget::Fixed(SUPERIO_PUMP_MIN_PWM_PCT)
+        );
+    }
+
+    #[test]
+    fn pump_headers_get_the_pump_floor() {
+        for l in ["W_PUMP", "AIO_PUMP", "Pump", "w_pump+"] {
+            assert_eq!(superio_floor_for_label(l), 45, "{l}");
+        }
+        for l in ["CPU_FAN", "CPU_OPT", "SYS_FAN1", "FAN3"] {
+            assert_eq!(superio_floor_for_label(l), SUPERIO_MIN_PWM_PCT, "{l}");
+        }
+    }
+
+    #[test]
+    fn only_restored_channels_are_forgotten() {
+        let st = |index| SuperIoSavedState {
+            index,
+            mode: 0x40,
+            cmd: 100,
+            extra: 0,
+        };
+        let saved = SavedFanState {
+            mode: 0x40,
+            cmd: 100,
+            extra: 0,
+        };
+        let mut guard = [Some(saved); MAX_SUPERIO_CHANNELS];
+        forget_restored(&mut guard, &[st(0), st(1), st(2)], &[st(1)]);
+        assert!(guard[0].is_none());
+        assert!(guard[1].is_some(), "failed channel stays saved for a retry");
+        assert!(guard[2].is_none());
+
+        let all = SuperIoRestoreReport::all_failed(&[st(0), st(3)], "bus occupé".into());
+        assert!(!all.is_ok());
+        assert_eq!(all.failed.len(), 2);
+        assert!(SuperIoRestoreReport::default().is_ok());
     }
 
     #[test]

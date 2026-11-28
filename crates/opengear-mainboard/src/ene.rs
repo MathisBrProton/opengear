@@ -209,10 +209,15 @@ pub fn fingerprint_ok(bus: &(impl SmbusBus + ?Sized), addr: u8) -> bool {
     })
 }
 
+/// `true` when the controller is Micron **or its vendor cannot be read**: the exclusion must
+/// fail closed, a transient SMBus miss never makes a module writable.
 fn is_micron(bus: &(impl SmbusBus + ?Sized), addr: u8) -> bool {
     let mut vendor = [0u8; 6];
     for (i, b) in vendor.iter_mut().enumerate() {
-        *b = read_reg(bus, addr, REG_VENDOR + i as u16).unwrap_or(0);
+        match read_reg(bus, addr, REG_VENDOR + i as u16) {
+            Some(v) => *b = v,
+            None => return true,
+        }
     }
     &vendor == b"Micron"
 }
@@ -227,7 +232,7 @@ fn is_writable_ene(bus: &(impl SmbusBus + ?Sized), addr: u8) -> bool {
         }
         debug!(
             addr = format_args!("0x{addr:02X}"),
-            "Contrôleur ENE ignoré : constructeur Micron"
+            "Contrôleur ENE ignoré : constructeur Micron ou illisible"
         );
         return false;
     }
@@ -368,18 +373,35 @@ pub fn remap_from_0x77(bus: &(impl SmbusBus + ?Sized)) {
             target = format_args!("0x{target:02X}"),
             "Remappage d'un contrôleur ENE depuis 0x77"
         );
+        // Without a confirmed slot select, the address write would move whichever DIMM was
+        // selected before (possibly onto an address already taken): stop instead.
         if let Err(err) = write_reg(bus, 0x77, REG_SLOT_INDEX, slot) {
-            warn!(slot, ?err, "Échec écriture REG_SLOT_INDEX sur 0x77");
+            warn!(
+                slot,
+                ?err,
+                "Échec écriture REG_SLOT_INDEX sur 0x77 : remappage interrompu"
+            );
+            break;
         }
         if let Err(err) = write_reg(bus, 0x77, REG_I2C_ADDRESS, target << 1) {
             warn!(
                 slot,
                 target = format_args!("0x{target:02X}"),
                 ?err,
-                "Échec écriture REG_I2C_ADDRESS sur 0x77"
+                "Échec écriture REG_I2C_ADDRESS sur 0x77 : remappage interrompu"
             );
+            break;
         }
+        #[cfg(not(test))]
         std::thread::sleep(std::time::Duration::from_millis(10));
+        if !fingerprint_ok(bus, target) {
+            warn!(
+                slot,
+                target = format_args!("0x{target:02X}"),
+                "Contrôleur ENE absent de l'adresse cible après remappage : remappage interrompu"
+            );
+            break;
+        }
     }
 }
 
@@ -706,6 +728,83 @@ pub(crate) mod tests {
             .position(|&w| w == (0x71, 0x80A0, APPLY_NOW))
             .expect("DIMM 1 live apply");
         assert!(now1 < save0 && save0 < save1);
+    }
+
+    /// Fingerprinted controller on `0x77` only; register reads through `0x81` always miss,
+    /// byte writes fail when `fail_writes` is set. Records every attempted byte write.
+    struct MissBus {
+        fail_writes: bool,
+        attempts: RefCell<Vec<u8>>,
+    }
+
+    impl SmbusBus for MissBus {
+        fn read_byte_data(&self, addr7: u8, cmd: u8) -> Option<u8> {
+            (addr7 == 0x77 && (0xA0..=0xAF).contains(&cmd)).then(|| cmd - 0xA0)
+        }
+        fn write_byte_data(&self, _: u8, _: u8, val: u8) -> Result<()> {
+            self.attempts.borrow_mut().push(val);
+            anyhow::ensure!(!self.fail_writes, "bus busy");
+            Ok(())
+        }
+        fn write_word_data(&self, _: u8, _: u8, _: u16) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn unreadable_vendor_fails_closed() {
+        let bus = MissBus {
+            fail_writes: false,
+            attempts: RefCell::new(Vec::new()),
+        };
+        assert!(fingerprint_ok(&bus, 0x77));
+        assert!(
+            is_micron(&bus, 0x77),
+            "unreadable vendor must count as excluded"
+        );
+        assert!(!is_writable_ene(&bus, 0x77));
+        assert!(read_module(&bus, 0x77, 0, "t").is_none());
+    }
+
+    #[test]
+    fn remap_stops_after_failed_slot_select_or_unverified_move() {
+        // Slot select fails: the address register must never be written.
+        let bus = FakeEneBus::with_module(0x77, "AUDA0-E6K5-0101", 8);
+        let failing = MissBus {
+            fail_writes: true,
+            attempts: RefCell::new(Vec::new()),
+        };
+        // Reads (fingerprint, vendor) come from the writable fake, writes go to `MissBus`.
+        struct Gate<'a>(&'a FakeEneBus, &'a MissBus);
+        impl SmbusBus for Gate<'_> {
+            fn read_byte_data(&self, a: u8, c: u8) -> Option<u8> {
+                self.0.read_byte_data(a, c)
+            }
+            fn write_byte_data(&self, a: u8, c: u8, v: u8) -> Result<()> {
+                self.1.write_byte_data(a, c, v)
+            }
+            fn write_word_data(&self, a: u8, c: u8, w: u16) -> Result<()> {
+                self.0.write_word_data(a, c, w)
+            }
+        }
+        remap_from_0x77(&Gate(&bus, &failing));
+        assert_eq!(
+            *failing.attempts.borrow(),
+            vec![0],
+            "only the slot select was tried"
+        );
+
+        // Writes succeed but the controller never shows up at the target: one attempt only.
+        let ok = MissBus {
+            fail_writes: false,
+            attempts: RefCell::new(Vec::new()),
+        };
+        remap_from_0x77(&Gate(&bus, &ok));
+        assert_eq!(
+            *ok.attempts.borrow(),
+            vec![0, ENE_RAM_ADDRESSES[0] << 1],
+            "remap must stop when the move is not verified"
+        );
     }
 
     #[test]
