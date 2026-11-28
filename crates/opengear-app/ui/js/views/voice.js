@@ -458,19 +458,21 @@ function startCountdown(durationMs) {
 async function runCalSequence() {
   if (!calModal) return;
   try {
-    // Phase 1: Bruit ambiant & clavier (2.6 s)
+    // Phase 1: Bruit ambiant & clavier (4 s)
     calModal.step = 1;
+    calModal.secsLeft = 4;
     renderCalModal();
-    startCountdown(2600);
+    startCountdown(4000);
     const noiseRes = await rpc("voice_calibrate_step", { phase: "noise" });
     if (!calModal || calModal.cancelled) return;
     if (calModal.timer) clearInterval(calModal.timer);
     calModal.noise = noiseRes;
 
-    // Phase 2: Analyse de la voix (2.6 s)
+    // Phase 2: Analyse de la voix (5 s)
     calModal.step = 2;
+    calModal.secsLeft = 5;
     renderCalModal();
-    startCountdown(2600);
+    startCountdown(5000);
     const voiceRes = await rpc("voice_calibrate_step", {
       phase: "voice",
       noise_peak_db: num(noiseRes && noiseRes.noise_peak_db, -45),
@@ -501,22 +503,22 @@ function renderCalModal() {
 
   if (st === 0) {
     body = `
-      <div class="vs-cal-badge">Assistant Studio · 2 étapes (5 secondes)</div>
+      <div class="vs-cal-badge">Assistant Studio · 2 étapes (9 secondes)</div>
       <h2 class="wizard-title">Calibration automatique du micro</h2>
-      <p class="wizard-lead">OpenGear analyse ta pièce, ton clavier et ta voix pour régler automatiquement le gain, RNNoise IA, le Noise Gate, l'EQ et le compresseur.</p>
+      <p class="wizard-lead">OpenGear analyse ta pièce, ton clavier et ta voix (dynamique, spectre et sibilantes) pour régler automatiquement toute ta chaîne studio.</p>
       <div class="vs-cal-steps-preview">
         <div class="vs-cal-step-card">
           <div class="vs-cal-step-num">1</div>
           <div>
-            <div class="field-label">Bruit ambiant &amp; clavier (2,5 s)</div>
+            <div class="field-label">Bruit ambiant &amp; clavier (4 s)</div>
             <div class="muted small">Reste silencieux et tape légèrement sur ton clavier / clique sur ta souris.</div>
           </div>
         </div>
         <div class="vs-cal-step-card">
           <div class="vs-cal-step-num">2</div>
           <div>
-            <div class="field-label">Empreinte de ta voix (2,5 s)</div>
-            <div class="muted small">Parle à volume normal à ta distance habituelle du micro.</div>
+            <div class="field-label">Empreinte de ta voix (5 s)</div>
+            <div class="muted small">Lis la phrase exemple à volume normal à ta distance habituelle du micro.</div>
           </div>
         </div>
       </div>`;
@@ -560,6 +562,8 @@ function renderCalModal() {
         <div class="vs-sum-item"><span class="muted small">Noise Gate</span><span class="mono vs-sum-v cyan">${Math.round(num(sm.gate_thresh_db, -36))} dB</span></div>
         <div class="vs-sum-item"><span class="muted small">RNNoise IA + VAD</span><span class="mono vs-sum-v emerald">${Math.round(num(sm.nr_strength_db, 20))} dB</span></div>
         <div class="vs-sum-item"><span class="muted small">EQ Voix (G / M / A)</span><span class="mono vs-sum-v">${fmtDb(sm.veq_low_db, 0)} / ${fmtDb(sm.veq_mid_db, 0)} / ${fmtDb(sm.veq_high_db, 0)}</span></div>
+        <div class="vs-sum-item"><span class="muted small">Compresseur</span><span class="mono vs-sum-v">${Math.round(num(sm.comp_thresh_db, -18))} dB · ${num(sm.comp_ratio, 3).toFixed(1)}:1</span></div>
+        <div class="vs-sum-item"><span class="muted small">De-Esser (sibilantes)</span><span class="mono vs-sum-v">${Math.round(num(sm.deesser_thresh_db, -20))} dB</span></div>
       </div>`;
     foot = `
       <button type="button" class="btn btn-secondary" data-cal="finish-monitor">Tester en direct (écoute)</button>

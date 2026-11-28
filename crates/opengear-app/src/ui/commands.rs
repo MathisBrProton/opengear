@@ -1814,7 +1814,7 @@ impl BackendEngine {
                         let mut cur = opengear_platform::voice_apo::load_persisted_params();
                         cur.enabled = 0;
                         let _ = opengear_platform::voice_apo::save_and_publish_params(&mut cur);
-                        let sample = opengear_platform::mic_monitor::measure_noise_step(2600)
+                        let sample = opengear_platform::mic_monitor::measure_noise_step(4000)
                             .map_err(|e| e.to_string())?;
                         Ok(json!({
                             "noise_peak_db": sample.noise_peak_db,
@@ -1824,7 +1824,7 @@ impl BackendEngine {
                     "voice" => {
                         let noise_peak = p["noise_peak_db"].as_f64().unwrap_or(-45.0) as f32;
                         let summary =
-                            opengear_platform::mic_monitor::measure_voice_step(noise_peak, 2600)
+                            opengear_platform::mic_monitor::measure_voice_step(noise_peak, 5000)
                                 .map_err(|e| e.to_string())?;
                         let mut params = summary.params;
                         opengear_platform::voice_apo::save_and_publish_params(&mut params)
@@ -1848,6 +1848,9 @@ impl BackendEngine {
                                 "gate_thresh_db": params.gate_thresh_db,
                                 "nr_strength_db": params.nr_strength_db,
                                 "hpf_freq_hz": params.hpf_freq_hz,
+                                "deesser_thresh_db": params.deesser_thresh_db,
+                                "comp_thresh_db": params.comp_thresh_db,
+                                "comp_ratio": params.comp_ratio,
                                 "veq_low_db": params.veq_low_db,
                                 "veq_mid_db": params.veq_mid_db,
                                 "veq_high_db": params.veq_high_db,

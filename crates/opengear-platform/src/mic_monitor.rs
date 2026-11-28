@@ -284,10 +284,12 @@ mod imp {
             cap_client.Start()?;
         }
         let start = std::time::Instant::now();
-        let dur = Duration::from_millis(duration_ms.clamp(500, 8000));
-        let mut peaks: Vec<f32> = Vec::with_capacity(256);
-        let mut rms_vals: Vec<f32> = Vec::with_capacity(256);
+        let dur = Duration::from_millis(duration_ms.clamp(500, 10_000));
+        let warmup = Duration::from_millis(350);
+        let mut peaks: Vec<f32> = Vec::with_capacity(400);
+        let mut rms_vals: Vec<f32> = Vec::with_capacity(400);
         while start.elapsed() < dur {
+            let past_warmup = start.elapsed() >= warmup;
             loop {
                 let pkt = unsafe { cap_svc.GetNextPacketSize().unwrap_or(0) };
                 if pkt == 0 {
@@ -302,7 +304,7 @@ mod imp {
                     break;
                 }
                 let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || ptr.is_null();
-                if !silent && frames > 0 {
+                if past_warmup && !silent && frames > 0 {
                     let samples = unsafe {
                         std::slice::from_raw_parts(ptr as *const f32, (frames as usize) * ch)
                     };
@@ -356,16 +358,26 @@ mod imp {
             cap_client.Start()?;
         }
         let start = std::time::Instant::now();
-        let dur = Duration::from_millis(duration_ms.clamp(500, 8000));
-        let mut voice_rms_frames: Vec<f32> = Vec::with_capacity(256);
+        let dur = Duration::from_millis(duration_ms.clamp(500, 10_000));
+        let warmup = Duration::from_millis(400);
+        let mut all_rms: Vec<f32> = Vec::with_capacity(512);
+        let mut all_peaks: Vec<f32> = Vec::with_capacity(512);
         let mut low_e = 0.0f64;
         let mut mid_e = 0.0f64;
         let mut high_e = 0.0f64;
+        let mut sib_e = 0.0f64;
         let mut lp1 = 0.0f32;
         let mut lp2 = 0.0f32;
+        let mut lp3 = 0.0f32;
         let a_low = 1.0 - (-2.0 * std::f32::consts::PI * 300.0 / sr).exp();
         let a_high = 1.0 - (-2.0 * std::f32::consts::PI * 3000.0 / sr).exp();
+        let a_sib = 1.0 - (-2.0 * std::f32::consts::PI * 5500.0 / sr).exp();
+        let noise_lin = 10.0f32.powf(noise_peak_db / 20.0);
+        let active_thresh = (noise_lin * 0.65).max(0.0025);
+        let mut active_frames = 0usize;
+
         while start.elapsed() < dur {
+            let past_warmup = start.elapsed() >= warmup;
             loop {
                 let pkt = unsafe { cap_svc.GetNextPacketSize().unwrap_or(0) };
                 if pkt == 0 {
@@ -380,24 +392,37 @@ mod imp {
                     break;
                 }
                 let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || ptr.is_null();
-                if !silent && frames > 0 {
+                if past_warmup && !silent && frames > 0 {
                     let samples = unsafe {
                         std::slice::from_raw_parts(ptr as *const f32, (frames as usize) * ch)
                     };
                     let mut sum_sq = 0.0f32;
+                    let mut peak = 0.0f32;
                     for f in 0..(frames as usize) {
                         let s = samples[f * ch];
                         sum_sq += s * s;
-                        lp1 += a_low * (s - lp1);
-                        lp2 += a_high * (s - lp2);
-                        let low = lp1;
-                        let mid = lp2 - lp1;
-                        let high = s - lp2;
-                        low_e += f64::from(low * low);
-                        mid_e += f64::from(mid * mid);
-                        high_e += f64::from(high * high);
+                        peak = peak.max(s.abs());
                     }
-                    voice_rms_frames.push((sum_sq / frames as f32).sqrt());
+                    let rms = (sum_sq / frames as f32).sqrt();
+                    if rms >= active_thresh {
+                        active_frames += 1;
+                        all_rms.push(rms);
+                        all_peaks.push(peak);
+                        for f in 0..(frames as usize) {
+                            let s = samples[f * ch];
+                            lp1 += a_low * (s - lp1);
+                            lp2 += a_high * (s - lp2);
+                            lp3 += a_sib * (s - lp3);
+                            let low = lp1;
+                            let mid = lp2 - lp1;
+                            let high = s - lp2;
+                            let sib = s - lp3;
+                            low_e += f64::from(low * low);
+                            mid_e += f64::from(mid * mid);
+                            high_e += f64::from(high * high);
+                            sib_e += f64::from(sib * sib);
+                        }
+                    }
                 }
                 let _ = unsafe { cap_svc.ReleaseBuffer(frames) };
             }
@@ -405,16 +430,32 @@ mod imp {
         }
         let _ = unsafe { cap_client.Stop() };
 
+        if active_frames < 8 {
+            bail!(
+                "Aucune voix détectée pendant l'étape 2 — vérifie que ton micro n'est pas coupé (muet) et parle à volume normal."
+            );
+        }
+
         let to_db = |v: f32| 20.0 * v.max(1e-6).log10();
-        voice_rms_frames.sort_by(|a, b| a.total_cmp(b));
-        let speech_rms = voice_rms_frames
-            .get((voice_rms_frames.len() * 7) / 10)
+        all_rms.sort_by(|a, b| a.total_cmp(b));
+        all_peaks.sort_by(|a, b| a.total_cmp(b));
+        let speech_rms = all_rms
+            .get((all_rms.len() * 6) / 10)
             .copied()
             .unwrap_or(0.08);
+        let speech_peak = all_peaks
+            .get((all_peaks.len() * 9) / 10)
+            .copied()
+            .unwrap_or(speech_rms * 3.0);
         let voice_rms_db = to_db(speech_rms);
+        let voice_peak_db = to_db(speech_peak);
+        if voice_rms_db < -56.0 {
+            bail!(
+                "Signal vocal trop faible ({voice_rms_db:.0} dBFS) — rapproche-toi du micro ou augmente le volume Windows du micro."
+            );
+        }
 
-        let gain_db = ((-18.0 - voice_rms_db) * 2.0).round() * 0.5;
-        let gain_db = gain_db.clamp(-4.0, 16.0);
+        let gain_db = (((-18.0 - voice_rms_db) * 2.0).round() * 0.5).clamp(-4.0, 16.0);
         let post_noise_db = noise_peak_db + gain_db;
         let post_voice_db = voice_rms_db + gain_db;
         let gate_thresh_db = ((post_noise_db + 3.0)
@@ -428,9 +469,12 @@ mod imp {
         } else {
             16.0
         };
+
+        // Spectral balance -> subtle 3-band Voice EQ + De-Esser threshold
         let total_e = (low_e + mid_e + high_e).max(1e-9);
         let low_ratio = (low_e / total_e) as f32;
         let high_ratio = (high_e / total_e) as f32;
+        let sib_ratio = (sib_e / total_e) as f32;
         let veq_low_db = if low_ratio < 0.20 {
             2.5
         } else if low_ratio > 0.55 {
@@ -444,6 +488,24 @@ mod imp {
             -1.0
         } else {
             1.5
+        };
+        let deesser_thresh_db = if sib_ratio > 0.12 {
+            -24.0
+        } else if sib_ratio > 0.05 {
+            -20.0
+        } else {
+            -16.0
+        };
+
+        // Crest factor (peak - RMS) -> adaptive Compressor threshold & ratio
+        let crest_db = (voice_peak_db - voice_rms_db).clamp(6.0, 22.0);
+        let comp_thresh_db = ((-18.0 - (crest_db - 11.0) * 0.4).clamp(-24.0, -14.0)).round();
+        let comp_ratio = if crest_db > 15.5 {
+            4.0
+        } else if crest_db > 11.5 {
+            3.0
+        } else {
+            2.5
         };
 
         let params = crate::voice_dsp::VoiceDspParams {
@@ -461,10 +523,10 @@ mod imp {
             veq_mid_db: 1.0,
             veq_high_db,
             deesser_enabled: 1,
-            deesser_thresh_db: -20.0,
+            deesser_thresh_db,
             comp_enabled: 1,
-            comp_thresh_db: -18.0,
-            comp_ratio: 3.0,
+            comp_thresh_db,
+            comp_ratio,
             comp_makeup_db: 1.5,
             limiter_boost_db: 1.5,
             ..Default::default()
