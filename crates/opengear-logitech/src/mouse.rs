@@ -374,7 +374,7 @@ impl LogitechMouse {
                 OnboardProfile::read_sector(transport, s, desc.sector_size)
                     .map(|raw| crate::onboard::is_blank(&raw))
             })?;
-        let action = OnboardProfile::write_macro_sector(
+        let (action, previous) = OnboardProfile::write_macro_sector(
             &self.transport,
             &desc,
             macro_sector,
@@ -382,15 +382,15 @@ impl LogitechMouse {
             replace_existing,
         )?;
         self.info.onboard_profiles[profile_idx].buttons[button_idx] = action;
-        if let Err(e) = self.flash_onboard_profile(profile_idx) {
+        let flashed = self.flash_onboard_profile(profile_idx);
+        if flashed.is_err() {
             self.info.onboard_profiles[profile_idx].buttons[button_idx] = old_action;
-            if !replace_existing {
-                let mut blank = vec![0xFFu8; desc.sector_size as usize];
-                let _ = OnboardProfile::write_sector(&self.transport, macro_sector, &mut blank);
-            }
-            return Err(e);
         }
-        Ok(())
+        // Profile flash failed: the old profile still points at this sector, so put its previous
+        // macro (or blank) back instead of leaving the new one behind it.
+        crate::onboard::rollback_on_error(flashed, || {
+            crate::onboard::restore_previous_sector(&self.transport, &desc, macro_sector, &previous)
+        })
     }
 
     /// Restore a sector backup written by OpenGear before a flash

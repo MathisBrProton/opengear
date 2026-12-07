@@ -44,8 +44,13 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+      - name: Tests (audio APO)
+        run: cargo test --manifest-path tools/opengear-audio-apo/Cargo.toml --locked
+
       - name: Build release
-        run: cargo build --release --locked
+        run: |
+          cargo build --release --locked
+          cargo build --release --locked --manifest-path tools/opengear-audio-apo/Cargo.toml
 
       - name: Stage and build the installer
         shell: bash
@@ -53,6 +58,7 @@ jobs:
           mkdir -p dist/stage/pawnio_modules
           cp target/x86_64-pc-windows-gnullvm/release/opengear.exe dist/stage/OpenGear.exe
           cp target/x86_64-pc-windows-gnullvm/release/WebView2Loader.dll dist/stage/WebView2Loader.dll
+          cp tools/opengear-audio-apo/target/x86_64-pc-windows-gnullvm/release/opengear_audio_apo.dll dist/stage/opengear_audio_apo.dll
           cp target/x86_64-pc-windows-gnullvm/release/pawnio_modules/* dist/stage/pawnio_modules/
           cargo build --release --manifest-path tools/opengear-setup/Cargo.toml --locked
 
@@ -68,7 +74,7 @@ jobs:
           # Portable build: the exe needs WebView2Loader.dll and the PawnIO modules next to it
           $portable = "portable-build"
           New-Item -ItemType Directory -Force -Path "$portable/pawnio_modules" | Out-Null
-          Copy-Item "dist/stage/OpenGear.exe", "dist/stage/WebView2Loader.dll" -Destination $portable
+          Copy-Item "dist/stage/OpenGear.exe", "dist/stage/WebView2Loader.dll", "dist/stage/opengear_audio_apo.dll" -Destination $portable
           Copy-Item "dist/stage/pawnio_modules/*" -Destination "$portable/pawnio_modules"
           Compress-Archive -Path "$portable/*" -DestinationPath "$out/OpenGear-portable.zip"
 

@@ -782,13 +782,16 @@ impl OnboardProfile {
         }
     }
 
+    /// Flash a macro, returning the button action and the sector's previous content (blank or
+    /// an older OpenGear macro), so the caller can put it back if the next step fails.
+    /// A failed write or verification is rolled back here.
     pub fn write_macro_sector(
         t: &HidppTransport,
         desc: &OnboardMemoryDesc,
         macro_sector: u16,
         steps: &[OnboardMacroStep],
         replace_existing: bool,
-    ) -> Result<MouseButtonAction, HidppError> {
+    ) -> Result<(MouseButtonAction, Vec<u8>), HidppError> {
         validate_supported_macro_format(desc)?;
         let sz = desc.sector_size as usize;
         if macro_sector <= desc.profile_count as u16 || macro_sector >= desc.sector_count as u16 {
@@ -824,16 +827,53 @@ impl OnboardProfile {
 
         let mut sector_buf = vec![0xFFu8; sz];
         sector_buf[..bytecode.len()].copy_from_slice(&bytecode);
-        write_and_verify(t, macro_sector, &mut sector_buf, desc.sector_size)?;
+        rollback_on_error(
+            write_and_verify(t, macro_sector, &mut sector_buf, desc.sector_size),
+            || restore_previous_sector(t, desc, macro_sector, &current),
+        )?;
         info!(
             "Macro embarquée flashée dans secteur 0x{:04X} ({} octets, CRC OK)",
             macro_sector,
             bytecode.len()
         );
-        Ok(MouseButtonAction::OnboardMacro {
+        let action = MouseButtonAction::OnboardMacro {
             sector: (macro_sector & 0xFF) as u8,
             offset: 0,
-        })
+        };
+        Ok((action, current))
+    }
+}
+
+/// Put back what a sector held before an OpenGear write: blank stays blank, anything else is
+/// rewritten and verified byte-for-byte.
+pub(crate) fn restore_previous_sector(
+    t: &HidppTransport,
+    desc: &OnboardMemoryDesc,
+    sector: u16,
+    previous: &[u8],
+) -> Result<(), HidppError> {
+    let mut buf = previous.to_vec();
+    if is_blank(&buf) {
+        OnboardProfile::write_sector(t, sector, &mut buf)
+    } else {
+        write_and_verify(t, sector, &mut buf, desc.sector_size)
+    }
+}
+
+/// On error, run `rollback` and keep the original error; a failed rollback is reported too,
+/// since the sector is then in an unknown state.
+pub(crate) fn rollback_on_error<T>(
+    result: Result<T, HidppError>,
+    rollback: impl FnOnce() -> Result<(), HidppError>,
+) -> Result<T, HidppError> {
+    let Err(e) = result else {
+        return result;
+    };
+    match rollback() {
+        Ok(()) => Err(e),
+        Err(r) => Err(HidppError::Flash(format!(
+            "{e} — retour arrière impossible : {r}"
+        ))),
     }
 }
 
@@ -1200,6 +1240,34 @@ mod tests {
         let t = entries.len() * 4;
         d[t..t + 4].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
         with_crc(d)
+    }
+
+    #[test]
+    fn rollback_runs_only_on_error_and_reports_its_own_failure() {
+        let mut called = false;
+        let ok: Result<u8, HidppError> = rollback_on_error(Ok(1), || {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(ok.unwrap(), 1);
+        assert!(!called, "pas de retour arrière après un succès");
+
+        let mut called = false;
+        let err = rollback_on_error::<()>(Err(HidppError::Flash("écriture".into())), || {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(called);
+        assert!(err.to_string().contains("écriture"));
+        assert!(!err.to_string().contains("retour arrière"));
+
+        let err = rollback_on_error::<()>(Err(HidppError::Flash("écriture".into())), || {
+            Err(HidppError::Timeout)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("écriture") && err.contains("retour arrière impossible"));
     }
 
     #[test]

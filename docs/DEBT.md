@@ -47,6 +47,13 @@ Pour les règles d'architecture et de sécurité obligatoires, voir [AGENTS.md](
   restent à tester sur matériel physique ; restent également hors périmètre les écrans LCD (Elite LCD /
   iCUE LINK LCD / Nexus), les très anciens claviers/souris NXP-2000 pré-Bragi et l'écriture de macros
   dans la flash HWP.
+  - Platinum/Pro XT/Elite, Asetek et PSU HXi/RMi sont isolés dans le pilote **expérimental**
+    `corsair_cooling` (opt-in). L'encodage du mode « courbe firmware » Platinum n'est pas documenté :
+    un ventilateur hors pilotage manuel (et toute restauration) passe à 100 % fixe, à remplacer par la
+    vraie courbe une fois validée sur matériel.
+  - Le pilotage ventilateurs des hubs Bragi (Commander CORE/DUO, iCUE LINK) reste dans le pilote
+    `corsair` non expérimental, car le même appareil porte l'éclairage déjà supporté. À isoler
+    (option d'activation au niveau de la capacité `Cooling`) tant qu'il n'est pas validé sur matériel.
 - **RAM ENE** : mode direct par LED RAM ENE (seul le registre uniforme `REG_DIRECT = 0` est utilisé
   sans fiche ENE détaillée) reste à compléter.
 - **Pilote Razer (`opengear-razer`, expérimental, non testé sur matériel)** : protocole générique

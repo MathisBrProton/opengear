@@ -53,10 +53,15 @@ pub fn programdata_opengear_dir() -> PathBuf {
     PathBuf::from(base).join("OpenGear")
 }
 
-/// System-readable path for `opengear_audio_apo.dll` (`audiodg.exe` runs as `LOCAL SERVICE`
-/// and cannot read DLLs inside a user's `%LOCALAPPDATA%` folder).
+/// Admin-only folder holding `opengear_audio_apo.dll`, which `audiodg.exe` (`LOCAL SERVICE`)
+/// loads. Never `%ProgramData%` or `%LOCALAPPDATA%`: standard users can create (and then own)
+/// folders there, so they could swap the DLL and run code inside `audiodg.exe`.
+pub fn apo_install_dir() -> PathBuf {
+    imp::program_files_dir().join("OpenGear")
+}
+
 pub fn installed_apo_dll_path() -> PathBuf {
-    programdata_opengear_dir().join(OPENGEAR_APO_DLL_NAME)
+    apo_install_dir().join(OPENGEAR_APO_DLL_NAME)
 }
 
 pub fn config_file_path() -> PathBuf {
@@ -77,10 +82,7 @@ mod imp {
     use std::os::windows::process::CommandExt;
     use std::sync::{Mutex, OnceLock};
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Security::{
-        InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-        SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
-    };
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE,
     };
@@ -120,6 +122,25 @@ mod imp {
     unsafe impl Send for SharedMemSlot {}
 
     static SHARED_MEM: OnceLock<Mutex<Option<SharedMemSlot>>> = OnceLock::new();
+
+    /// SYSTEM + Administrators: all access; LOCAL SERVICE: read + write; inheritance blocked.
+    const SHARED_MEM_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;LS)";
+    const SDDL_REVISION_1: u32 = 1;
+
+    #[link(name = "advapi32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_sd: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            sd_len: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -338,17 +359,28 @@ mod imp {
         if guard.is_none() {
             let name_w = to_wide(SHARED_MEM_NAME);
             let sz = std::mem::size_of::<VoiceDspParams>() as u32;
-            // Grant LOCAL SERVICE (audiodg.exe) read access to the shared parameter block.
-            let mut sd = SECURITY_DESCRIPTOR::default();
-            let sd_ptr = PSECURITY_DESCRIPTOR(&mut sd as *mut _ as *mut c_void);
-            let sa = unsafe {
-                let _ = InitializeSecurityDescriptor(sd_ptr, 1);
-                let _ = SetSecurityDescriptorDacl(sd_ptr, true, None, false);
-                SECURITY_ATTRIBUTES {
-                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                    lpSecurityDescriptor: sd_ptr.0,
-                    bInheritHandle: false.into(),
-                }
+            // Protected DACL: SYSTEM + Administrators full, LOCAL SERVICE (audiodg.exe) read +
+            // write (the APO bumps the heartbeat). Nobody else may map it: the params steer the
+            // mic signal of every app. Never a NULL DACL.
+            let sddl = to_wide(SHARED_MEM_SDDL);
+            let mut sd: *mut c_void = std::ptr::null_mut();
+            if unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+                || sd.is_null()
+            {
+                tracing::warn!("Descripteur de sécurité de la mémoire partagée voix invalide");
+                return;
+            }
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: false.into(),
             };
             let h = unsafe {
                 CreateFileMappingW(
@@ -360,6 +392,16 @@ mod imp {
                     PCWSTR(name_w.as_ptr()),
                 )
             };
+            unsafe {
+                LocalFree(sd);
+            }
+            if let Err(e) = &h {
+                // `Global\` objects need SeCreateGlobalPrivilege (elevated OpenGear): without it,
+                // live updates stop and audiodg.exe only reads voice_apo.bin at stream start.
+                tracing::warn!(
+                    "Mémoire partagée Voice APO indisponible ({e}) : réglages appliqués au prochain démarrage du flux micro"
+                );
+            }
             if let Ok(handle) = h {
                 let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, sz as usize) };
                 if !view.Value.is_null() {
@@ -384,7 +426,7 @@ mod imp {
 
     /// Grant `NT AUTHORITY\LOCAL SERVICE` (`*S-1-5-19`, which `audiodg.exe` runs under)
     /// and `Everyone` (`*S-1-1-0`) Read & Execute on `C:\ProgramData\OpenGear` so `audiodg.exe`
-    /// can always load `opengear_audio_apo.dll` and read `voice_apo.bin`.
+    /// can always read `voice_apo.bin` (the DLL itself lives in `%ProgramFiles%`).
     fn grant_audio_service_read_acl(path: &Path) {
         let _ = std::process::Command::new("icacls")
             .arg(path)
@@ -400,10 +442,34 @@ mod imp {
             .output();
     }
 
-    /// Copy `src_dll` to `%ProgramData%\OpenGear\opengear_audio_apo.dll` and register the COM sAPO.
+    /// `%ProgramFiles%` from the shell (not the environment, which a user can override).
+    pub fn program_files_dir() -> PathBuf {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{
+            FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        };
+        unsafe {
+            match SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) {
+                Ok(p) => {
+                    let path = p.to_string().ok().map(PathBuf::from);
+                    CoTaskMemFree(Some(p.0 as *const _));
+                    path.unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+                }
+                Err(_) => PathBuf::from(r"C:\Program Files"),
+            }
+        }
+    }
+
+    /// Copy `src_dll` to `%ProgramFiles%\OpenGear\opengear_audio_apo.dll` and register the COM sAPO.
     pub fn install_and_register_apo_dll(src_dll: &Path) -> Result<PathBuf> {
-        let dir = programdata_opengear_dir();
+        if !crate::is_elevated() {
+            bail!("Droits administrateur requis pour installer le moteur audio OpenGear.");
+        }
+        let dir = apo_install_dir();
         std::fs::create_dir_all(&dir)?;
+        // Pre-1.0 builds installed the DLL in user-creatable %ProgramData%: drop that copy
+        // (best effort, audiodg.exe may still hold it until the audio service restarts).
+        let _ = std::fs::remove_file(programdata_opengear_dir().join(OPENGEAR_APO_DLL_NAME));
         let dst = installed_apo_dll_path();
         let mut replaced_locked = false;
         if src_dll.exists() && src_dll != dst && std::fs::copy(src_dll, &dst).is_err() {
@@ -419,7 +485,6 @@ mod imp {
         if !dst.exists() {
             bail!("DLL OpenGear Audio APO introuvable : {}", dst.display());
         }
-        grant_audio_service_read_acl(&dir);
         register_apo_com(&dst)?;
         if replaced_locked {
             restart_audio_service();
@@ -617,7 +682,6 @@ mod imp {
         #[link(name = "kernel32", kind = "raw-dylib")]
         unsafe extern "system" {
             fn GetCurrentProcess() -> *mut c_void;
-            fn LocalFree(hmem: *mut c_void) -> *mut c_void;
         }
         #[link(name = "advapi32", kind = "raw-dylib")]
         unsafe extern "system" {
@@ -912,11 +976,52 @@ mod imp {
         restart_audio_service();
         Ok(())
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn shared_memory_sddl_is_a_valid_protected_dacl() {
+            assert!(
+                SHARED_MEM_SDDL.starts_with("D:P"),
+                "DACL must block inheritance"
+            );
+            assert!(
+                !SHARED_MEM_SDDL.contains(";;;WD)"),
+                "Everyone must not get access"
+            );
+            let w = to_wide(SHARED_MEM_SDDL);
+            let mut sd: *mut c_void = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(ok != 0 && !sd.is_null());
+            unsafe {
+                LocalFree(sd);
+            }
+        }
+
+        #[test]
+        fn apo_dll_is_installed_outside_user_creatable_folders() {
+            let dll = installed_apo_dll_path();
+            assert!(dll.starts_with(program_files_dir()), "{}", dll.display());
+            assert!(!dll.starts_with(programdata_opengear_dir()));
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod imp {
     use super::*;
+    pub fn program_files_dir() -> PathBuf {
+        PathBuf::from("/opt")
+    }
     pub fn publish_shared_memory(_params: &VoiceDspParams) {}
     pub fn install_and_register_apo_dll(_src_dll: &Path) -> Result<PathBuf> {
         bail!("OpenGear Voice APO disponible sous Windows uniquement")

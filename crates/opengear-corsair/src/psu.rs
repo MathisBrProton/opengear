@@ -9,6 +9,7 @@
 //!   control restored on `restore_firmware_control()` AND `Drop`.
 //! - 12V OCP single-rail / multi-rail toggle (`MFR_12V_OCP_MODE = 0xD8`) exposed via `settings()`.
 
+use crate::model::COOLING_DRIVER_NAME;
 use crate::proto::CORSAIR_VID;
 use crate::transport::HidIo;
 use anyhow::{Context, Result, bail};
@@ -153,7 +154,7 @@ impl CorsairPsuDevice {
                 .unwrap_or(default_name)
                 .to_string();
             let mut d = Self::from_io(
-                format!("corsair_psu_{pid:04X}_{serial}"),
+                format!("{COOLING_DRIVER_NAME}_psu_{pid:04X}_{serial}"),
                 model,
                 serial,
                 Box::new(HidApiRaw(dev)),

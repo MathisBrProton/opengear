@@ -42,8 +42,17 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # The audio APO DLL is its own workspace (loaded by audiodg.exe), so lint/test it explicitly.
+      - name: Audio APO (fmt, clippy, tests)
+        run: |
+          cargo fmt --manifest-path tools/opengear-audio-apo/Cargo.toml -- --check
+          cargo clippy --manifest-path tools/opengear-audio-apo/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path tools/opengear-audio-apo/Cargo.toml --locked
+
       - name: Build (release)
-        run: cargo build --release --locked
+        run: |
+          cargo build --release --locked
+          cargo build --release --locked --manifest-path tools/opengear-audio-apo/Cargo.toml
 
       - name: Stage & build setup installer
         shell: bash
@@ -51,6 +60,7 @@ jobs:
           mkdir -p dist/stage/pawnio_modules
           cp target/x86_64-pc-windows-gnullvm/release/opengear.exe dist/stage/OpenGear.exe
           cp target/x86_64-pc-windows-gnullvm/release/WebView2Loader.dll dist/stage/WebView2Loader.dll
+          cp tools/opengear-audio-apo/target/x86_64-pc-windows-gnullvm/release/opengear_audio_apo.dll dist/stage/opengear_audio_apo.dll
           cp target/x86_64-pc-windows-gnullvm/release/pawnio_modules/* dist/stage/pawnio_modules/
           cargo build --release --manifest-path tools/opengear-setup/Cargo.toml --locked
 

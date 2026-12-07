@@ -105,8 +105,11 @@ unsafe extern "system" {
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn OpenFileMappingW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16)
-        -> *mut c_void;
+    fn OpenFileMappingW(
+        dwDesiredAccess: u32,
+        bInheritHandle: i32,
+        lpName: *const u16,
+    ) -> *mut c_void;
     fn MapViewOfFile(
         hFileMappingObject: *mut c_void,
         dwDesiredAccess: u32,
@@ -212,7 +215,8 @@ fn is_supported_format(fmt: &UNCOMPRESSED_AUDIO_FORMAT) -> bool {
 
 #[repr(C)]
 struct IAudioProcessingObjectVtbl {
-    QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
     Release: unsafe extern "system" fn(*mut c_void) -> u32,
     Reset: unsafe extern "system" fn(*mut c_void) -> HRESULT,
@@ -237,7 +241,8 @@ struct IAudioProcessingObjectVtbl {
 
 #[repr(C)]
 struct IAudioProcessingObjectRTVtbl {
-    QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
     Release: unsafe extern "system" fn(*mut c_void) -> u32,
     APOProcess: unsafe extern "system" fn(
@@ -253,7 +258,8 @@ struct IAudioProcessingObjectRTVtbl {
 
 #[repr(C)]
 struct IAudioProcessingObjectConfigVtbl {
-    QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
     Release: unsafe extern "system" fn(*mut c_void) -> u32,
     LockForProcess: unsafe extern "system" fn(
@@ -268,7 +274,8 @@ struct IAudioProcessingObjectConfigVtbl {
 
 #[repr(C)]
 struct IAudioSystemEffects2Vtbl {
-    QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
     Release: unsafe extern "system" fn(*mut c_void) -> u32,
     GetEffectsList:
@@ -277,7 +284,8 @@ struct IAudioSystemEffects2Vtbl {
 
 #[repr(C)]
 struct IUnknownVtbl {
-    QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
     Release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
@@ -349,9 +357,7 @@ impl OpenGearApo {
         } else {
             FILE_MAP_READ
         };
-        let view = unsafe {
-            MapViewOfFile(h, access, 0, 0, std::mem::size_of::<VoiceDspParams>())
-        };
+        let view = unsafe { MapViewOfFile(h, access, 0, 0, std::mem::size_of::<VoiceDspParams>()) };
         if view.is_null() {
             unsafe {
                 CloseHandle(h);
@@ -433,11 +439,7 @@ unsafe fn from_offset(this: *mut c_void, byte_offset: usize) -> *mut OpenGearApo
 }
 
 /// Non-delegating QueryInterface (called by controlling outer `IUnknown` or when non-aggregated).
-unsafe fn nd_qi_impl(
-    obj: *mut OpenGearApo,
-    riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
+unsafe fn nd_qi_impl(obj: *mut OpenGearApo, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() || riid.is_null() {
         return E_POINTER;
     }
@@ -492,11 +494,7 @@ unsafe fn nd_release_impl(obj: *mut OpenGearApo) -> u32 {
 }
 
 /// Delegating IUnknown helpers (delegate to `p_outer` when aggregated by `audiodg.exe`).
-unsafe fn apo_qi_impl(
-    obj: *mut OpenGearApo,
-    riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
+unsafe fn apo_qi_impl(obj: *mut OpenGearApo, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     let outer = unsafe { (*obj).p_outer };
     if !outer.is_null() {
         let vtbl = unsafe { *(outer as *const *const IUnknownVtbl) };
@@ -524,7 +522,11 @@ unsafe fn apo_release_impl(obj: *mut OpenGearApo) -> u32 {
 }
 
 // Primary interface thunks (offset 0)
-unsafe extern "system" fn apo_qi(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn apo_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
     unsafe { apo_qi_impl(this as *mut OpenGearApo, riid, ppv) }
 }
 unsafe extern "system" fn apo_addref(this: *mut c_void) -> u32 {
@@ -587,7 +589,11 @@ unsafe extern "system" fn apo_get_reg_props(
     }
     S_OK
 }
-unsafe extern "system" fn apo_initialize(_this: *mut c_void, _cb: u32, _data: *const u8) -> HRESULT {
+unsafe extern "system" fn apo_initialize(
+    _this: *mut c_void,
+    _cb: u32,
+    _data: *const u8,
+) -> HRESULT {
     S_OK
 }
 unsafe extern "system" fn apo_is_format_supported(
@@ -655,7 +661,11 @@ static ND_UNK_VTBL: IUnknownVtbl = IUnknownVtbl {
     Release: nd_release,
 };
 
-unsafe extern "system" fn rt_qi(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn rt_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
     unsafe { apo_qi_impl(from_offset(this, OFF_RT), riid, ppv) }
 }
 unsafe extern "system" fn rt_addref(this: *mut c_void) -> u32 {
@@ -706,7 +716,11 @@ unsafe extern "system" fn rt_calc_frames(_this: *mut c_void, frames: u32) -> u32
 }
 
 // IAudioProcessingObjectConfiguration (offset = 2 * ptr size)
-unsafe extern "system" fn cfg_qi(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn cfg_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
     unsafe { apo_qi_impl(from_offset(this, OFF_CFG), riid, ppv) }
 }
 unsafe extern "system" fn cfg_addref(this: *mut c_void) -> u32 {
@@ -743,7 +757,11 @@ unsafe extern "system" fn cfg_unlock_for_process(_this: *mut c_void) -> HRESULT 
 }
 
 // IAudioSystemEffects2 (offset = 3 * ptr size)
-unsafe extern "system" fn fx2_qi(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn fx2_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
     unsafe { apo_qi_impl(from_offset(this, OFF_FX2), riid, ppv) }
 }
 unsafe extern "system" fn fx2_addref(this: *mut c_void) -> u32 {
@@ -814,7 +832,8 @@ static APO_FX2_VTBL: IAudioSystemEffects2Vtbl = IAudioSystemEffects2Vtbl {
 
 #[repr(C)]
 struct IClassFactoryVtbl {
-    QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
     Release: unsafe extern "system" fn(*mut c_void) -> u32,
     CreateInstance: unsafe extern "system" fn(
@@ -831,7 +850,11 @@ struct ClassFactory {
     vtbl: *const IClassFactoryVtbl,
 }
 
-unsafe extern "system" fn cf_qi(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn cf_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
     if ppv.is_null() || riid.is_null() {
         return E_POINTER;
     }
@@ -951,10 +974,19 @@ mod tests {
         E_NOINTERFACE
     }
     unsafe extern "system" fn mock_outer_addref(this: *mut c_void) -> u32 {
-        unsafe { (*(this as *mut MockOuter)).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+        unsafe {
+            (*(this as *mut MockOuter))
+                .refs
+                .fetch_add(1, Ordering::Relaxed)
+                + 1
+        }
     }
     unsafe extern "system" fn mock_outer_release(this: *mut c_void) -> u32 {
-        let prev = unsafe { (*(this as *mut MockOuter)).refs.fetch_sub(1, Ordering::Relaxed) };
+        let prev = unsafe {
+            (*(this as *mut MockOuter))
+                .refs
+                .fetch_sub(1, Ordering::Relaxed)
+        };
         assert!(prev >= 1, "outer refcount underflowed (premature free)!");
         prev - 1
     }
@@ -971,10 +1003,20 @@ mod tests {
         fmt: UNCOMPRESSED_AUDIO_FORMAT,
     }
     unsafe extern "system" fn mock_mt_addref(this: *mut c_void) -> u32 {
-        unsafe { (*(this as *mut MockMediaType)).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+        unsafe {
+            (*(this as *mut MockMediaType))
+                .refs
+                .fetch_add(1, Ordering::Relaxed)
+                + 1
+        }
     }
     unsafe extern "system" fn mock_mt_release(this: *mut c_void) -> u32 {
-        unsafe { (*(this as *mut MockMediaType)).refs.fetch_sub(1, Ordering::Relaxed) - 1 }
+        unsafe {
+            (*(this as *mut MockMediaType))
+                .refs
+                .fetch_sub(1, Ordering::Relaxed)
+                - 1
+        }
     }
     unsafe extern "system" fn mock_mt_get_fmt(
         this: *mut c_void,
@@ -1013,7 +1055,9 @@ mod tests {
         // 2. Aggregated CreateInstance (p_outer != NULL, riid == IID_IUnknown)
         let mut inner_unk: *mut c_void = std::ptr::null_mut();
         assert_eq!(
-            unsafe { ((*cf_vtbl).CreateInstance)(cf_ptr, outer_ptr, &IID_IUNKNOWN, &mut inner_unk) },
+            unsafe {
+                ((*cf_vtbl).CreateInstance)(cf_ptr, outer_ptr, &IID_IUNKNOWN, &mut inner_unk)
+            },
             S_OK
         );
         assert_eq!(outer.refs.load(Ordering::Relaxed), 1);
@@ -1027,9 +1071,15 @@ mod tests {
         );
         assert_eq!(outer.refs.load(Ordering::Relaxed), 2);
         let apo_vtbl = unsafe { *(apo_ptr as *const *const IAudioProcessingObjectVtbl) };
-        assert_eq!(unsafe { ((*apo_vtbl).Initialize)(apo_ptr, 0, std::ptr::null()) }, S_OK);
+        assert_eq!(
+            unsafe { ((*apo_vtbl).Initialize)(apo_ptr, 0, std::ptr::null()) },
+            S_OK
+        );
         let mut latency = -1i64;
-        assert_eq!(unsafe { ((*apo_vtbl).GetLatency)(apo_ptr, &mut latency) }, S_OK);
+        assert_eq!(
+            unsafe { ((*apo_vtbl).GetLatency)(apo_ptr, &mut latency) },
+            S_OK
+        );
         assert_eq!(latency, 0);
 
         let mut mt = MockMediaType {
@@ -1048,7 +1098,12 @@ mod tests {
         let mut supported: *mut c_void = std::ptr::null_mut();
         assert_eq!(
             unsafe {
-                ((*apo_vtbl).IsInputFormatSupported)(apo_ptr, std::ptr::null_mut(), mt_ptr, &mut supported)
+                ((*apo_vtbl).IsInputFormatSupported)(
+                    apo_ptr,
+                    std::ptr::null_mut(),
+                    mt_ptr,
+                    &mut supported,
+                )
             },
             S_OK
         );
@@ -1117,7 +1172,14 @@ mod tests {
         let mut eff_ids: *mut GUID = std::ptr::null_mut();
         let mut eff_cnt = 99u32;
         assert_eq!(
-            unsafe { ((*fx2_vtbl).GetEffectsList)(fx2_ptr, &mut eff_ids, &mut eff_cnt, std::ptr::null_mut()) },
+            unsafe {
+                ((*fx2_vtbl).GetEffectsList)(
+                    fx2_ptr,
+                    &mut eff_ids,
+                    &mut eff_cnt,
+                    std::ptr::null_mut(),
+                )
+            },
             S_OK
         );
         assert_eq!(eff_cnt, 0);

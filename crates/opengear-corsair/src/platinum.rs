@@ -4,9 +4,13 @@
 //! Safety guarantees (`AGENTS.md` §3):
 //! - Pump channel is clamped to `>= 45%` (`PLATINUM_MIN_PUMP_PCT`).
 //! - Fan channels are clamped to `>= 30%` (`PLATINUM_MIN_FAN_PCT`).
-//! - Restoring firmware control writes the safe hardware curve (`20..60 °C`) and balanced pump mode.
+//! - Restoring control writes the balanced pump mode and runs every fan at full duty: the
+//!   firmware-curve encoding of this protocol is undocumented (`docs/protocols/corsair_cooling.md`),
+//!   and a curve-mode byte without curve points could stop the fans. Fail-safe until validated
+//!   on hardware.
 //! - `Drop` automatically restores firmware control when overridden.
 
+use crate::model::COOLING_DRIVER_NAME;
 use crate::proto::CORSAIR_VID;
 use crate::transport::HidIo;
 use anyhow::{Context, Result, bail};
@@ -235,7 +239,7 @@ impl CorsairPlatinumDevice {
                 .unwrap_or(spec.name)
                 .to_string();
             let mut d = Self::from_io(
-                format!("corsair_platinum_{pid:04X}_{serial}"),
+                format!("{COOLING_DRIVER_NAME}_platinum_{pid:04X}_{serial}"),
                 model,
                 serial,
                 spec.fan_count,
@@ -319,8 +323,15 @@ impl CorsairPlatinumDevice {
     }
 
     fn write_cooling_state(&mut self) -> Result<()> {
-        // Payload layout: [pump_mode, pump_pwm, fan0_mode, fan0_pwm, fan1_mode, fan1_pwm, ...]
-        // Mode 0x02 = Fixed PWM, 0x00 = Hardware default curve.
+        let payload = self.cooling_payload();
+        self.exchange(CMD_SET_PUMP_FAN, &payload)?;
+        Ok(())
+    }
+
+    /// `[pump_mode, pump_pwm, fan0_mode, fan0_pwm, fan1_mode, fan1_pwm, ...]`.
+    /// Fans never get the curve mode (`0x00`): it would need curve points this driver does not
+    /// know how to encode, so a fan outside manual control runs at fixed full duty instead.
+    fn cooling_payload(&self) -> Vec<u8> {
         let mut payload = Vec::with_capacity(2 + self.fan_count * 2);
         match self.pump_manual_pct {
             Some(pct) => {
@@ -339,13 +350,12 @@ impl CorsairPlatinumDevice {
                     payload.push(((pct.clamp(PLATINUM_MIN_FAN_PCT, 100) as u16 * 255) / 100) as u8);
                 }
                 None => {
-                    payload.push(0x00); // Hardware curve
-                    payload.push(0x00);
+                    payload.push(0x02); // Fixed PWM
+                    payload.push(0xFF); // 100 % (fail-safe, see module docs)
                 }
             }
         }
-        self.exchange(CMD_SET_PUMP_FAN, &payload)?;
-        Ok(())
+        payload
     }
 }
 
@@ -555,8 +565,18 @@ mod tests {
         assert_eq!(dev.fan_manual_pct[0], Some(PLATINUM_MIN_FAN_PCT));
         assert!(dev.overridden());
 
+        // Fan 1 is not under manual control while fan 0 is: it must run at full duty, never
+        // in the curve mode without curve points.
+        assert_eq!(&dev.cooling_payload()[4..6], &[0x02, 0xFF]);
+
         dev.restore_firmware_control().unwrap();
         assert!(!dev.overridden());
         assert_eq!(dev.pump_manual_pct, None);
+        let restored = dev.cooling_payload();
+        assert_eq!(&restored[..2], &[0x01, 0x00], "pompe en mode équilibré");
+        assert!(
+            restored[2..].chunks(2).all(|f| f == [0x02, 0xFF]),
+            "ventilateurs à 100 % : {restored:02X?}"
+        );
     }
 }

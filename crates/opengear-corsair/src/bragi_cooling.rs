@@ -175,27 +175,40 @@ impl BragiCoolingState {
             return self.restore_firmware_control(t);
         }
 
-        // Write mode table (FILE_COOLERS_TARGET_MODE = 0x30) + target PWM table (0x18).
-        let mode_payload = encode_target_modes(&self.channels);
-        let pwm_payload = encode_target_pwms(&self.channels);
-        t.write_file(FILE_COOLERS_TARGET_MODE, &mode_payload)
-            .context("Écriture mode ventilateurs Bragi")?;
-        t.write_file(FILE_COOLERS_TARGET_ROTATION, &pwm_payload)
-            .context("Écriture vitesses ventilateurs Bragi")?;
-        let _ = t.send_command(CMD_APPLY_SUBSYSTEM_SETTINGS, &[]);
+        // Mark the override BEFORE the first write: a partial write must still be given back to
+        // the firmware by `Drop` and the crash watchdog.
         self.overridden = true;
+        // Target PWM table (0x18) first, then the mode table (0x30): the hub must never run in
+        // FIXED mode with a stale or unknown PWM table.
+        let pwm_payload = encode_target_pwms(&self.channels);
+        let mode_payload = encode_target_modes(&self.channels);
+        let written = t
+            .write_file(FILE_COOLERS_TARGET_ROTATION, &pwm_payload)
+            .context("Écriture vitesses ventilateurs Bragi")
+            .and_then(|()| {
+                t.write_file(FILE_COOLERS_TARGET_MODE, &mode_payload)
+                    .context("Écriture mode ventilateurs Bragi")
+            });
+        if let Err(e) = written {
+            if let Err(restore) = self.restore_firmware_control(t) {
+                warn!("Retour firmware après échec d'écriture Bragi impossible : {restore:#}");
+            }
+            return Err(e);
+        }
+        let _ = t.send_command(CMD_APPLY_SUBSYSTEM_SETTINGS, &[]);
         Ok(())
     }
 
+    /// Give every channel back to the hub's hardware curve. `overridden` is only cleared once
+    /// the write succeeded, so a failure keeps the device in the watchdog's restore marker.
     pub fn restore_firmware_control(&mut self, t: &mut BragiTransport) -> Result<()> {
         for ch in &mut self.channels {
             ch.target_pct = None;
         }
         let mode_payload = encode_target_modes(&self.channels);
-        if let Err(e) = t.write_file(FILE_COOLERS_TARGET_MODE, &mode_payload) {
-            warn!("Restauration mode firmware hub Bragi échouée : {e}");
-        }
+        let written = t.write_file(FILE_COOLERS_TARGET_MODE, &mode_payload);
         let _ = t.send_command(CMD_APPLY_SUBSYSTEM_SETTINGS, &[]);
+        written.context("Restauration mode firmware hub Bragi")?;
         self.overridden = false;
         Ok(())
     }
@@ -399,6 +412,8 @@ mod tests {
 
     struct MockBragiHubIo {
         writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        /// When set, every command is answered with a device error code.
+        fail: Arc<Mutex<bool>>,
     }
 
     impl HidIo for MockBragiHubIo {
@@ -418,7 +433,12 @@ mod tests {
             };
             let magic = last.get(1).copied().unwrap_or(0x08);
             let cmd = last.get(2).copied().unwrap_or(0);
-            let reply = [0x00, magic, cmd, ERR_OK, 0, 0, 0, 0, 0];
+            let status = if *self.fail.lock().unwrap() {
+                0x05
+            } else {
+                ERR_OK
+            };
+            let reply = [0x00, magic, cmd, status, 0, 0, 0, 0, 0];
             let n = reply.len().min(buf.len());
             buf[..n].copy_from_slice(&reply[..n]);
             Ok(n)
@@ -455,6 +475,7 @@ mod tests {
         let mut t = BragiTransport::from_io(
             Box::new(MockBragiHubIo {
                 writes: writes.clone(),
+                fail: Arc::new(Mutex::new(false)),
             }),
             0,
             65,
@@ -500,6 +521,109 @@ mod tests {
         assert!(!state.overridden);
         assert_eq!(state.channels[0].target_pct, None);
         assert_eq!(state.channels[1].target_pct, None);
+    }
+
+    fn two_channel_state() -> BragiCoolingState {
+        BragiCoolingState {
+            pid: PID_COMMANDER_CORE,
+            channels: vec![
+                BragiCoolerChannel {
+                    index: 0,
+                    id: "pump_0".into(),
+                    name: "Pompe AIO".into(),
+                    kind: CoolerChannelKind::Pump,
+                    rpm: Some(2400),
+                    target_pct: None,
+                },
+                BragiCoolerChannel {
+                    index: 1,
+                    id: "fan_1".into(),
+                    name: "Ventilateur 2".into(),
+                    kind: CoolerChannelKind::Fan,
+                    rpm: Some(1100),
+                    target_pct: None,
+                },
+            ],
+            temps_c: vec![32.0],
+            overridden: false,
+        }
+    }
+
+    /// Payload of every `write_handle_data` frame, to check which file table came first.
+    fn written_tables(writes: &[Vec<u8>]) -> Vec<u8> {
+        writes
+            .iter()
+            .filter_map(|w| {
+                // [report_id, magic, CMD_WRITE_DATA, handle, len (4 bytes LE), table_header...]
+                if w.get(2) != Some(&CMD_WRITE_DATA) {
+                    return None;
+                }
+                let header = w.get(8).copied()?;
+                (header == 0x17 || header == 0x18).then_some(header)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pwm_table_is_written_before_switching_to_fixed_mode() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut t = BragiTransport::from_io(
+            Box::new(MockBragiHubIo {
+                writes: writes.clone(),
+                fail: Arc::new(Mutex::new(false)),
+            }),
+            0,
+            65,
+            65,
+        );
+        let mut state = two_channel_state();
+        state
+            .set_fan(&mut t, Some("fan_1"), FanTarget::Fixed(60))
+            .unwrap();
+        let tables = written_tables(&writes.lock().unwrap());
+        let pwm = tables.iter().position(|&h| h == 0x17);
+        let mode = tables.iter().position(|&h| h == 0x18);
+        assert!(
+            pwm.is_some() && mode.is_some(),
+            "tables écrites : {tables:02X?}"
+        );
+        assert!(
+            pwm < mode,
+            "PWM (0x17) doit précéder le mode (0x18) : {tables:02X?}"
+        );
+    }
+
+    #[test]
+    fn failed_writes_keep_the_override_flag_for_the_watchdog() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(Mutex::new(true));
+        let mut t = BragiTransport::from_io(
+            Box::new(MockBragiHubIo {
+                writes: writes.clone(),
+                fail: fail.clone(),
+            }),
+            0,
+            65,
+            65,
+        );
+        let mut state = two_channel_state();
+
+        // Write fails and the automatic restore fails too: the device must stay flagged.
+        assert!(
+            state
+                .set_fan(&mut t, Some("fan_1"), FanTarget::Fixed(60))
+                .is_err()
+        );
+        assert!(state.overridden);
+
+        // A failed explicit restore must report the error and keep the flag.
+        assert!(state.restore_firmware_control(&mut t).is_err());
+        assert!(state.overridden);
+
+        // Once the hub answers again, the restore clears the flag.
+        *fail.lock().unwrap() = false;
+        state.restore_firmware_control(&mut t).unwrap();
+        assert!(!state.overridden);
     }
 
     #[test]

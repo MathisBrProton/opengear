@@ -25,5 +25,5 @@ pub use keymap::{
     K70_TKL_KEYS, K70_TKL_LED_COUNT, KeyDef, KeyboardLayoutDesc, key_code_for_led_index,
     keys_for_layout, layout_for_device,
 };
-pub use model::{CorsairDriver, dump_first_hwp_flash};
+pub use model::{COOLING_DRIVER_NAME, CorsairCoolingDriver, CorsairDriver, dump_first_hwp_flash};
 pub use proto::BragiError;

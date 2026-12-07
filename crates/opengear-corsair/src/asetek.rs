@@ -11,6 +11,7 @@
 //! - `keep_alive_interval = Some(10s)` sends `0x80`.
 //! - `restore_firmware_control()` restores balanced pump mode + hardware curve, also called on `Drop`.
 
+use crate::model::COOLING_DRIVER_NAME;
 use crate::proto::CORSAIR_VID;
 use crate::transport::HidIo;
 use anyhow::{Context, Result, bail};
@@ -163,7 +164,7 @@ impl CorsairAsetekDevice {
                 .unwrap_or(spec.name)
                 .to_string();
             let mut d = Self::from_io(
-                format!("corsair_asetek_{pid:04X}_{serial}"),
+                format!("{COOLING_DRIVER_NAME}_asetek_{pid:04X}_{serial}"),
                 model,
                 serial,
                 spec.fan_count,

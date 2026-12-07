@@ -5,7 +5,7 @@
 
 use opengear_asus::{AsusAuraDriver, AsusWmiCoolingDriver, AsusWmiRamBackend};
 use opengear_core::driver::Driver;
-use opengear_corsair::CorsairDriver;
+use opengear_corsair::{CorsairCoolingDriver, CorsairDriver};
 use opengear_hp::HpOmenDriver;
 use opengear_hyperx::HyperXDriver;
 use opengear_logitech::LogitechDriver;
@@ -24,6 +24,7 @@ use opengear_steelseries::SteelSeriesDriver;
 pub fn device_drivers() -> Vec<Box<dyn Driver>> {
     vec![
         Box::new(CorsairDriver),
+        Box::new(CorsairCoolingDriver),
         Box::new(LogitechDriver),
         Box::new(AsusAuraDriver),
         Box::new(AsusWmiCoolingDriver),

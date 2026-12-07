@@ -125,6 +125,40 @@ impl Driver for CorsairDriver {
         for cpro in crate::commander::CorsairCommanderProDevice::discover_all() {
             out.push(Box::new(cpro));
         }
+        for hs in crate::legacy_headset::CorsairLegacyHeadsetDevice::discover_all() {
+            out.push(Box::new(hs));
+        }
+        out
+    }
+}
+
+/// Name of [`CorsairCoolingDriver`]; its device ids start with `corsair_cooling_`.
+pub const COOLING_DRIVER_NAME: &str = "corsair_cooling";
+
+/// Standalone Corsair coolers and PSUs (Platinum / Pro XT / Elite AIOs, Asetek AIOs, HXi/RMi
+/// PSUs). They write pump, fan and OCP settings and are not yet validated on physical hardware
+/// (`docs/DEBT.md`): opt-in only.
+pub struct CorsairCoolingDriver;
+
+impl Driver for CorsairCoolingDriver {
+    fn name(&self) -> &'static str {
+        COOLING_DRIVER_NAME
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Corsair AIO (Platinum, Pro XT, Elite, Asetek) et alimentations HXi/RMi"
+    }
+
+    fn usb_vendor_ids(&self) -> &'static [u16] {
+        &[CORSAIR_VID]
+    }
+
+    fn experimental(&self) -> bool {
+        true
+    }
+
+    fn discover(&self) -> Vec<Box<dyn Device>> {
+        let mut out: Vec<Box<dyn Device>> = Vec::new();
         for plat in crate::platinum::CorsairPlatinumDevice::discover_all() {
             out.push(Box::new(plat));
         }
@@ -133,9 +167,6 @@ impl Driver for CorsairDriver {
         }
         for psu in crate::psu::CorsairPsuDevice::discover_all() {
             out.push(Box::new(psu));
-        }
-        for hs in crate::legacy_headset::CorsairLegacyHeadsetDevice::discover_all() {
-            out.push(Box::new(hs));
         }
         out
     }
