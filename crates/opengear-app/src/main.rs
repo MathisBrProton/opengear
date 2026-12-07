@@ -32,7 +32,8 @@ struct Cli {
     /// Démarrer réduit dans la barre des tâches (System Tray)
     #[arg(long, global = true)]
     minimized: bool,
-    /// Installer OpenGear dans Windows (%LOCALAPPDATA%\Programs\OpenGear + Menu Démarrer + Bureau)
+    /// Installer OpenGear dans Windows (Program Files en administrateur, sinon
+    /// %LOCALAPPDATA%\Programs\OpenGear ; + Menu Démarrer + Bureau)
     #[arg(long)]
     install: bool,
     /// (interne) Dossier cible transmis par OpenGear-Setup avant élévation UAC.
@@ -240,6 +241,9 @@ fn main() -> Result<()> {
     app_log::init(is_gui || is_selftest, is_gui);
     if is_gui {
         tracing::info!("OpenGear {} démarré", env!("CARGO_PKG_VERSION"));
+        if opengear_platform::is_elevated() {
+            std::thread::spawn(tray_icon::retire_user_writable_elevated_tasks);
+        }
     }
 
     match cli.command.unwrap_or(Commands::Gui) {

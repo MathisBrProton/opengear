@@ -56,7 +56,7 @@ pub fn programdata_opengear_dir() -> PathBuf {
 /// loads. Never `%ProgramData%` or `%LOCALAPPDATA%`: standard users can create (and then own)
 /// folders there, so they could swap the DLL and run code inside `audiodg.exe`.
 pub fn apo_install_dir() -> PathBuf {
-    imp::program_files_dir().join("OpenGear")
+    crate::program_files_dir().join("OpenGear")
 }
 
 pub fn installed_apo_dll_path() -> PathBuf {
@@ -89,7 +89,8 @@ mod imp {
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
         REG_NONE, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
-        RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW,
     };
     use windows::core::{PCWSTR, PWSTR};
 
@@ -544,24 +545,6 @@ mod imp {
             .output();
     }
 
-    /// `%ProgramFiles%` from the shell (not the environment, which a user can override).
-    pub fn program_files_dir() -> PathBuf {
-        use windows::Win32::System::Com::CoTaskMemFree;
-        use windows::Win32::UI::Shell::{
-            FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-        };
-        unsafe {
-            match SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) {
-                Ok(p) => {
-                    let path = p.to_string().ok().map(PathBuf::from);
-                    CoTaskMemFree(Some(p.0 as *const _));
-                    path.unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-                }
-                Err(_) => PathBuf::from(r"C:\Program Files"),
-            }
-        }
-    }
-
     /// Copy `src_dll` to `%ProgramFiles%\OpenGear\opengear_audio_apo.dll` and register the COM sAPO.
     pub fn install_and_register_apo_dll(src_dll: &Path) -> Result<PathBuf> {
         if !crate::is_elevated() {
@@ -949,33 +932,71 @@ mod imp {
     fn restart_audio_service() {
         let spawned = std::thread::Builder::new()
             .name("opengear-audiosrv-restart".into())
-            .spawn(|| {
-                let out = std::process::Command::new("powershell")
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        "Restart-Service -Name Audiosrv -Force -ErrorAction Stop",
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-                match out {
-                    Ok(o) if o.status.success() => {}
-                    Ok(o) => tracing::warn!(
-                        "Redémarrage du service audio Windows échoué : {}",
-                        String::from_utf8_lossy(&o.stderr).trim()
-                    ),
-                    Err(e) => {
-                        tracing::warn!("Redémarrage du service audio Windows impossible : {e}")
-                    }
-                }
-            });
+            .spawn(restart_audio_service_blocking);
         if let Err(e) = spawned {
             tracing::warn!("Redémarrage du service audio Windows impossible : {e}");
         }
     }
 
+    fn restart_audio_service_blocking() {
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Restart-Service -Name Audiosrv -Force -ErrorAction Stop",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => tracing::warn!(
+                "Redémarrage du service audio Windows échoué : {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => tracing::warn!("Redémarrage du service audio Windows impossible : {e}"),
+        }
+    }
+
     pub fn detach_apo_from_all_endpoints(restart_service: bool) -> Result<()> {
+        if detach_all_endpoints() && restart_service {
+            restart_audio_service();
+        }
+        Ok(())
+    }
+
+    /// Uninstall: detach from every microphone, drop the COM registration, then restart the
+    /// audio service and wait, so `audiodg.exe` releases the DLL before its folder is deleted.
+    pub fn uninstall_apo() -> Result<()> {
+        if !crate::is_elevated() {
+            bail!("Droits administrateur requis pour retirer le moteur audio OpenGear.");
+        }
+        let detached = detach_all_endpoints();
+        for (root, key) in [
+            (
+                HKEY_CLASSES_ROOT,
+                format!(r"CLSID\{OPENGEAR_APO_CLSID_STR}"),
+            ),
+            (
+                HKEY_LOCAL_MACHINE,
+                format!(
+                    r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{OPENGEAR_APO_CLSID_STR}"
+                ),
+            ),
+        ] {
+            let key_w = to_wide(&key);
+            unsafe {
+                let _ = RegDeleteTreeW(root, PCWSTR(key_w.as_ptr()));
+            }
+        }
+        if detached {
+            restart_audio_service_blocking();
+        }
+        Ok(())
+    }
+
+    /// Restore every microphone the APO is attached to; returns whether anything changed.
+    fn detach_all_endpoints() -> bool {
         let needle = OPENGEAR_APO_CLSID_STR.to_ascii_lowercase();
         let mut changed = false;
         for (guid, _) in list_active_capture_endpoints() {
@@ -1011,10 +1032,7 @@ mod imp {
             restore_fx_settings(HKEY_LOCAL_MACHINE, &fx_key);
             changed = true;
         }
-        if changed && restart_service {
-            restart_audio_service();
-        }
-        Ok(())
+        changed
     }
 
     pub fn attach_apo_to_endpoint(endpoint_guid: &str) -> Result<()> {
@@ -1120,7 +1138,11 @@ mod imp {
         #[test]
         fn apo_dll_is_installed_outside_user_creatable_folders() {
             let dll = installed_apo_dll_path();
-            assert!(dll.starts_with(program_files_dir()), "{}", dll.display());
+            assert!(
+                dll.starts_with(crate::program_files_dir()),
+                "{}",
+                dll.display()
+            );
             assert!(!dll.starts_with(programdata_opengear_dir()));
         }
 
@@ -1166,9 +1188,6 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::*;
-    pub fn program_files_dir() -> PathBuf {
-        PathBuf::from("/opt")
-    }
     pub fn publish_shared_memory(_params: &VoiceDspParams) {}
     pub fn install_and_register_apo_dll(_src_dll: &Path) -> Result<PathBuf> {
         bail!("OpenGear Voice APO disponible sous Windows uniquement")
@@ -1185,6 +1204,9 @@ mod imp {
     pub fn detach_apo_from_all_endpoints(_restart_service: bool) -> Result<()> {
         Ok(())
     }
+    pub fn uninstall_apo() -> Result<()> {
+        Ok(())
+    }
     pub fn attach_apo_to_endpoint(_endpoint_guid: &str) -> Result<()> {
         bail!("OpenGear Voice APO disponible sous Windows uniquement")
     }
@@ -1192,7 +1214,7 @@ mod imp {
 
 pub use imp::{
     attach_apo_to_endpoint, attached_endpoint_guid, detach_apo_from_all_endpoints,
-    install_and_register_apo_dll, list_active_capture_endpoints,
+    install_and_register_apo_dll, list_active_capture_endpoints, uninstall_apo,
 };
 
 /// Last published `seq` (always even). Seeded from `voice_apo.bin`: `audiodg.exe` outlives

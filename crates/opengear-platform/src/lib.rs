@@ -20,7 +20,9 @@ pub mod voice_apo;
 pub mod voice_dsp;
 pub mod wmi;
 
-pub use elevation::{is_elevated, relaunch_as_admin, run_elevated_command};
+pub use elevation::{
+    is_elevated, is_within_dir, program_files_dir, relaunch_as_admin, run_elevated_command,
+};
 pub use gpu_cooling::{GPU_MIN_FAN_PCT, GpuCoolingDevice, GpuCoolingDriver};
 pub use keyboard::{KeyResolver, OsKeyboardLayout};
 pub use laptop::{

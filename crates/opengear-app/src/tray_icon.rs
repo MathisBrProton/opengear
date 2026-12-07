@@ -915,6 +915,41 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Folder of an elevated install. Only administrators can write there: the elevated scheduled
+/// tasks start this exe with admin rights and no UAC prompt, so a user-writable copy would let
+/// any program running as the user swap it and gain admin rights at the next logon.
+fn admin_install_dir() -> PathBuf {
+    opengear_platform::program_files_dir().join("OpenGear")
+}
+
+/// Per-user install folder (UAC declined, or installs made before the move to Program Files).
+fn user_install_dir() -> Option<PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|base| PathBuf::from(base).join("Programs").join("OpenGear"))
+}
+
+/// Whether the task XML runs an exe inside `admin_root` (anything else must never run elevated).
+fn task_runs_admin_only_exe(xml: &str, admin_root: &Path) -> bool {
+    let Some(start) = xml.find("<Command>").map(|i| i + "<Command>".len()) else {
+        return false;
+    };
+    let Some(len) = xml[start..].find("</Command>") else {
+        return false;
+    };
+    let command = xml_unescape(&xml[start..start + len]);
+    opengear_platform::is_within_dir(Path::new(command.trim().trim_matches('"')), admin_root)
+}
+
 fn build_task_xml(
     exe: &Path,
     args: &str,
@@ -996,6 +1031,12 @@ fn register_elevated_task(
 ) -> Result<()> {
     use std::os::windows::process::CommandExt;
 
+    anyhow::ensure!(
+        opengear_platform::is_within_dir(exe, &opengear_platform::program_files_dir()),
+        "Démarrage administrateur refusé : {} n'est pas dans Program Files. Réinstalle OpenGear \
+         avec son installeur (droits administrateur).",
+        exe.display()
+    );
     let xml = build_task_xml(exe, args, user_account, logon_trigger, enabled);
     let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
     bytes.extend_from_slice(&[0xFF, 0xFE]);
@@ -1035,18 +1076,47 @@ fn parse_task_xml_enabled(xml: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn task_enabled_state(task_name: &str) -> Option<bool> {
+fn query_task_xml(task_name: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     let out = std::process::Command::new("schtasks")
         .args(["/Query", "/TN", task_name, "/XML"])
         .creation_flags(WIN_CREATE_NO_WINDOW)
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
+    out.status
+        .success()
+        .then(|| decode_task_xml_stdout(&out.stdout))
+}
+
+#[cfg(windows)]
+fn task_enabled_state(task_name: &str) -> Option<bool> {
+    query_task_xml(task_name).map(|xml| parse_task_xml_enabled(&xml))
+}
+
+/// Delete elevated tasks left by installs made before the move to Program Files: they start a
+/// user-writable exe with admin rights. Autostart is kept, without admin rights, through the
+/// `Run` key until OpenGear is reinstalled. Needs admin rights (elevated GUI startup).
+pub fn retire_user_writable_elevated_tasks() {
+    #[cfg(windows)]
+    {
+        let admin_root = opengear_platform::program_files_dir();
+        for tn in [TASK_AUTOSTART, TASK_LAUNCH] {
+            let Some(xml) = query_task_xml(tn) else {
+                continue;
+            };
+            if task_runs_admin_only_exe(&xml, &admin_root) {
+                continue;
+            }
+            if tn == TASK_AUTOSTART && parse_task_xml_enabled(&xml) {
+                let _ = set_run_autostart_enabled(true, xml.contains("--minimized"));
+            }
+            delete_scheduled_task(tn);
+            tracing::warn!(
+                "Tâche {tn} supprimée : elle lançait en administrateur un exécutable modifiable \
+                 sans droits admin. Réinstalle OpenGear pour retrouver le démarrage administrateur."
+            );
+        }
     }
-    let xml = decode_task_xml_stdout(&out.stdout);
-    Some(parse_task_xml_enabled(&xml))
 }
 
 /// Attempt to hand off launch to the pre-authorized elevated Task Scheduler task (`0 UAC`).
@@ -1065,7 +1135,12 @@ pub fn try_launch_via_elevated_task(minimized: bool) -> bool {
         } else {
             TASK_LAUNCH
         };
+        let admin_root = opengear_platform::program_files_dir();
         for tn in [primary, TASK_LAUNCH] {
+            // Never start a legacy task whose exe sits in a user-writable folder.
+            if !query_task_xml(tn).is_some_and(|xml| task_runs_admin_only_exe(&xml, &admin_root)) {
+                continue;
+            }
             if let Ok(out) = std::process::Command::new("schtasks")
                 .args(["/Run", "/TN", tn])
                 .creation_flags(WIN_CREATE_NO_WINDOW)
@@ -1407,7 +1482,8 @@ fn copy_dir_files(src: &Path, dst: &Path) {
     }
 }
 
-/// Self-install OpenGear cleanly into `%LOCALAPPDATA%\Programs\OpenGear\` (or `install_dir_override`):
+/// Self-install OpenGear cleanly into `%ProgramFiles%\OpenGear\` when elevated, otherwise into
+/// `install_dir_override` or `%LOCALAPPDATA%\Programs\OpenGear\` (no elevated tasks then):
 /// - Signals any running instance to quit gracefully (waiting up to 2 s before fallback)
 /// - Copies `OpenGear.exe`, `WebView2Loader.dll`, `pawnio_modules/`, and `opengear.ico`
 /// - Registers elevated Windows Task Scheduler tasks (`\OpenGear\AutoStart` & `\OpenGear\LaunchAdmin`) when elevated
@@ -1429,17 +1505,19 @@ pub fn install_to_windows(
             RegSetValueExW,
         };
 
-        let install_dir = match install_dir_override {
-            Some(p) if p.is_absolute() && !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => {
-                let local_app_data = std::env::var("LOCALAPPDATA")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .context("Variable LOCALAPPDATA introuvable")?;
-                PathBuf::from(&local_app_data)
-                    .join("Programs")
-                    .join("OpenGear")
-            }
+        let is_admin = opengear_platform::is_elevated();
+        // The setup passes the user's per-user folder (it is resolved before UAC, which may switch
+        // account). Elevated installs ignore it and only use it to remove the legacy copy.
+        let user_dir = match install_dir_override {
+            Some(p) if p.is_absolute() && !p.as_os_str().is_empty() => Some(p.to_path_buf()),
+            _ => user_install_dir(),
+        };
+        let install_dir = if is_admin {
+            admin_install_dir()
+        } else {
+            user_dir
+                .clone()
+                .context("Variable LOCALAPPDATA introuvable")?
         };
         std::fs::create_dir_all(&install_dir)
             .with_context(|| format!("Impossible de créer {}", install_dir.display()))?;
@@ -1481,8 +1559,11 @@ pub fn install_to_windows(
         std::fs::write(&dst_ico, encode_multi_ico(&[32, 64]))?;
 
         // Configure zero-UAC elevated autostart + direct-launch Task Scheduler tasks when installed as Admin.
-        let is_admin = opengear_platform::is_elevated();
         if is_admin {
+            // Pre-Program Files installs: drop the user-writable copy (tasks are rewritten below).
+            if let Some(legacy) = user_dir.filter(|d| is_user_install_dir(d) && *d != install_dir) {
+                let _ = std::fs::remove_dir_all(&legacy);
+            }
             if dst_apo.exists() {
                 let _ = opengear_platform::voice_apo::install_and_register_apo_dll(&dst_apo);
             }
@@ -1577,16 +1658,21 @@ pub fn install_to_windows(
     }
 }
 
+/// `…\Programs\OpenGear`, the per-user install folder layout.
+fn is_user_install_dir(dir: &Path) -> bool {
+    dir.is_absolute()
+        && dir.file_name() == Some(std::ffi::OsStr::new("OpenGear"))
+        && dir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("Programs"))
+}
+
 /// Validate an `OpenGear` uninstall target before interpolating it into `cmd.exe /C rmdir`.
-fn is_safe_install_dir_for_cmd(dir: &Path) -> bool {
+fn is_safe_install_dir_for_cmd(dir: &Path, admin_dir: &Path) -> bool {
     let Some(s) = dir.to_str() else {
         return false;
     };
     !s.chars()
         .any(|c| matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '\n' | '\r'))
-        && dir.is_absolute()
-        && dir.file_name() == Some(std::ffi::OsStr::new("OpenGear"))
-        && dir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("Programs"))
+        && (is_user_install_dir(dir) || dir == admin_dir)
 }
 
 /// Cleanly uninstall OpenGear shortcuts, elevated/legacy autostart entries, uninstall key, and install folder.
@@ -1598,6 +1684,26 @@ pub fn uninstall_from_windows() -> Result<()> {
         use std::os::windows::process::CommandExt;
         use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs};
         use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+
+        // Elevated tasks, the audio APO and Program Files need admin rights: rerun elevated.
+        if !opengear_platform::is_elevated() {
+            let exe = std::env::current_exe().context("current_exe")?;
+            match opengear_platform::run_elevated_command(&exe, "--uninstall") {
+                Ok(()) => return Ok(()),
+                Err(e) if admin_install_dir().exists() => {
+                    return Err(
+                        e.context("Droits administrateur requis pour désinstaller OpenGear")
+                    );
+                }
+                // Per-user install only: carry on with what a standard user can remove.
+                Err(_) => {}
+            }
+        }
+        if opengear_platform::is_elevated()
+            && let Err(e) = opengear_platform::voice_apo::uninstall_apo()
+        {
+            tracing::warn!("Retrait du moteur audio OpenGear : {e:#}");
+        }
 
         let _ = set_run_autostart_enabled(false, false);
         delete_scheduled_task(TASK_AUTOSTART);
@@ -1620,25 +1726,23 @@ pub fn uninstall_from_windows() -> Result<()> {
         }
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let local_app_data = std::env::var("LOCALAPPDATA")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .context("Variable LOCALAPPDATA introuvable — suppression annulée par sécurité")?;
-        let install_dir = PathBuf::from(&local_app_data)
-            .join("Programs")
-            .join("OpenGear");
-        anyhow::ensure!(
-            is_safe_install_dir_for_cmd(&install_dir),
-            "Chemin d'installation inattendu refusé : {}",
-            install_dir.display()
-        );
+        let admin_dir = admin_install_dir();
+        let mut dirs: Vec<PathBuf> = user_install_dir().into_iter().collect();
+        if opengear_platform::is_elevated() {
+            dirs.push(admin_dir.clone());
+        }
+        let mut rm_cmd = String::from("timeout /T 1 /NOBREAK > nul");
+        for dir in dirs.iter().filter(|d| d.exists()) {
+            anyhow::ensure!(
+                is_safe_install_dir_for_cmd(dir, &admin_dir),
+                "Chemin d'installation inattendu refusé : {}",
+                dir.display()
+            );
+            rm_cmd.push_str(&format!(" & rmdir /S /Q \"{}\"", dir.display()));
+        }
 
         let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
         let cmd_exe = PathBuf::from(sys_root).join("System32").join("cmd.exe");
-        let rm_cmd = format!(
-            "timeout /T 1 /NOBREAK > nul & rmdir /S /Q \"{}\"",
-            install_dir.display()
-        );
         let _ = std::process::Command::new(cmd_exe)
             .args(["/C", &rm_cmd])
             .creation_flags(CREATE_NO_WINDOW)
@@ -1717,14 +1821,50 @@ mod tests {
 
     #[test]
     fn install_dir_guard_rejects_cmd_metacharacters() {
-        assert!(is_safe_install_dir_for_cmd(Path::new(
-            r"C:\Users\Alice\AppData\Local\Programs\OpenGear"
-        )));
-        assert!(!is_safe_install_dir_for_cmd(Path::new(
-            r#"C:\Users\A" & calc\Programs\OpenGear"#
-        )));
-        assert!(!is_safe_install_dir_for_cmd(Path::new(
-            r"C:\Users\Alice\Desktop\OpenGear"
-        )));
+        let admin = Path::new(r"C:\Program Files\OpenGear");
+        assert!(is_safe_install_dir_for_cmd(
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\OpenGear"),
+            admin
+        ));
+        assert!(is_safe_install_dir_for_cmd(admin, admin));
+        assert!(!is_safe_install_dir_for_cmd(
+            Path::new(r#"C:\Users\A" & calc\Programs\OpenGear"#),
+            admin
+        ));
+        assert!(!is_safe_install_dir_for_cmd(
+            Path::new(r"C:\Users\Alice\Desktop\OpenGear"),
+            admin
+        ));
+        assert!(!is_safe_install_dir_for_cmd(
+            Path::new(r"C:\Program Files"),
+            admin
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_tasks_targeting_program_files_may_run_elevated() {
+        let pf = Path::new(r"C:\Program Files");
+        let ok = build_task_xml(
+            Path::new(r"C:\Program Files\OpenGear\OpenGear.exe"),
+            "--elevated-entry",
+            None,
+            false,
+            true,
+        );
+        assert!(task_runs_admin_only_exe(&ok, pf));
+        let legacy = build_task_xml(
+            Path::new(r"C:\Users\A&B\AppData\Local\Programs\OpenGear\OpenGear.exe"),
+            "--elevated-entry",
+            None,
+            false,
+            true,
+        );
+        assert!(!task_runs_admin_only_exe(&legacy, pf));
+        assert!(!task_runs_admin_only_exe("<Task />", pf));
+        assert!(!task_runs_admin_only_exe(
+            "<Command>\"C:\\Program Files\\..\\Users\\x.exe\"</Command>",
+            pf
+        ));
     }
 }

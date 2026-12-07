@@ -139,6 +139,8 @@ fn current_user_account() -> Option<String> {
     }
 }
 
+/// Per-user folder, resolved before UAC (which may switch account). The elevated install goes to
+/// Program Files and only uses it to remove a pre-Program Files copy.
 fn default_user_install_dir() -> Option<PathBuf> {
     std::env::var("LOCALAPPDATA")
         .ok()

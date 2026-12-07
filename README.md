@@ -45,9 +45,11 @@ Au premier lancement, un assistant détecte tes appareils et te propose un prér
 cargo run --release -- --install
 ```
 
-Copie OpenGear dans `%LOCALAPPDATA%\Programs\OpenGear`, crée les raccourcis Bureau / Menu
-Démarrer et l'entrée « Applications installées ». Désinstallation : `OpenGear.exe --uninstall`
-(tes profils, dans `%APPDATA%\OpenGear`, sont conservés).
+Copie OpenGear dans `C:\Program Files\OpenGear` (droits administrateur, nécessaires au
+démarrage administrateur sans UAC ; sinon `%LOCALAPPDATA%\Programs\OpenGear`, sans droits admin),
+crée les raccourcis Bureau / Menu Démarrer et l'entrée « Applications installées ».
+Désinstallation : `OpenGear.exe --uninstall` (retire aussi le Studio Voix du micro ; tes profils,
+dans `%APPDATA%\OpenGear`, sont conservés).
 
 ## Ce que fait OpenGear
 
