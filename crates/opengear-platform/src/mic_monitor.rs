@@ -1,7 +1,8 @@
 //! Live WASAPI microphone monitor ("Listen to this device" inside OpenGear).
 //!
-//! Captures from the default Windows capture endpoint (after the OpenGear Voice APO runs
-//! inside `audiodg.exe`) and streams it cleanly to the default playback endpoint using
+//! Captures from the microphone the OpenGear Voice APO is attached to (else the default capture
+//! endpoint), after the APO runs inside `audiodg.exe`, and streams it to the default playback
+//! endpoint using
 //! `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY` so any
 //! sample-rate or channel mismatch (e.g. 96 kHz mono mic -> 48 kHz stereo headset) is
 //! transparently converted by Windows WASAPI with zero pitch shift or stutter.
@@ -16,12 +17,14 @@ mod imp {
     use windows::Win32::Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
         AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
-        IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender,
+        IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+        WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
     };
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize,
     };
+    use windows::core::{GUID, HSTRING};
 
     pub struct MicMonitor {
         stop: Arc<AtomicBool>,
@@ -73,6 +76,45 @@ mod imp {
         }
     }
 
+    /// The microphone OpenGear's APO is attached to (the one calibration must measure and the
+    /// live test must play back), else the Windows default microphone.
+    unsafe fn capture_device(enumerator: &IMMDeviceEnumerator) -> Result<IMMDevice> {
+        if let Some(guid) = crate::voice_apo::attached_endpoint_guid() {
+            // Capture endpoint ids are `{0.0.1.00000000}.{endpoint-guid}`.
+            let id = HSTRING::from(format!("{{0.0.1.00000000}}.{guid}"));
+            match unsafe { enumerator.GetDevice(&id) } {
+                Ok(dev) => return Ok(dev),
+                Err(e) => {
+                    tracing::warn!("Micro cible {guid} introuvable ({e}), micro par défaut utilisé")
+                }
+            }
+        }
+        Ok(unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)? })
+    }
+
+    const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+        GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+    /// 32-bit IEEE float samples (plain or `WAVE_FORMAT_EXTENSIBLE`): a 32-bit integer mix
+    /// format must not be read as floats.
+    unsafe fn is_float32(fmt: *const WAVEFORMATEX) -> bool {
+        let f = unsafe { &*fmt };
+        if f.wBitsPerSample != 32 {
+            return false;
+        }
+        match f.wFormatTag {
+            WAVE_FORMAT_IEEE_FLOAT => true,
+            WAVE_FORMAT_EXTENSIBLE if f.cbSize >= 22 => {
+                let ext = unsafe { &*(fmt as *const WAVEFORMATEXTENSIBLE) };
+                let sub = unsafe { std::ptr::addr_of!(ext.SubFormat).read_unaligned() };
+                sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+            }
+            _ => false,
+        }
+    }
+
     fn run_loop(stop: Arc<AtomicBool>, ready: std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -99,10 +141,10 @@ mod imp {
                 }
             };
 
-        let cap_dev = match unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) } {
+        let cap_dev = match unsafe { capture_device(&enumerator) } {
             Ok(d) => d,
             Err(e) => {
-                let msg = format!("Aucun microphone par défaut détecté : {e}");
+                let msg = format!("Aucun microphone détecté : {e}");
                 let _ = ready.send(Err(anyhow::anyhow!(msg.clone())));
                 bail!(msg);
             }
@@ -264,11 +306,11 @@ mod imp {
     unsafe fn run_noise_step(duration_ms: u64) -> Result<NoiseSample> {
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-        let cap_dev = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)? };
+        let cap_dev = unsafe { capture_device(&enumerator)? };
         let cap_client: IAudioClient = unsafe { cap_dev.Activate(CLSCTX_ALL, None)? };
         let fmt_ptr = unsafe { cap_client.GetMixFormat()? };
         let ch = unsafe { (*fmt_ptr).nChannels as usize }.max(1);
-        let bits = unsafe { (*fmt_ptr).wBitsPerSample };
+        let float32 = unsafe { is_float32(fmt_ptr) };
         let init = unsafe {
             cap_client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, fmt_ptr, None)
         };
@@ -276,7 +318,7 @@ mod imp {
             CoTaskMemFree(Some(fmt_ptr as *const _));
         }
         init?;
-        if bits != 32 {
+        if !float32 {
             bail!("Format micro 32-bit float requis pour la calibration");
         }
         let cap_svc: IAudioCaptureClient = unsafe { cap_client.GetService()? };
@@ -337,12 +379,12 @@ mod imp {
     unsafe fn run_voice_step(noise_peak_db: f32, duration_ms: u64) -> Result<CalibrationSummary> {
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-        let cap_dev = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)? };
+        let cap_dev = unsafe { capture_device(&enumerator)? };
         let cap_client: IAudioClient = unsafe { cap_dev.Activate(CLSCTX_ALL, None)? };
         let fmt_ptr = unsafe { cap_client.GetMixFormat()? };
         let ch = unsafe { (*fmt_ptr).nChannels as usize }.max(1);
         let sr = unsafe { (*fmt_ptr).nSamplesPerSec as f32 }.max(8_000.0);
-        let bits = unsafe { (*fmt_ptr).wBitsPerSample };
+        let float32 = unsafe { is_float32(fmt_ptr) };
         let init = unsafe {
             cap_client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, fmt_ptr, None)
         };
@@ -350,7 +392,7 @@ mod imp {
             CoTaskMemFree(Some(fmt_ptr as *const _));
         }
         init?;
-        if bits != 32 {
+        if !float32 {
             bail!("Format micro 32-bit float requis pour la calibration");
         }
         let cap_svc: IAudioCaptureClient = unsafe { cap_client.GetService()? };
@@ -455,265 +497,20 @@ mod imp {
             );
         }
 
-        let gain_db = (((-18.0 - voice_rms_db) * 2.0).round() * 0.5).clamp(-4.0, 16.0);
-        let post_noise_db = noise_peak_db + gain_db;
-        let post_voice_db = voice_rms_db + gain_db;
-        let gate_thresh_db = ((post_noise_db + 3.0)
-            .min(post_voice_db - 8.0)
-            .clamp(-48.0, -24.0))
-        .round();
-        let nr_strength_db = if post_noise_db > -36.0 {
-            24.0
-        } else if post_noise_db > -46.0 {
-            20.0
-        } else {
-            16.0
-        };
-
-        // Spectral balance -> subtle 3-band Voice EQ + De-Esser threshold
         let total_e = (low_e + mid_e + high_e).max(1e-9);
-        let low_ratio = (low_e / total_e) as f32;
-        let high_ratio = (high_e / total_e) as f32;
-        let sib_ratio = (sib_e / total_e) as f32;
-        let veq_low_db = if low_ratio < 0.20 {
-            2.5
-        } else if low_ratio > 0.55 {
-            -2.0
-        } else {
-            1.0
-        };
-        let veq_high_db = if high_ratio < 0.10 {
-            3.0
-        } else if high_ratio > 0.35 {
-            -1.0
-        } else {
-            1.5
-        };
-        let deesser_thresh_db = if sib_ratio > 0.12 {
-            -24.0
-        } else if sib_ratio > 0.05 {
-            -20.0
-        } else {
-            -16.0
-        };
-
-        // Crest factor (peak - RMS) -> adaptive Compressor threshold & ratio
-        let crest_db = (voice_peak_db - voice_rms_db).clamp(6.0, 22.0);
-        let comp_thresh_db = ((-18.0 - (crest_db - 11.0) * 0.4).clamp(-24.0, -14.0)).round();
-        let comp_ratio = if crest_db > 15.5 {
-            4.0
-        } else if crest_db > 11.5 {
-            3.0
-        } else {
-            2.5
-        };
-
-        let params = crate::voice_dsp::VoiceDspParams {
-            enabled: 1,
-            gain_db,
-            hpf_enabled: 1,
-            hpf_freq_hz: if low_ratio > 0.50 { 120.0 } else { 100.0 },
-            nr_enabled: 1,
-            nr_strength_db,
-            gate_enabled: 1,
-            gate_thresh_db,
-            gate_ratio: 5.0,
-            veq_enabled: 1,
-            veq_low_db,
-            veq_mid_db: 1.0,
-            veq_high_db,
-            deesser_enabled: 1,
-            deesser_thresh_db,
-            comp_enabled: 1,
-            comp_thresh_db,
-            comp_ratio,
-            comp_makeup_db: 1.5,
-            limiter_boost_db: 1.5,
-            ..Default::default()
-        }
-        .sanitized();
+        let params = super::calibrated_params(&super::VoiceMeasure {
+            noise_peak_db,
+            voice_rms_db,
+            voice_peak_db,
+            low_ratio: (low_e / total_e) as f32,
+            high_ratio: (high_e / total_e) as f32,
+            sib_ratio: (sib_e / total_e) as f32,
+        });
         Ok(CalibrationSummary {
             noise_peak_db,
             voice_rms_db,
             params,
         })
-    }
-
-    /// 4-second universal microphone calibration:
-    /// - Seconds 0..2: measures ambient noise floor + keyboard/mouse click peaks
-    /// - Seconds 2..4: measures normal speech RMS + rough low/mid/high balance
-    ///
-    /// Returns optimal [`crate::voice_dsp::VoiceDspParams`] ready for any mic & room.
-    pub fn auto_calibrate_4s() -> Result<crate::voice_dsp::VoiceDspParams> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let res = run_calibrate_wasapi();
-            CoUninitialize();
-            res
-        }
-    }
-
-    unsafe fn run_calibrate_wasapi() -> Result<crate::voice_dsp::VoiceDspParams> {
-        let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-        let cap_dev = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)? };
-        let cap_client: IAudioClient = unsafe { cap_dev.Activate(CLSCTX_ALL, None)? };
-        let fmt_ptr = unsafe { cap_client.GetMixFormat()? };
-        let ch = unsafe { (*fmt_ptr).nChannels as usize }.max(1);
-        let sr = unsafe { (*fmt_ptr).nSamplesPerSec as f32 }.max(8_000.0);
-        let bits = unsafe { (*fmt_ptr).wBitsPerSample };
-        let init = unsafe {
-            cap_client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, fmt_ptr, None)
-        };
-        unsafe {
-            CoTaskMemFree(Some(fmt_ptr as *const _));
-        }
-        init?;
-        if bits != 32 {
-            bail!("Format micro 32-bit float requis pour la calibration automatique");
-        }
-        let cap_svc: IAudioCaptureClient = unsafe { cap_client.GetService()? };
-        unsafe {
-            cap_client.Start()?;
-        }
-
-        let start = std::time::Instant::now();
-        let mut noise_peaks: Vec<f32> = Vec::with_capacity(256);
-        let mut voice_rms_frames: Vec<f32> = Vec::with_capacity(256);
-        let mut low_e = 0.0f64;
-        let mut mid_e = 0.0f64;
-        let mut high_e = 0.0f64;
-        let mut lp1 = 0.0f32;
-        let mut lp2 = 0.0f32;
-        let a_low = 1.0 - (-2.0 * std::f32::consts::PI * 300.0 / sr).exp();
-        let a_high = 1.0 - (-2.0 * std::f32::consts::PI * 3000.0 / sr).exp();
-
-        while start.elapsed() < Duration::from_secs(4) {
-            let phase_voice = start.elapsed() >= Duration::from_secs(2);
-            loop {
-                let pkt = unsafe { cap_svc.GetNextPacketSize().unwrap_or(0) };
-                if pkt == 0 {
-                    break;
-                }
-                let mut ptr = std::ptr::null_mut();
-                let mut frames = 0u32;
-                let mut flags = 0u32;
-                if unsafe { cap_svc.GetBuffer(&mut ptr, &mut frames, &mut flags, None, None) }
-                    .is_err()
-                {
-                    break;
-                }
-                let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || ptr.is_null();
-                if !silent && frames > 0 {
-                    let samples = unsafe {
-                        std::slice::from_raw_parts(ptr as *const f32, (frames as usize) * ch)
-                    };
-                    let mut sum_sq = 0.0f32;
-                    let mut peak = 0.0f32;
-                    for f in 0..(frames as usize) {
-                        let s = samples[f * ch];
-                        sum_sq += s * s;
-                        peak = peak.max(s.abs());
-                        if phase_voice {
-                            lp1 += a_low * (s - lp1);
-                            lp2 += a_high * (s - lp2);
-                            let low = lp1;
-                            let mid = lp2 - lp1;
-                            let high = s - lp2;
-                            low_e += f64::from(low * low);
-                            mid_e += f64::from(mid * mid);
-                            high_e += f64::from(high * high);
-                        }
-                    }
-                    let rms = (sum_sq / (frames as f32)).sqrt();
-                    if phase_voice {
-                        voice_rms_frames.push(rms);
-                    } else {
-                        noise_peaks.push(peak);
-                    }
-                }
-                let _ = unsafe { cap_svc.ReleaseBuffer(frames) };
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        let _ = unsafe { cap_client.Stop() };
-
-        let to_db = |v: f32| 20.0 * v.max(1e-6).log10();
-        noise_peaks.sort_by(|a, b| a.total_cmp(b));
-        let noise_p90 = noise_peaks
-            .get((noise_peaks.len() * 9) / 10)
-            .copied()
-            .unwrap_or(0.005);
-        let noise_peak_db = to_db(noise_p90);
-
-        voice_rms_frames.sort_by(|a, b| a.total_cmp(b));
-        // Top 30% frames during speech phase represent active spoken syllables
-        let speech_rms = voice_rms_frames
-            .get((voice_rms_frames.len() * 7) / 10)
-            .copied()
-            .unwrap_or(0.08);
-        let voice_rms_db = to_db(speech_rms);
-
-        // Target broadcast -18 dBFS RMS speech level
-        let gain_db = (-18.0 - voice_rms_db).clamp(-4.0, 16.0);
-        let post_noise_db = noise_peak_db + gain_db;
-        let post_voice_db = voice_rms_db + gain_db;
-        // Gate sits safely above noise/clicks and at least 8 dB below speech
-        let gate_thresh_db = (post_noise_db + 3.0)
-            .min(post_voice_db - 8.0)
-            .clamp(-48.0, -24.0);
-        // Stronger AI VAD + RNNoise in noisy rooms / loud keyboards
-        let nr_strength_db = if post_noise_db > -36.0 {
-            24.0
-        } else if post_noise_db > -46.0 {
-            20.0
-        } else {
-            16.0
-        };
-
-        // Subtle 3-band EQ polish based on spectral balance
-        let total_e = (low_e + mid_e + high_e).max(1e-9);
-        let low_ratio = (low_e / total_e) as f32;
-        let high_ratio = (high_e / total_e) as f32;
-        let veq_low_db = if low_ratio < 0.20 {
-            2.5
-        } else if low_ratio > 0.55 {
-            -2.0
-        } else {
-            1.0
-        };
-        let veq_high_db = if high_ratio < 0.10 {
-            3.0
-        } else if high_ratio > 0.35 {
-            -1.0
-        } else {
-            1.5
-        };
-
-        Ok(crate::voice_dsp::VoiceDspParams {
-            enabled: 1,
-            gain_db,
-            hpf_enabled: 1,
-            hpf_freq_hz: if low_ratio > 0.50 { 120.0 } else { 100.0 },
-            nr_enabled: 1,
-            nr_strength_db,
-            gate_enabled: 1,
-            gate_thresh_db,
-            gate_ratio: 5.0,
-            veq_enabled: 1,
-            veq_low_db,
-            veq_mid_db: 1.0,
-            veq_high_db,
-            deesser_enabled: 1,
-            deesser_thresh_db: -20.0,
-            comp_enabled: 1,
-            comp_thresh_db: -18.0,
-            comp_ratio: 3.0,
-            comp_makeup_db: 1.5,
-            limiter_boost_db: 1.5,
-            ..Default::default()
-        }
-        .sanitized())
     }
 }
 
@@ -747,12 +544,140 @@ mod imp {
     ) -> Result<CalibrationSummary> {
         bail!("Calibration micro WASAPI disponible sous Windows uniquement")
     }
-    pub fn auto_calibrate_4s() -> Result<crate::voice_dsp::VoiceDspParams> {
-        bail!("Calibration micro WASAPI disponible sous Windows uniquement")
-    }
 }
 
 pub use imp::{
-    CalibrationSummary, MicMonitor, NoiseSample, auto_calibrate_4s, measure_noise_step,
-    measure_voice_step,
+    CalibrationSummary, MicMonitor, NoiseSample, measure_noise_step, measure_voice_step,
 };
+
+/// What the guided calibration measured on the raw (DSP-bypassed) microphone signal.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VoiceMeasure {
+    pub noise_peak_db: f32,
+    pub voice_rms_db: f32,
+    pub voice_peak_db: f32,
+    /// Share of speech energy below 300 Hz.
+    pub low_ratio: f32,
+    /// Share of speech energy above 3 kHz.
+    pub high_ratio: f32,
+    /// Share of speech energy above 5.5 kHz (sibilance).
+    pub sib_ratio: f32,
+}
+
+/// Voice DSP settings for a measured microphone and room (pure, unit-tested).
+pub(crate) fn calibrated_params(m: &VoiceMeasure) -> crate::voice_dsp::VoiceDspParams {
+    // Speech RMS to -18 dBFS, in 0.5 dB steps.
+    let gain_db = (((-18.0 - m.voice_rms_db) * 2.0).round() * 0.5).clamp(-4.0, 16.0);
+    let post_noise_db = m.noise_peak_db + gain_db;
+    let post_voice_db = m.voice_rms_db + gain_db;
+    // Gate just above the noise/click peaks, but always at least 8 dB below speech.
+    let gate_thresh_db = ((post_noise_db + 3.0)
+        .min(post_voice_db - 8.0)
+        .clamp(-48.0, -24.0))
+    .round();
+    let nr_strength_db = if post_noise_db > -36.0 {
+        24.0
+    } else if post_noise_db > -46.0 {
+        20.0
+    } else {
+        16.0
+    };
+    let veq_low_db = if m.low_ratio < 0.20 {
+        2.5
+    } else if m.low_ratio > 0.55 {
+        -2.0
+    } else {
+        1.0
+    };
+    let veq_high_db = if m.high_ratio < 0.10 {
+        3.0
+    } else if m.high_ratio > 0.35 {
+        -1.0
+    } else {
+        1.5
+    };
+    let deesser_thresh_db = if m.sib_ratio > 0.12 {
+        -24.0
+    } else if m.sib_ratio > 0.05 {
+        -20.0
+    } else {
+        -16.0
+    };
+    // Crest factor (peak - RMS) -> compressor threshold and ratio.
+    let crest_db = (m.voice_peak_db - m.voice_rms_db).clamp(6.0, 22.0);
+    let comp_thresh_db = ((-18.0 - (crest_db - 11.0) * 0.4).clamp(-24.0, -14.0)).round();
+    let comp_ratio = if crest_db > 15.5 {
+        4.0
+    } else if crest_db > 11.5 {
+        3.0
+    } else {
+        2.5
+    };
+
+    crate::voice_dsp::VoiceDspParams {
+        enabled: 1,
+        gain_db,
+        hpf_enabled: 1,
+        hpf_freq_hz: if m.low_ratio > 0.50 { 120.0 } else { 100.0 },
+        nr_enabled: 1,
+        nr_strength_db,
+        gate_enabled: 1,
+        gate_thresh_db,
+        gate_ratio: 5.0,
+        veq_enabled: 1,
+        veq_low_db,
+        veq_mid_db: 1.0,
+        veq_high_db,
+        deesser_enabled: 1,
+        deesser_thresh_db,
+        comp_enabled: 1,
+        comp_thresh_db,
+        comp_ratio,
+        comp_makeup_db: 1.5,
+        limiter_boost_db: 1.5,
+        ..Default::default()
+    }
+    .sanitized()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn measure(noise_peak_db: f32, voice_rms_db: f32) -> VoiceMeasure {
+        VoiceMeasure {
+            noise_peak_db,
+            voice_rms_db,
+            voice_peak_db: voice_rms_db + 12.0,
+            low_ratio: 0.3,
+            high_ratio: 0.2,
+            sib_ratio: 0.08,
+        }
+    }
+
+    #[test]
+    fn quiet_mic_is_boosted_and_gate_stays_below_speech() {
+        let p = calibrated_params(&measure(-60.0, -34.0));
+        assert_eq!(p.gain_db, 16.0);
+        // Speech after gain is -18 dBFS: the gate must sit at least 8 dB under it.
+        assert!(p.gate_thresh_db <= -26.0, "gate {}", p.gate_thresh_db);
+        assert_eq!(p.enabled, 1);
+    }
+
+    #[test]
+    fn noisy_room_gets_strongest_noise_reduction_and_bounded_gate() {
+        let p = calibrated_params(&measure(-30.0, -20.0));
+        assert_eq!(p.nr_strength_db, 24.0);
+        assert!((-48.0..=-24.0).contains(&p.gate_thresh_db));
+        assert!((-4.0..=16.0).contains(&p.gain_db));
+    }
+
+    #[test]
+    fn sibilant_voice_lowers_the_deesser_threshold() {
+        let mut m = measure(-55.0, -22.0);
+        m.sib_ratio = 0.2;
+        assert_eq!(calibrated_params(&m).deesser_thresh_db, -24.0);
+        m.sib_ratio = 0.01;
+        assert_eq!(calibrated_params(&m).deesser_thresh_db, -16.0);
+    }
+}

@@ -97,9 +97,24 @@ export function riskOf(cmd, p = {}) {
       if (!p.enabled) return null;
       return {
         title: "Activer un pilote expérimental ?",
-        body: "Ce pilote n'a jamais été testé sur du vrai matériel. Il n'écrit rien dans la mémoire de l'appareil (éclairage seulement, état non conservé), mais un appareil peut mal réagir ou ignorer les commandes.",
-        details: ["Les appareils concernés sont recherchés immédiatement après l'activation.", "Tu peux le désactiver à tout moment ici."],
+        body: "Ce pilote n'a jamais été testé sur du vrai matériel : un appareil peut mal réagir ou ignorer les commandes.",
+        details: [
+          "Les pilotes de refroidissement pilotent ventilateurs et pompe (planchers de sécurité toujours appliqués, retour au firmware à la fermeture).",
+          "Les appareils concernés sont recherchés immédiatement après l'activation.",
+          "Tu peux le désactiver à tout moment ici.",
+        ],
         confirm: "Activer",
+      };
+    case "device_set":
+      if (p.setting !== "voice.apo.target_mic") return null;
+      return {
+        title: "Redémarrer le service audio Windows ?",
+        body: p.value === "none"
+          ? "Le traitement vocal OpenGear va être retiré du micro et ses réglages Windows d'origine restaurés."
+          : "Le traitement vocal OpenGear va être attaché à ce micro (droits administrateur requis).",
+        details: ["Tout le son de Windows est coupé quelques secondes (appels et vidéos en cours compris)."],
+        confirm: "Redémarrer le service audio",
+        note: "Les réglages audio Windows d'origine du micro sont sauvegardés et restaurés au détachement.",
       };
     case "device_onboard_flash_profile":
       return {

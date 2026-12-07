@@ -848,8 +848,11 @@ const ACT = {
 };
 
 /** Apply one setting of the shared device model. */
-function setDeviceSetting(el, value, btn = null) {
-  return call("device_set", { device: el.dataset.device, setting: el.dataset.setting, value }, { btn, ok: "Réglage appliqué" });
+async function setDeviceSetting(el, value, btn = null) {
+  const r = await call("device_set", { device: el.dataset.device, setting: el.dataset.setting, value }, { btn, ok: "Réglage appliqué" });
+  // Declined confirmation or error: redraw so the control shows the real value again.
+  if (r === null) render();
+  return r;
 }
 
 const CHANGE = {

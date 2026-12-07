@@ -54,6 +54,12 @@ Pour les règles d'architecture et de sécurité obligatoires, voir [AGENTS.md](
   - Le pilotage ventilateurs des hubs Bragi (Commander CORE/DUO, iCUE LINK) reste dans le pilote
     `corsair` non expérimental, car le même appareil porte l'éclairage déjà supporté. À isoler
     (option d'activation au niveau de la capacité `Cooling`) tant qu'il n'est pas validé sur matériel.
+- **Studio Voix (APO)** : le détachement restaure les valeurs `FxProperties` écrasées (CLSID,
+  modes, `DisableSysFx`, association), mais pas le propriétaire `TrustedInstaller` ni la DACL
+  d'origine de la clé (prise de possession par les Administrateurs, comme Equalizer APO).
+  L'attache remplace l'EFX du constructeur (beamforming des micros-réseau de portables) et écrit
+  l'APO en EFX **et** LFX : risque de double instanciation à vérifier sur matériel. Restent aussi :
+  latence RNNoise non déclarée par `GetLatency`, remise à zéro de l'état DSP aux bascules, FTZ/DAZ.
 - **RAM ENE** : mode direct par LED RAM ENE (seul le registre uniforme `REG_DIRECT = 0` est utilisé
   sans fiche ENE détaillée) reste à compléter.
 - **Pilote Razer (`opengear-razer`, expérimental, non testé sur matériel)** : protocole générique

@@ -1358,9 +1358,38 @@ impl BackendEngine {
                     send_reply(proxy, id, Ok(st));
                 }
             }
+            BackendMsg::VoiceCalibrationDone {
+                id,
+                result,
+                applied,
+            } => {
+                let reply = result.map(|mut v| {
+                    if applied {
+                        // The device caches its settings: resync it so the sliders show the
+                        // calibrated values.
+                        if let Some(dev) = self
+                            .driver_devices
+                            .iter_mut()
+                            .find(|d| d.info().id == "platform:voice-apo")
+                        {
+                            let _ = dev.apply_setting(
+                                "voice.apo.reload_persisted",
+                                &opengear_core::driver::Value::Bool(true),
+                            );
+                        }
+                        v["state"] = self.full_state_json();
+                    }
+                    v
+                });
+                send_reply(proxy, id, reply);
+            }
             BackendMsg::Rpc(req) => {
+                let long_calibration = req.cmd == "voice_calibrate_step"
+                    && matches!(req.payload["phase"].as_str(), Some("noise" | "voice"));
                 if req.cmd == "pawnio_install" || req.cmd == "run_selftest" {
                     self.spawn_async_job(req.id, &req.cmd, backend_tx.clone());
+                } else if long_calibration {
+                    self.spawn_voice_calibration(req.id, &req.payload, backend_tx.clone());
                 } else {
                     let res = self.handle_cmd(&req.cmd, &req.payload, Some(proxy));
                     send_reply(proxy, req.id, res);

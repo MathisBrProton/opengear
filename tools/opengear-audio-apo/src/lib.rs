@@ -16,8 +16,26 @@
 mod voice_dsp;
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
-use voice_dsp::{MAX_CHANNELS, VoiceDspChain, VoiceDspParams};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
+use voice_dsp::{
+    HEARTBEAT_WORD, MAX_CHANNELS, PARAMS_WORDS, SEQ_WORD, VoiceDspChain, VoiceDspParams,
+};
+
+/// `Global\OpenGearVoiceApoState`, NUL-terminated UTF-16: opening it is retried from the
+/// real-time thread, which must not allocate.
+const SHM_NAME: [u16; 29] = utf16z(r"Global\OpenGearVoiceApoState");
+
+const fn utf16z<const N: usize>(s: &str) -> [u16; N] {
+    let b = s.as_bytes();
+    assert!(b.len() + 1 == N);
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < b.len() {
+        out[i] = b[i] as u16;
+        i += 1;
+    }
+    out
+}
 
 #[allow(clippy::upper_case_acronyms)] // Standard Windows COM ABI name.
 type HRESULT = i32;
@@ -339,10 +357,7 @@ impl OpenGearApo {
         if !self.shm_view.is_null() {
             return;
         }
-        let name: Vec<u16> = "Global\\OpenGearVoiceApoState"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let name = SHM_NAME;
         let mut writable = true;
         let mut h = unsafe { OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, 0, name.as_ptr()) };
         if h.is_null() {
@@ -372,8 +387,7 @@ impl OpenGearApo {
     #[inline]
     fn bump_heartbeat(&mut self) {
         if self.shm_writable && !self.shm_view.is_null() {
-            let off = std::mem::size_of::<VoiceDspParams>() - 4;
-            let ptr = unsafe { self.shm_view.add(off) as *const AtomicU32 };
+            let ptr = unsafe { (self.shm_view as *const AtomicU32).add(HEARTBEAT_WORD) };
             unsafe {
                 (*ptr).fetch_add(1, Ordering::Relaxed);
             }
@@ -404,17 +418,35 @@ impl OpenGearApo {
             }
             return;
         }
-        let mut buf = [0u8; std::mem::size_of::<VoiceDspParams>()];
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.shm_view, buf.as_mut_ptr(), buf.len());
-        }
-        if let Some(p) = VoiceDspParams::from_bytes(&buf)
-            && p.seq != self.last_seq
-        {
-            self.last_seq = p.seq;
+        if let Some((seq, p)) = unsafe { read_published_params(self.shm_view, self.last_seq) } {
+            self.last_seq = seq;
             self.dsp.update_params(p);
         }
     }
+}
+
+/// Seqlock reader for the block `OpenGear.exe` publishes (atomic word loads: another process
+/// rewrites it). Returns `None` while it is being written, if `seq` was already applied, or on a
+/// torn read (retried on the next buffer).
+///
+/// # Safety
+/// `view` must point to at least `PARAMS_WORDS` readable, 4-byte aligned `u32` words.
+unsafe fn read_published_params(view: *const u8, last_seq: u32) -> Option<(u32, VoiceDspParams)> {
+    let words = view as *const AtomicU32;
+    let seq = unsafe { (*words.add(SEQ_WORD)).load(Ordering::Acquire) };
+    if seq & 1 != 0 || seq == last_seq {
+        return None;
+    }
+    let mut buf = [0u8; PARAMS_WORDS * 4];
+    for i in 0..PARAMS_WORDS {
+        let w = unsafe { (*words.add(i)).load(Ordering::Relaxed) };
+        buf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    fence(Ordering::Acquire);
+    if unsafe { (*words.add(SEQ_WORD)).load(Ordering::Relaxed) } != seq {
+        return None;
+    }
+    VoiceDspParams::from_bytes(&buf).map(|p| (seq, p))
 }
 
 impl Drop for OpenGearApo {
@@ -1027,6 +1059,38 @@ mod tests {
         }
         S_OK
     }
+    #[test]
+    fn seqlock_reader_skips_blocks_being_written_or_already_applied() {
+        let p = VoiceDspParams {
+            enabled: 1,
+            seq: 4,
+            gain_db: 6.0,
+            ..Default::default()
+        };
+        let bytes = p.to_bytes();
+        let words: [AtomicU32; PARAMS_WORDS] = std::array::from_fn(|i| {
+            AtomicU32::new(u32::from_le_bytes([
+                bytes[i * 4],
+                bytes[i * 4 + 1],
+                bytes[i * 4 + 2],
+                bytes[i * 4 + 3],
+            ]))
+        });
+        let view = words.as_ptr() as *const u8;
+
+        words[SEQ_WORD].store(5, Ordering::Relaxed); // writer in progress
+        assert!(unsafe { read_published_params(view, 0) }.is_none());
+
+        words[SEQ_WORD].store(4, Ordering::Relaxed);
+        let (seq, got) = unsafe { read_published_params(view, 0) }.expect("bloc stable");
+        assert_eq!(seq, 4);
+        assert_eq!(got.gain_db, 6.0);
+        assert!(
+            unsafe { read_published_params(view, 4) }.is_none(),
+            "déjà appliqué"
+        );
+    }
+
     #[test]
     fn com_aggregation_and_full_audiodg_lifecycle_succeeds() {
         let mock_mt_vtbl = IAudioMediaTypeVtbl {

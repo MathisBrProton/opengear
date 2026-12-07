@@ -53,6 +53,13 @@ pub struct VoiceDspParams {
     pub heartbeat: u32,
 }
 
+/// Number of little-endian `u32` words in a [`VoiceDspParams`] block.
+pub const PARAMS_WORDS: usize = std::mem::size_of::<VoiceDspParams>() / 4;
+/// Word index of `seq` (seqlock: odd while `OpenGear.exe` rewrites the shared block).
+pub const SEQ_WORD: usize = 2;
+/// Word index of `heartbeat` (only ever written by the APO).
+pub const HEARTBEAT_WORD: usize = PARAMS_WORDS - 1;
+
 impl Default for VoiceDspParams {
     fn default() -> Self {
         Self {
@@ -729,6 +736,21 @@ mod tests {
         let decoded = VoiceDspParams::from_bytes(&bytes).expect("valid decode");
         assert_eq!(decoded, clean);
         assert!(VoiceDspParams::from_bytes(&[0u8; 4]).is_none());
+    }
+
+    #[test]
+    fn shared_memory_word_layout_matches_the_struct() {
+        let p = VoiceDspParams {
+            seq: 0xA0B0_C0D0,
+            heartbeat: 0x1122_3344,
+            ..Default::default()
+        };
+        let b = p.to_bytes();
+        let word =
+            |i: usize| u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+        assert_eq!(b.len(), PARAMS_WORDS * 4);
+        assert_eq!(word(SEQ_WORD), p.seq);
+        assert_eq!(word(HEARTBEAT_WORD), p.heartbeat);
     }
 
     #[test]

@@ -8,8 +8,8 @@
 //! And manages COM / `AudioProcessingObjects` registration + per-endpoint `FxProperties` attachment
 //! (with automatic backup/restore of any previous APO CLSID).
 
-use crate::mic_monitor::{MicMonitor, auto_calibrate_4s};
-use crate::voice_dsp::VoiceDspParams;
+use crate::mic_monitor::MicMonitor;
+use crate::voice_dsp::{HEARTBEAT_WORD, PARAMS_WORDS, SEQ_WORD, VoiceDspParams};
 use anyhow::{Context, Result, bail};
 use opengear_core::driver::{
     ChoiceOption, Connection, Device, DeviceInfo, DeviceKind, DeviceSpec, DeviceStatus, Driver,
@@ -24,7 +24,6 @@ pub const SHARED_MEM_NAME: &str = "Global\\OpenGearVoiceApoState";
 
 const S_TARGET_MIC: &str = "voice.apo.target_mic";
 const S_MIC_TEST: &str = "voice.apo.mic_test";
-const S_AUTO_CALIBRATE: &str = "voice.apo.auto_calibrate";
 const S_ENABLE: &str = "voice.apo.enable";
 const S_PRESET: &str = "voice.apo.preset";
 const S_GAIN: &str = "voice.apo.gain_db";
@@ -80,6 +79,7 @@ mod imp {
     use super::*;
     use std::ffi::c_void;
     use std::os::windows::process::CommandExt;
+    use std::sync::atomic::{AtomicU32, Ordering, fence};
     use std::sync::{Mutex, OnceLock};
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -88,7 +88,7 @@ mod imp {
     };
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
-        REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+        REG_NONE, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
         RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows::core::{PCWSTR, PWSTR};
@@ -237,6 +237,17 @@ mod imp {
     }
 
     fn set_reg_dword(root: HKEY, subkey: &str, name: &str, val: u32) -> Result<()> {
+        set_reg_raw(root, subkey, name, REG_DWORD, &val.to_le_bytes())
+    }
+
+    /// Write a value of any type unchanged (used to restore backed-up values exactly).
+    fn set_reg_raw(
+        root: HKEY,
+        subkey: &str,
+        name: &str,
+        vtype: REG_VALUE_TYPE,
+        data: &[u8],
+    ) -> Result<()> {
         let sub_w = to_wide(subkey);
         let mut h = HKEY::default();
         let rc = unsafe {
@@ -256,16 +267,89 @@ mod imp {
             bail!("Impossible d'ouvrir {subkey} ({rc:?})");
         }
         let name_w = to_wide(name);
-        let bytes = val.to_le_bytes();
-        let wr =
-            unsafe { RegSetValueExW(h, PCWSTR(name_w.as_ptr()), Some(0), REG_DWORD, Some(&bytes)) };
+        let wr = unsafe { RegSetValueExW(h, PCWSTR(name_w.as_ptr()), Some(0), vtype, Some(data)) };
         unsafe {
             let _ = RegCloseKey(h);
         }
         if wr.is_err() {
-            bail!("Échec écriture DWORD {subkey}\\{name} ({wr:?})");
+            bail!("Échec écriture registre {subkey}\\{name} ({wr:?})");
         }
         Ok(())
+    }
+
+    /// Read a value of any type as raw bytes (`None` when absent).
+    fn read_reg_raw(root: HKEY, subkey: &str, name: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
+        let sub_w = to_wide(subkey);
+        let mut h = HKEY::default();
+        if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut h) }
+            .is_err()
+        {
+            return None;
+        }
+        let name_w = to_wide(name);
+        let mut vtype = REG_VALUE_TYPE(0);
+        let mut buf = vec![0u8; 4096];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            RegQueryValueExW(
+                h,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                Some(&mut vtype),
+                Some(buf.as_mut_ptr()),
+                Some(&mut len),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(h);
+        }
+        if ok.is_err() {
+            return None;
+        }
+        buf.truncate(len as usize);
+        Some((vtype, buf))
+    }
+
+    /// Endpoint FX values OpenGear overwrites on attach, with the name of their backup value.
+    /// A backup of type `REG_NONE` records that the value did not exist (deleted on detach).
+    const FX_SETTINGS_BACKUPS: [(&str, &str); 4] = [
+        (PKEY_FX_EFX_MODES, "OpenGearBackup_EFX_Modes"),
+        (PKEY_FX_SFX_MODES, PKEY_FX_SFX_MODES_BACKUP),
+        (PKEY_DISABLE_SYSFX, "OpenGearBackup_DisableSysFx"),
+        (PKEY_FX_ASSOCIATION, "OpenGearBackup_FxAssociation"),
+    ];
+
+    /// Save each value attach is about to overwrite, once (an existing backup is the original).
+    fn backup_fx_settings(root: HKEY, fx_key: &str) -> Result<()> {
+        for (name, backup) in FX_SETTINGS_BACKUPS {
+            if read_reg_raw(root, fx_key, backup).is_some() {
+                continue;
+            }
+            let (vtype, data) = read_reg_raw(root, fx_key, name).unwrap_or((REG_NONE, Vec::new()));
+            set_reg_raw(root, fx_key, backup, vtype, &data)
+                .with_context(|| format!("Sauvegarde de {name} impossible"))?;
+        }
+        Ok(())
+    }
+
+    /// Put back every value saved by [`backup_fx_settings`] exactly (type and bytes).
+    fn restore_fx_settings(root: HKEY, fx_key: &str) {
+        for (name, backup) in FX_SETTINGS_BACKUPS {
+            let Some((vtype, data)) = read_reg_raw(root, fx_key, backup) else {
+                continue;
+            };
+            let restored = if vtype == REG_NONE {
+                delete_reg_value(root, fx_key, name);
+                true
+            } else {
+                set_reg_raw(root, fx_key, name, vtype, &data).is_ok()
+            };
+            if restored {
+                delete_reg_value(root, fx_key, backup);
+            } else {
+                tracing::warn!("Restauration de {fx_key}\\{name} échouée, sauvegarde conservée");
+            }
+        }
     }
 
     fn read_reg_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
@@ -418,8 +502,26 @@ mod imp {
         }
         if let Some(slot) = guard.as_ref() {
             let bytes = params.to_bytes();
+            let word = |i: usize| {
+                u32::from_le_bytes([
+                    bytes[i * 4],
+                    bytes[i * 4 + 1],
+                    bytes[i * 4 + 2],
+                    bytes[i * 4 + 3],
+                ])
+            };
+            let words = slot.ptr as *const AtomicU32;
+            let final_seq = word(SEQ_WORD) & !1;
+            // Seqlock writer: `seq` is odd while the block changes, so audiodg.exe never applies
+            // a half-written block. The heartbeat word belongs to the APO and is left alone.
             unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot.ptr, bytes.len());
+                let seq = &*words.add(SEQ_WORD);
+                seq.store(final_seq | 1, Ordering::Relaxed);
+                fence(Ordering::Release);
+                for i in (0..PARAMS_WORDS).filter(|&i| i != SEQ_WORD && i != HEARTBEAT_WORD) {
+                    (*words.add(i)).store(word(i), Ordering::Relaxed);
+                }
+                seq.store(final_seq, Ordering::Release);
             }
         }
     }
@@ -617,12 +719,8 @@ mod imp {
             return 0;
         };
         if let Some(slot) = guard.as_ref() {
-            let off = std::mem::size_of::<VoiceDspParams>() - 4;
-            let mut b = [0u8; 4];
-            unsafe {
-                std::ptr::copy_nonoverlapping(slot.ptr.add(off), b.as_mut_ptr(), 4);
-            }
-            return u32::from_le_bytes(b);
+            let words = slot.ptr as *const AtomicU32;
+            return unsafe { (*words.add(HEARTBEAT_WORD)).load(Ordering::Relaxed) };
         }
         0
     }
@@ -845,17 +943,36 @@ mod imp {
         Ok(())
     }
 
+    /// Restarting Audiosrv forces audiodg.exe to reload FxProperties immediately. It takes
+    /// seconds, so it runs in the background: the caller (OpenGear's backend thread, which also
+    /// drives fan curves) must not wait for it.
     fn restart_audio_service() {
-        // Restarting Audiosrv forces audiodg.exe to reload FxProperties immediately.
-        let _ = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Restart-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        let spawned = std::thread::Builder::new()
+            .name("opengear-audiosrv-restart".into())
+            .spawn(|| {
+                let out = std::process::Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Restart-Service -Name Audiosrv -Force -ErrorAction Stop",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                match out {
+                    Ok(o) if o.status.success() => {}
+                    Ok(o) => tracing::warn!(
+                        "Redémarrage du service audio Windows échoué : {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
+                    Err(e) => {
+                        tracing::warn!("Redémarrage du service audio Windows impossible : {e}")
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("Redémarrage du service audio Windows impossible : {e}");
+        }
     }
 
     pub fn detach_apo_from_all_endpoints(restart_service: bool) -> Result<()> {
@@ -891,16 +1008,7 @@ mod imp {
                     delete_reg_value(HKEY_LOCAL_MACHINE, &fx_key, pkey);
                 }
             }
-            if let Some(prev_m) = read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, PKEY_FX_SFX_MODES_BACKUP)
-            {
-                let _ = set_reg_sz(
-                    HKEY_LOCAL_MACHINE,
-                    &fx_key,
-                    Some(PKEY_FX_SFX_MODES),
-                    &prev_m,
-                );
-                delete_reg_value(HKEY_LOCAL_MACHINE, &fx_key, PKEY_FX_SFX_MODES_BACKUP);
-            }
+            restore_fx_settings(HKEY_LOCAL_MACHINE, &fx_key);
             changed = true;
         }
         if changed && restart_service {
@@ -946,6 +1054,8 @@ mod imp {
                 let _ = set_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, Some(backup), &prev);
             }
         }
+        // Everything below is overwritten: back it up first so detaching restores it exactly.
+        backup_fx_settings(HKEY_LOCAL_MACHINE, &fx_key)?;
         // Match the exact Windows 11 Capture APO schema (KSNODETYPE_MICROPHONE + EFX/LFX + modes).
         let _ = set_reg_dword(HKEY_LOCAL_MACHINE, &fx_key, PKEY_DISABLE_SYSFX, 0);
         let _ = set_reg_sz(
@@ -1013,6 +1123,43 @@ mod imp {
             assert!(dll.starts_with(program_files_dir()), "{}", dll.display());
             assert!(!dll.starts_with(programdata_opengear_dir()));
         }
+
+        #[test]
+        fn detach_restores_overwritten_fx_values_exactly() {
+            use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+            let key = format!(r"Software\OpenGearTest\fx_{}", std::process::id());
+            // Before attach: a vendor DWORD and multi-string exist, FxAssociation does not.
+            set_reg_dword(HKEY_CURRENT_USER, &key, PKEY_DISABLE_SYSFX, 1).unwrap();
+            set_reg_multi_sz(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_MODES, &["{VENDOR}"]).unwrap();
+            let before_modes = read_reg_raw(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_MODES).unwrap();
+
+            backup_fx_settings(HKEY_CURRENT_USER, &key).unwrap();
+            // Attach overwrites all of them.
+            set_reg_dword(HKEY_CURRENT_USER, &key, PKEY_DISABLE_SYSFX, 0).unwrap();
+            set_reg_multi_sz(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_MODES, &["{OURS}"]).unwrap();
+            set_reg_sz(HKEY_CURRENT_USER, &key, Some(PKEY_FX_ASSOCIATION), "{MIC}").unwrap();
+            // A second attach must not replace the original backup with our own values.
+            backup_fx_settings(HKEY_CURRENT_USER, &key).unwrap();
+
+            restore_fx_settings(HKEY_CURRENT_USER, &key);
+            assert_eq!(
+                read_reg_dword(HKEY_CURRENT_USER, &key, PKEY_DISABLE_SYSFX),
+                Some(1)
+            );
+            assert_eq!(
+                read_reg_raw(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_MODES),
+                Some(before_modes)
+            );
+            assert!(read_reg_raw(HKEY_CURRENT_USER, &key, PKEY_FX_ASSOCIATION).is_none());
+            for (_, backup) in FX_SETTINGS_BACKUPS {
+                assert!(read_reg_raw(HKEY_CURRENT_USER, &key, backup).is_none());
+            }
+
+            let parent = to_wide(r"Software\OpenGearTest");
+            unsafe {
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(parent.as_ptr()));
+            }
+        }
     }
 }
 
@@ -1048,8 +1195,66 @@ pub use imp::{
     install_and_register_apo_dll, list_active_capture_endpoints,
 };
 
+/// Last published `seq` (always even). Seeded from `voice_apo.bin`: `audiodg.exe` outlives
+/// OpenGear and ignores a block whose `seq` it already applied, so every publish needs a new one.
+static PUBLISHED_SEQ: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+fn next_seq() -> u32 {
+    let mut last = PUBLISHED_SEQ.lock().unwrap_or_else(|e| e.into_inner());
+    let next = last
+        .unwrap_or_else(|| load_persisted_params().seq & !1)
+        .wrapping_add(2);
+    *last = Some(next);
+    next
+}
+
+/// `enabled` as it was before a guided calibration bypassed the DSP (`None`: none running).
+static CALIBRATION_SAVED_ENABLED: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+/// Bypass the DSP so the calibration measures the raw microphone. Only the live shared block
+/// changes, never `voice_apo.bin`: a crash mid-calibration must not leave the mic unprocessed.
+pub fn begin_calibration_bypass() {
+    let mut cur = load_persisted_params();
+    let mut saved = CALIBRATION_SAVED_ENABLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    saved.get_or_insert(cur.enabled);
+    cur.enabled = 0;
+    cur.seq = next_seq();
+    imp::publish_shared_memory(&cur.sanitized());
+}
+
+/// End a calibration without applying it (failure or cancel): the persisted settings, with the
+/// user's own `enabled` state, go live again.
+pub fn cancel_calibration_bypass() {
+    let running = CALIBRATION_SAVED_ENABLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .is_some();
+    if running {
+        let mut cur = load_persisted_params();
+        cur.seq = next_seq();
+        imp::publish_shared_memory(&cur.sanitized());
+    }
+}
+
+/// Apply calibrated settings. Refused when the calibration was cancelled meanwhile, so a late
+/// measurement never overrides the user's choice.
+pub fn finish_calibration(params: &mut VoiceDspParams) -> Result<()> {
+    let running = CALIBRATION_SAVED_ENABLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .is_some();
+    if !running {
+        bail!("Calibration annulée");
+    }
+    save_and_publish_params(params)
+}
+
 pub fn save_and_publish_params(params: &mut VoiceDspParams) -> Result<()> {
-    params.seq = params.seq.wrapping_add(2);
+    params.seq = next_seq();
     let clean = params.sanitized();
     *params = clean;
     let dir = programdata_opengear_dir();
@@ -1156,13 +1361,6 @@ impl Device for VoiceMicDevice {
                 self.monitor.is_some(),
             )
             .help("Renvoie le son traité de ton micro dans ton casque en temps réel pour régler tes filtres."),
-            Setting::toggle(
-                S_AUTO_CALIBRATE,
-                "Calibration automatique du micro (4 s)",
-                Section::Audio,
-                false,
-            )
-            .help("Reste silencieux 2 s (tape sur ton clavier/souris), puis parle normalement 2 s : OpenGear règle tout automatiquement (gain, RNNoise IA + VAD Gate, Noise Gate, EQ, De-Esser, compresseur)."),
             Setting::toggle(
                 S_ENABLE,
                 "Activer les filtres vocaux OpenGear",
@@ -1349,25 +1547,6 @@ impl Device for VoiceMicDevice {
             "voice.apo.reload_persisted" => {
                 self.params = load_persisted_params();
                 self.preset = "custom".to_string();
-                return Ok(());
-            }
-            S_AUTO_CALIBRATE => {
-                let run = value.as_bool().context("booléen attendu")?;
-                if !run {
-                    return Ok(());
-                }
-                // Temporarily bypass APO during raw 4s measurement, then apply optimal settings.
-                let was_monitoring = self.monitor.is_some();
-                self.monitor = None;
-                self.params.enabled = 0;
-                let _ = save_and_publish_params(&mut self.params);
-                let calibrated = auto_calibrate_4s()?;
-                self.params = calibrated;
-                self.preset = "custom".to_string();
-                save_and_publish_params(&mut self.params)?;
-                if was_monitoring {
-                    self.monitor = MicMonitor::start().ok();
-                }
                 return Ok(());
             }
             S_ENABLE => {

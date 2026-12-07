@@ -87,6 +87,13 @@ pub(crate) enum BackendMsg {
         refresh_hw: bool,
         error: Option<String>,
     },
+    /// A voice calibration phase finished on its worker thread.
+    VoiceCalibrationDone {
+        id: u64,
+        result: std::result::Result<Value, String>,
+        /// New settings were saved: reload the voice device and attach the full state.
+        applied: bool,
+    },
     Shutdown(mpsc::Sender<()>),
 }
 
