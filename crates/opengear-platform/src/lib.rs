@@ -14,10 +14,14 @@ pub mod mic_monitor;
 pub mod named_mutex;
 pub mod pawnio;
 pub mod power;
+#[cfg(windows)]
+pub(crate) mod registry;
 pub mod storage_temp;
 pub mod telemetry;
 pub mod voice_apo;
 pub mod voice_dsp;
+#[cfg(windows)]
+pub mod wasapi;
 pub mod wmi;
 
 pub use elevation::{

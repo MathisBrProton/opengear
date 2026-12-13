@@ -135,7 +135,20 @@ pub struct CorsairDevice {
     lighting_handle_open: bool,
     last_keepalive: Instant,
     restore_hw_on_drop: bool,
-    pub(crate) cooling_state: Option<crate::bragi_cooling::BragiCoolingState>,
+}
+
+/// Stable per-device suffix for ids: the USB serial, or a FNV-1a hash of the HID path when the
+/// device has none (identical devices without serial stay distinct).
+pub(crate) fn device_uniq(serial: &str, path: &str) -> String {
+    if !serial.trim().is_empty() {
+        return serial.trim().to_string();
+    }
+    let mut h: u32 = 0x811C_9DC5;
+    for b in path.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{h:08X}")
 }
 
 impl CorsairDevice {
@@ -514,17 +527,7 @@ impl CorsairDevice {
             transport.product_name.clone()
         };
 
-        let uniq = if !transport.serial.trim().is_empty() {
-            transport.serial.trim().to_string()
-        } else {
-            // Stable FNV-1a suffix from HID path to disambiguate identical devices without serials.
-            let mut h: u32 = 0x811C_9DC5;
-            for b in transport.path.as_bytes() {
-                h ^= *b as u32;
-                h = h.wrapping_mul(0x0100_0193);
-            }
-            format!("{h:08X}")
-        };
+        let uniq = device_uniq(&transport.serial, &transport.path);
         let id = format!("corsair_{:04X}_{:04X}_sub{}_{uniq}", vid, pid, subdevice_id);
 
         let info = CorsairDeviceInfo {
@@ -585,22 +588,15 @@ impl CorsairDevice {
             info.firmware_version
         );
 
-        let cooling_state = if info.kind == CorsairDeviceKind::CoolerHub {
-            Some(crate::bragi_cooling::BragiCoolingState::probe(
-                &mut transport,
-                info.pid,
-            ))
-        } else {
-            None
-        };
-
+        // A hub's fans/pump are NOT controlled here: they belong to the experimental
+        // `corsair_cooling` driver (`bragi_cooling::CorsairHubCoolingDevice`) until validated
+        // on hardware. This device only carries the hub's lighting.
         let mut dev = Self {
             transport,
             info,
             lighting_handle_open: false,
             last_keepalive: Instant::now(),
             restore_hw_on_drop: true,
-            cooling_state,
         };
         if dev.info.kind == CorsairDeviceKind::Keyboard && dev.info.storage_total_kb.is_some() {
             let _ = dev.reload_hwp_profiles();
@@ -1313,18 +1309,12 @@ impl CorsairDevice {
             lighting_handle_open: false,
             last_keepalive: Instant::now(),
             restore_hw_on_drop: false,
-            cooling_state: None,
         }
     }
 }
 
 impl Drop for CorsairDevice {
     fn drop(&mut self) {
-        if let Some(ref mut cs) = self.cooling_state
-            && cs.overridden
-        {
-            let _ = cs.restore_firmware_control(&mut self.transport);
-        }
         if self.restore_hw_on_drop && self.info.mode == OperatingMode::Software {
             let _ = self.set_mode(OperatingMode::Hardware);
         }

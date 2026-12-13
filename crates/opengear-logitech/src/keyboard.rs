@@ -17,6 +17,94 @@ pub enum KeyboardRgbMode {
     Wave,
 }
 
+/// Version of a feature as reported by the device's feature table (0 if unknown).
+fn feature_version(t: &HidppTransport, id: u16) -> u8 {
+    t.features
+        .iter()
+        .find(|f| f.id == id)
+        .map_or(0, |f| f.version)
+}
+
+// `0x1982` Backlight, per Logitech's public "x1982 - Backlight" spec (v2 and v3).
+// getBacklightConfig (fn 0): byte 0 bit 0 `bcklEn`; byte 1 options (bit 0 wow, bit 1 crown,
+// bit 2 pwrSave, bits 3..4 bcklMode in v3); byte 2 option support bits (bit 3 autoMode_s,
+// bit 5 permManualMode_s, v3); bytes 3..4 effect list; v3 adds byte 5 level (0..=7) and
+// three 16-bit little-endian durations in bytes 6..=11 (valid range 0x0001..=0x05A0).
+// setBacklightConfig (fn 1) is persistent: [configuration, options, effect (v2+, 0xFF =
+// unchanged), level (v3), durations (v3)].
+const BL_MODE_AUTO: u8 = 1;
+const BL_MODE_TEMP_MANUAL: u8 = 2;
+const BL_MODE_PERM_MANUAL: u8 = 3;
+const BL_MAX_LEVEL: u8 = 7;
+
+fn backlight_mode(config: &[u8]) -> u8 {
+    (config[1] >> 3) & 0x03
+}
+
+/// Brightness percentage from a getBacklightConfig response.
+pub(crate) fn backlight_pct(config: &[u8], version: u8) -> Option<u8> {
+    let enabled = config.first()? & 0x01 != 0;
+    if !enabled {
+        return Some(0);
+    }
+    if version >= 3 && config.len() >= 6 && backlight_mode(config) == BL_MODE_PERM_MANUAL {
+        let level = config[5].min(BL_MAX_LEVEL);
+        return Some(((u16::from(level) * 100 + 3) / u16::from(BL_MAX_LEVEL)) as u8);
+    }
+    Some(100)
+}
+
+/// setBacklightConfig payload that only changes the enable bit (and, on v3 devices that
+/// support the permanent manual mode, the level); every other field is copied from `config`.
+/// `None` if the read configuration is too short or holds values the device would reject.
+pub(crate) fn backlight_set_config(config: &[u8], version: u8, pct: u8) -> Option<Vec<u8>> {
+    if config.len() < 5 {
+        return None;
+    }
+    let on = pct > 0;
+    let configuration = (config[0] & !0x01) | u8::from(on);
+    if version < 2 {
+        return Some(vec![configuration, config[1] & 0x07]);
+    }
+    if version == 2 {
+        return Some(vec![configuration, config[1] & 0x07, 0xFF]);
+    }
+    if config.len() < 12 {
+        return None;
+    }
+    let support = config[2];
+    let perm_supported = support & 0x20 != 0;
+    let auto_supported = support & 0x08 != 0;
+    let mut mode = backlight_mode(config);
+    let mut level = config[5].min(BL_MAX_LEVEL);
+    if on && perm_supported {
+        mode = BL_MODE_PERM_MANUAL;
+        level = ((u16::from(pct.min(100)) * u16::from(BL_MAX_LEVEL) + 50) / 100).max(1) as u8;
+    } else if mode == BL_MODE_TEMP_MANUAL {
+        // The spec forbids software from selecting the temporary manual mode.
+        mode = if auto_supported {
+            BL_MODE_AUTO
+        } else if perm_supported {
+            BL_MODE_PERM_MANUAL
+        } else {
+            return None;
+        };
+    }
+    let durations = &config[6..12];
+    let valid = durations
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .all(|&d| (1..=0x05A0).contains(&u16::from_le_bytes(d)));
+    if !valid {
+        return None;
+    }
+    let options = (config[1] & 0x07) | (mode << 3);
+    let mut payload = vec![configuration, options, 0xFF, level];
+    payload.extend_from_slice(durations);
+    Some(payload)
+}
+
 #[derive(Debug, Clone)]
 pub struct LogitechKeyboardInfo {
     pub id: String,
@@ -169,7 +257,7 @@ impl LogitechKeyboard {
             transport
                 .request_feature(FEAT_BACKLIGHT, 0x00, &[])
                 .ok()
-                .and_then(|r| r.first().map(|&on| if on != 0 { 100 } else { 0 }))
+                .and_then(|r| backlight_pct(&r, feature_version(&transport, FEAT_BACKLIGHT)))
         } else if transport
             .get_feature_index(FEAT_KEYBOARD_BACKLIGHT)
             .is_some()
@@ -394,8 +482,15 @@ impl LogitechKeyboard {
                 &[u8::from(clamped > 0), 0x00, level],
             )?;
         } else if self.transport.get_feature_index(FEAT_BACKLIGHT).is_some() {
+            // setBacklightConfig is persistent (NVM) and carries the whole configuration:
+            // rebuild it from a fresh getBacklightConfig, never from defaults.
+            let version = feature_version(&self.transport, FEAT_BACKLIGHT);
+            let config = self.transport.request_feature(FEAT_BACKLIGHT, 0x00, &[])?;
+            let payload = backlight_set_config(&config, version, clamped).ok_or(
+                HidppError::Protocol(0x02, "Configuration du rétroéclairage illisible"),
+            )?;
             self.transport
-                .request_feature(FEAT_BACKLIGHT, 0x10, &[u8::from(clamped > 0)])?;
+                .request_feature(FEAT_BACKLIGHT, 0x10, &payload)?;
         } else {
             return Err(HidppError::UnsupportedFeature(FEAT_BRIGHTNESS_CONTROL));
         }
@@ -541,5 +636,135 @@ impl LogitechKeyboard {
             &[0x01, 0x00, 0x00, 0x00, 0x00],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hidpp::HidIo;
+    use std::sync::{Arc, Mutex};
+
+    /// v3 getBacklightConfig: enabled, automatic mode, auto + perm manual supported,
+    /// level 2, durations 60 s / 30 s / 300 s (5 s units, little endian).
+    const CONFIG_V3: [u8; 16] = [
+        0x01, 0x08, 0x28, 0x01, 0x00, 0x02, 0x0C, 0x00, 0x06, 0x00, 0x3C, 0x00, 0, 0, 0, 0,
+    ];
+
+    #[test]
+    fn backlight_v3_payload_copies_config_and_switches_to_permanent_manual() {
+        let p = backlight_set_config(&CONFIG_V3, 3, 100).unwrap();
+        assert_eq!(
+            p,
+            vec![0x01, 0x18, 0xFF, 0x07, 0x0C, 0x00, 0x06, 0x00, 0x3C, 0x00]
+        );
+        // Off: only bcklEn cleared, mode / level / durations untouched.
+        let off = backlight_set_config(&CONFIG_V3, 3, 0).unwrap();
+        assert_eq!(
+            off,
+            vec![0x00, 0x08, 0xFF, 0x02, 0x0C, 0x00, 0x06, 0x00, 0x3C, 0x00]
+        );
+        assert_eq!(backlight_set_config(&CONFIG_V3, 3, 50).unwrap()[3], 4);
+        assert_eq!(
+            backlight_set_config(&CONFIG_V3, 3, 1).unwrap()[3],
+            1,
+            "on never means level 0 (= off)"
+        );
+    }
+
+    #[test]
+    fn backlight_v3_refuses_unwritable_configs() {
+        let mut zero_durations = CONFIG_V3;
+        zero_durations[6..12].fill(0);
+        assert_eq!(backlight_set_config(&zero_durations, 3, 100), None);
+        assert_eq!(backlight_set_config(&CONFIG_V3[..8], 3, 100), None);
+        // Temporary manual mode with nothing else supported: no valid mode to write back.
+        let mut temp_only = CONFIG_V3;
+        temp_only[1] = 0x10;
+        temp_only[2] = 0x10;
+        assert_eq!(backlight_set_config(&temp_only, 3, 0), None);
+        // Temporary manual + automatic supported: falls back to automatic.
+        temp_only[2] = 0x18;
+        assert_eq!(backlight_set_config(&temp_only, 3, 0).unwrap()[1], 0x08);
+    }
+
+    #[test]
+    fn backlight_older_versions_send_only_their_fields() {
+        let cfg = [0x00, 0x05, 0x05, 0x7F, 0x00];
+        assert_eq!(
+            backlight_set_config(&cfg, 2, 80),
+            Some(vec![0x01, 0x05, 0xFF])
+        );
+        assert_eq!(backlight_set_config(&cfg, 0, 80), Some(vec![0x01, 0x05]));
+        assert_eq!(backlight_pct(&cfg, 2), Some(0));
+        assert_eq!(backlight_pct(&[0x01, 0, 0, 0, 0], 2), Some(100));
+        let mut perm = CONFIG_V3;
+        perm[1] = 0x18;
+        perm[5] = 7;
+        assert_eq!(backlight_pct(&perm, 3), Some(100));
+        perm[5] = 0;
+        assert_eq!(backlight_pct(&perm, 3), Some(0));
+    }
+
+    /// Answers every request with an echo; function 0 also returns `config`.
+    struct EchoHid {
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        config: Vec<u8>,
+    }
+
+    impl HidIo for EchoHid {
+        fn write(&self, data: &[u8]) -> Result<usize, hidapi::HidError> {
+            self.writes.lock().unwrap().push(data.to_vec());
+            Ok(data.len())
+        }
+        fn read_timeout(
+            &self,
+            buf: &mut [u8],
+            _timeout_ms: i32,
+        ) -> Result<usize, hidapi::HidError> {
+            let last = self
+                .writes
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .unwrap_or_default();
+            let mut r = vec![0x11, 0xFF, last[2], last[3]];
+            if last[3] & 0xF0 == 0x00 {
+                r.extend_from_slice(&self.config);
+            }
+            r.resize(20, 0);
+            buf[..20].copy_from_slice(&r);
+            Ok(20)
+        }
+    }
+
+    #[test]
+    fn backlight_write_reads_config_first_then_sends_full_frame() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let io = EchoHid {
+            writes: writes.clone(),
+            config: CONFIG_V3.to_vec(),
+        };
+        let mut t = HidppTransport::from_io(Box::new(io), 0xFF, true);
+        t.features = vec![FeatureEntry {
+            index: 9,
+            id: FEAT_BACKLIGHT,
+            flags: 0,
+            version: 3,
+            name: "Backlight".into(),
+        }];
+        let mut kb = LogitechKeyboard::from_test_transport(t, 1, false);
+        kb.set_brightness_pct(100).unwrap();
+        let w = writes.lock().unwrap();
+        assert_eq!(w.len(), 2);
+        assert_eq!(&w[0][..4], &[0x11, 0xFF, 0x09, 0x0A]);
+        assert_eq!(
+            &w[1][..14],
+            &[
+                0x11, 0xFF, 0x09, 0x1A, 0x01, 0x18, 0xFF, 0x07, 0x0C, 0x00, 0x06, 0x00, 0x3C, 0x00
+            ]
+        );
+        assert_eq!(kb.info.brightness_pct, Some(100));
     }
 }

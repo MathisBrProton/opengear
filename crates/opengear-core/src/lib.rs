@@ -20,7 +20,7 @@ pub use fans::{Cooling, CurveCooling, FanInfo, FanTarget};
 pub use keyboard::{FormFactor, PhysicalKey, physical_layout};
 pub use onboard::{
     BackupStore, OnboardBackupEntry, OnboardButtonBinding, OnboardMacroStep, OnboardMemory,
-    OnboardMemoryInfo, OnboardProfilePatch, OnboardProfileSummary,
+    OnboardMemoryInfo, OnboardProfilePatch, OnboardProfileSummary, backup_device_key,
 };
 pub use pointer::{PointerDevice, PointerDpiInfo};
 pub use profile::{

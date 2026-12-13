@@ -74,9 +74,137 @@ pub fn load_persisted_params() -> VoiceDspParams {
         .unwrap_or_default()
 }
 
+/// Effect slot of a capture endpoint's `FxProperties` that hosts the OpenGear APO.
+///
+/// Windows 8.1+ drivers declare stream / mode / endpoint effects (`PKEY_FX_StreamEffectClsid`,
+/// `ModeEffectClsid`, `EndpointEffectClsid`); older drivers the legacy pre-mix "LFX"
+/// (`PKEY_FX_PreMixEffectClsid`). Each slot holds one APO per endpoint, so taking a slot the
+/// driver already uses would silently remove its processing (e.g. a laptop mic-array
+/// beamformer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FxSlot {
+    Lfx,
+    Sfx,
+    Mfx,
+    Efx,
+}
+
+/// Effect CLSIDs an endpoint's `FxProperties` already declares (`None`: value absent; a value
+/// present but empty, null or not a string is `Some`, possibly empty).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExistingFx {
+    pub lfx: Option<String>,
+    pub sfx: Option<String>,
+    pub mfx: Option<String>,
+    pub efx: Option<String>,
+    pub composite_sfx: Option<String>,
+    pub composite_mfx: Option<String>,
+    pub composite_efx: Option<String>,
+}
+
+pub(crate) fn is_opengear_clsid(value: &str) -> bool {
+    value
+        .to_ascii_lowercase()
+        .contains(&OPENGEAR_APO_CLSID_STR.to_ascii_lowercase())
+}
+
+/// A slot value that belongs to someone else: non-empty, not the null GUID, not OpenGear.
+fn is_foreign_effect(value: &Option<String>) -> bool {
+    value.as_deref().is_some_and(|v| {
+        let v = v.trim();
+        let null_guid = v.chars().all(|c| matches!(c, '0' | '-' | '{' | '}' | '\0'));
+        !v.is_empty() && !null_guid && !is_opengear_clsid(v)
+    })
+}
+
+/// Where to register the APO on an endpoint, or why it must not be attached there.
+///
+/// One slot only, in the style the endpoint already uses. Any new-style value present (SFX,
+/// MFX, EFX or a composite list, even empty or the null GUID) makes it a new-style endpoint:
+/// a free EFX (runs on every capture stream, RAW included), else a free SFX, else a free MFX,
+/// where empty, the null GUID and OpenGear's own CLSID count as free. Only when no new-style
+/// value exists at all is the legacy LFX used. Writing the other style too would make Windows
+/// pick between two registrations, and a vendor effect is never replaced: when no matching
+/// slot is free, attach is refused.
+pub(crate) fn choose_fx_slot(existing: &ExistingFx) -> Result<FxSlot> {
+    let new_style = [
+        &existing.sfx,
+        &existing.mfx,
+        &existing.efx,
+        &existing.composite_sfx,
+        &existing.composite_mfx,
+        &existing.composite_efx,
+    ]
+    .iter()
+    .any(|v| v.is_some());
+    let sfx_taken = is_foreign_effect(&existing.sfx) || is_foreign_effect(&existing.composite_sfx);
+    let mfx_taken = is_foreign_effect(&existing.mfx) || is_foreign_effect(&existing.composite_mfx);
+    let efx_taken = is_foreign_effect(&existing.efx) || is_foreign_effect(&existing.composite_efx);
+    if new_style {
+        return [
+            (FxSlot::Efx, efx_taken),
+            (FxSlot::Sfx, sfx_taken),
+            (FxSlot::Mfx, mfx_taken),
+        ]
+        .into_iter()
+        .find_map(|(slot, taken)| (!taken).then_some(slot))
+        .context(
+            "Ce micro utilise déjà des effets audio du constructeur sur tous les emplacements \
+             (SFX, MFX, EFX) : OpenGear refuse de les remplacer pour ne pas couper le traitement \
+             du pilote (ex. formation de faisceau des micros de portable). Désactive les \
+             améliorations audio de ce micro dans Windows ou choisis un autre micro.",
+        );
+    }
+    if is_foreign_effect(&existing.lfx) {
+        bail!(
+            "Ce micro utilise déjà un effet audio du constructeur (emplacement LFX) : OpenGear \
+             refuse de le remplacer pour ne pas couper le traitement du pilote. Désactive les \
+             améliorations audio de ce micro dans Windows ou choisis un autre micro."
+        );
+    }
+    Ok(FxSlot::Lfx)
+}
+
+/// How long after the last heartbeat change the APO still counts as running.
+pub(crate) const APO_ALIVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Liveness of the APO inside `audiodg.exe`, from its shared-memory heartbeat counter. The
+/// counter keeps its last value once audiodg.exe stops, so only a *change* proves activity,
+/// and only a change between two readings at most [`APO_ALIVE_WINDOW`] apart is recent.
+#[derive(Debug, Default)]
+pub(crate) struct HeartbeatWatch {
+    last: Option<(u32, std::time::Instant)>,
+    changed_at: Option<std::time::Instant>,
+}
+
+impl HeartbeatWatch {
+    /// Record a reading; returns whether the counter changed within the last window.
+    pub fn observe(&mut self, value: u32, now: std::time::Instant) -> bool {
+        if let Some((prev, at)) = self.last
+            && value != prev
+            && now.saturating_duration_since(at) <= APO_ALIVE_WINDOW
+        {
+            self.changed_at = Some(now);
+        }
+        self.last = Some((value, now));
+        self.changed_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= APO_ALIVE_WINDOW)
+    }
+
+    /// The previous reading is too old (or missing) to compare with a new one.
+    pub fn needs_fresh_pair(&self, now: std::time::Instant) -> bool {
+        self.last
+            .is_none_or(|(_, at)| now.saturating_duration_since(at) > APO_ALIVE_WINDOW)
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use crate::registry::{
+        self, MMDEVICES_CAPTURE, capture_fx_key, delete_value, read_dword, read_raw, read_sz,
+        set_dword, set_multi_sz, set_raw, set_sz, to_wide,
+    };
     use std::ffi::c_void;
     use std::os::windows::process::CommandExt;
     use std::sync::atomic::{AtomicU32, Ordering, fence};
@@ -87,34 +215,64 @@ mod imp {
         CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE,
     };
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
-        REG_NONE, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
-        RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
-        RegSetValueExW,
+        HKEY, HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE, REG_NONE, RegDeleteTreeW,
     };
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::PCWSTR;
 
-    const MMDEVICES_CAPTURE: &str =
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
     const PKEY_FRIENDLY_NAME: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},14";
     const PKEY_DEVICE_DESC: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
     const PKEY_IFACE_NAME: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6";
     const PKEY_FX_ASSOCIATION: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},0";
     const KSNODETYPE_MICROPHONE: &str = "{DFF21BE1-F70F-11D0-B917-00A0C9223196}";
+    // Effect CLSID slots (`PKEY_FX_*` in audioenginebaseapo.h / windows-rs `Media::Audio::Apo`).
+    /// `PKEY_FX_PreMixEffectClsid` (legacy LFX, pre-Windows 8.1 drivers).
     const PKEY_FX_LFX_CLSID: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},1";
+    /// `PKEY_FX_StreamEffectClsid` (SFX, Windows 8.1+).
     const PKEY_FX_SFX_CLSID: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5";
+    /// `PKEY_FX_ModeEffectClsid` (MFX, Windows 8.1+).
+    const PKEY_FX_MFX_CLSID: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},6";
+    /// `PKEY_FX_EndpointEffectClsid` (EFX, Windows 8.1+).
     const PKEY_FX_EFX_CLSID: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},7";
-    const PKEY_FX_LFX_BACKUP: &str = "OpenGearBackup_LFX";
-    const PKEY_FX_SFX_BACKUP: &str = "OpenGearBackup_SFX";
-    const PKEY_FX_EFX_BACKUP: &str = "OpenGearBackup_EFX";
+    /// `PKEY_CompositeFX_{Stream,Mode,Endpoint}EffectClsid` (Windows 11 multi-APO lists).
+    const PKEY_FX_COMPOSITE_SFX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},13";
+    const PKEY_FX_COMPOSITE_MFX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14";
+    const PKEY_FX_COMPOSITE_EFX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15";
+    /// `PKEY_{SFX,MFX,EFX}_ProcessingModes_Supported_For_Streaming`.
     const PKEY_FX_SFX_MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},5";
+    const PKEY_FX_MFX_MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},6";
     const PKEY_FX_EFX_MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},7";
-    const PKEY_FX_SFX_MODES_BACKUP: &str = "OpenGearBackup_SFX_Modes";
     const PKEY_DISABLE_SYSFX: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
     const AUDIO_SIGNALPROCESSINGMODE_DEFAULT: &str = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
     const AUDIO_SIGNALPROCESSINGMODE_SPEECH: &str = "{FC1CFC9B-B9D6-4CFA-B5E0-4BB2166878B2}";
     const AUDIO_SIGNALPROCESSINGMODE_COMM: &str = "{98951333-B9CD-48B1-A0A3-FF40682D73F7}";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// Slots OpenGear may have written its CLSID into (this version: exactly one per attach;
+    /// older versions wrote both EFX and LFX), for detection and cleanup on detach.
+    const OUR_CLSID_KEYS: [&str; 4] = [
+        PKEY_FX_LFX_CLSID,
+        PKEY_FX_SFX_CLSID,
+        PKEY_FX_MFX_CLSID,
+        PKEY_FX_EFX_CLSID,
+    ];
+
+    /// Endpoint FX values attach may overwrite, with the name of their backup value. A backup of
+    /// type `REG_NONE` records that the value did not exist (deleted on detach). The names are
+    /// those of earlier versions, so their backups are restored too.
+    const FX_BACKUPS: [(&str, &str); 9] = [
+        (PKEY_FX_LFX_CLSID, "OpenGearBackup_LFX"),
+        (PKEY_FX_SFX_CLSID, "OpenGearBackup_SFX"),
+        (PKEY_FX_MFX_CLSID, "OpenGearBackup_MFX"),
+        (PKEY_FX_EFX_CLSID, "OpenGearBackup_EFX"),
+        (PKEY_FX_SFX_MODES, "OpenGearBackup_SFX_Modes"),
+        (PKEY_FX_MFX_MODES, "OpenGearBackup_MFX_Modes"),
+        (PKEY_FX_EFX_MODES, "OpenGearBackup_EFX_Modes"),
+        (PKEY_DISABLE_SYSFX, "OpenGearBackup_DisableSysFx"),
+        (PKEY_FX_ASSOCIATION, "OpenGearBackup_FxAssociation"),
+    ];
+
+    /// Owner + DACL (SDDL) of `FxProperties` before OpenGear took ownership of it.
+    const SECURITY_BACKUP: &str = "OpenGearBackup_Security";
 
     struct SharedMemSlot {
         _handle: isize,
@@ -143,297 +301,140 @@ mod imp {
         fn LocalFree(hmem: *mut c_void) -> *mut c_void;
     }
 
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
+    /// Registry value holding the CLSID of `slot`, and its processing-modes value (none for LFX).
+    fn slot_keys(slot: FxSlot) -> (&'static str, Option<&'static str>) {
+        match slot {
+            FxSlot::Lfx => (PKEY_FX_LFX_CLSID, None),
+            FxSlot::Sfx => (PKEY_FX_SFX_CLSID, Some(PKEY_FX_SFX_MODES)),
+            FxSlot::Mfx => (PKEY_FX_MFX_CLSID, Some(PKEY_FX_MFX_MODES)),
+            FxSlot::Efx => (PKEY_FX_EFX_CLSID, Some(PKEY_FX_EFX_MODES)),
+        }
     }
 
-    fn set_reg_sz(root: HKEY, subkey: &str, name: Option<&str>, val: &str) -> Result<()> {
-        let sub_w = to_wide(subkey);
-        let mut h = HKEY::default();
-        let rc = unsafe {
-            RegCreateKeyExW(
-                root,
-                PCWSTR(sub_w.as_ptr()),
-                Some(0),
-                None,
-                REG_OPTION_NON_VOLATILE,
-                KEY_WRITE,
-                None,
-                &mut h,
-                None,
-            )
+    fn read_existing_fx(root: HKEY, fx_key: &str) -> ExistingFx {
+        // Present but not a string still marks the slot as declared.
+        let get = |name| {
+            read_sz(root, fx_key, name)
+                .or_else(|| read_raw(root, fx_key, name).map(|_| String::new()))
         };
-        if rc.is_err() {
-            bail!("Impossible d'ouvrir/créer la clé registre {subkey} ({rc:?})");
+        ExistingFx {
+            lfx: get(PKEY_FX_LFX_CLSID),
+            sfx: get(PKEY_FX_SFX_CLSID),
+            mfx: get(PKEY_FX_MFX_CLSID),
+            efx: get(PKEY_FX_EFX_CLSID),
+            composite_sfx: get(PKEY_FX_COMPOSITE_SFX),
+            composite_mfx: get(PKEY_FX_COMPOSITE_MFX),
+            composite_efx: get(PKEY_FX_COMPOSITE_EFX),
         }
-        let name_w = name.map(to_wide);
-        let val_w = to_wide(val);
-        let bytes =
-            unsafe { std::slice::from_raw_parts(val_w.as_ptr() as *const u8, val_w.len() * 2) };
-        let wr = unsafe {
-            RegSetValueExW(
-                h,
-                name_w
-                    .as_ref()
-                    .map(|v| PCWSTR(v.as_ptr()))
-                    .unwrap_or(PCWSTR::null()),
-                Some(0),
-                REG_SZ,
-                Some(bytes),
-            )
-        };
-        unsafe {
-            let _ = RegCloseKey(h);
-        }
-        if wr.is_err() {
-            bail!("Échec écriture valeur registre {subkey} ({wr:?})");
-        }
-        Ok(())
     }
 
-    fn set_reg_multi_sz(root: HKEY, subkey: &str, name: &str, vals: &[&str]) -> Result<()> {
-        let sub_w = to_wide(subkey);
-        let mut h = HKEY::default();
-        let rc = unsafe {
-            RegCreateKeyExW(
-                root,
-                PCWSTR(sub_w.as_ptr()),
-                Some(0),
-                None,
-                REG_OPTION_NON_VOLATILE,
-                KEY_WRITE,
-                None,
-                &mut h,
-                None,
-            )
-        };
-        if rc.is_err() {
-            bail!("Impossible d'ouvrir {subkey} ({rc:?})");
-        }
-        let mut wbuf: Vec<u16> = Vec::new();
-        for s in vals {
-            wbuf.extend(s.encode_utf16());
-            wbuf.push(0);
-        }
-        wbuf.push(0);
-        let name_w = to_wide(name);
-        let bytes =
-            unsafe { std::slice::from_raw_parts(wbuf.as_ptr() as *const u8, wbuf.len() * 2) };
-        let wr = unsafe {
-            RegSetValueExW(
-                h,
-                PCWSTR(name_w.as_ptr()),
-                Some(0),
-                REG_MULTI_SZ,
-                Some(bytes),
-            )
-        };
-        unsafe {
-            let _ = RegCloseKey(h);
-        }
-        if wr.is_err() {
-            bail!("Échec écriture REG_MULTI_SZ {subkey}\\{name} ({wr:?})");
-        }
-        Ok(())
+    fn holds_our_clsid(root: HKEY, fx_key: &str, name: &str) -> bool {
+        read_sz(root, fx_key, name).is_some_and(|v| is_opengear_clsid(&v))
     }
 
-    fn set_reg_dword(root: HKEY, subkey: &str, name: &str, val: u32) -> Result<()> {
-        set_reg_raw(root, subkey, name, REG_DWORD, &val.to_le_bytes())
-    }
-
-    /// Write a value of any type unchanged (used to restore backed-up values exactly).
-    fn set_reg_raw(
-        root: HKEY,
-        subkey: &str,
-        name: &str,
-        vtype: REG_VALUE_TYPE,
-        data: &[u8],
-    ) -> Result<()> {
-        let sub_w = to_wide(subkey);
-        let mut h = HKEY::default();
-        let rc = unsafe {
-            RegCreateKeyExW(
-                root,
-                PCWSTR(sub_w.as_ptr()),
-                Some(0),
-                None,
-                REG_OPTION_NON_VOLATILE,
-                KEY_WRITE,
-                None,
-                &mut h,
-                None,
-            )
-        };
-        if rc.is_err() {
-            bail!("Impossible d'ouvrir {subkey} ({rc:?})");
-        }
-        let name_w = to_wide(name);
-        let wr = unsafe { RegSetValueExW(h, PCWSTR(name_w.as_ptr()), Some(0), vtype, Some(data)) };
-        unsafe {
-            let _ = RegCloseKey(h);
-        }
-        if wr.is_err() {
-            bail!("Échec écriture registre {subkey}\\{name} ({wr:?})");
-        }
-        Ok(())
-    }
-
-    /// Read a value of any type as raw bytes (`None` when absent).
-    fn read_reg_raw(root: HKEY, subkey: &str, name: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
-        let sub_w = to_wide(subkey);
-        let mut h = HKEY::default();
-        if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut h) }
-            .is_err()
-        {
-            return None;
-        }
-        let name_w = to_wide(name);
-        let mut vtype = REG_VALUE_TYPE(0);
-        let mut buf = vec![0u8; 4096];
-        let mut len = buf.len() as u32;
-        let ok = unsafe {
-            RegQueryValueExW(
-                h,
-                PCWSTR(name_w.as_ptr()),
-                None,
-                Some(&mut vtype),
-                Some(buf.as_mut_ptr()),
-                Some(&mut len),
-            )
-        };
-        unsafe {
-            let _ = RegCloseKey(h);
-        }
-        if ok.is_err() {
-            return None;
-        }
-        buf.truncate(len as usize);
-        Some((vtype, buf))
-    }
-
-    /// Endpoint FX values OpenGear overwrites on attach, with the name of their backup value.
-    /// A backup of type `REG_NONE` records that the value did not exist (deleted on detach).
-    const FX_SETTINGS_BACKUPS: [(&str, &str); 4] = [
-        (PKEY_FX_EFX_MODES, "OpenGearBackup_EFX_Modes"),
-        (PKEY_FX_SFX_MODES, PKEY_FX_SFX_MODES_BACKUP),
-        (PKEY_DISABLE_SYSFX, "OpenGearBackup_DisableSysFx"),
-        (PKEY_FX_ASSOCIATION, "OpenGearBackup_FxAssociation"),
-    ];
-
-    /// Save each value attach is about to overwrite, once (an existing backup is the original).
-    fn backup_fx_settings(root: HKEY, fx_key: &str) -> Result<()> {
-        for (name, backup) in FX_SETTINGS_BACKUPS {
-            if read_reg_raw(root, fx_key, backup).is_some() {
+    /// Save each of `names` (all listed in [`FX_BACKUPS`]) once: an existing backup is the
+    /// original, a second attach must not replace it with OpenGear's own values.
+    fn backup_fx_settings(root: HKEY, fx_key: &str, names: &[&str]) -> Result<()> {
+        for (name, backup) in FX_BACKUPS {
+            if !names.contains(&name) || read_raw(root, fx_key, backup).is_some() {
                 continue;
             }
-            let (vtype, data) = read_reg_raw(root, fx_key, name).unwrap_or((REG_NONE, Vec::new()));
-            set_reg_raw(root, fx_key, backup, vtype, &data)
+            let (vtype, data) = read_raw(root, fx_key, name).unwrap_or((REG_NONE, Vec::new()));
+            set_raw(root, fx_key, Some(backup), vtype, &data)
                 .with_context(|| format!("Sauvegarde de {name} impossible"))?;
         }
         Ok(())
     }
 
-    /// Put back every value saved by [`backup_fx_settings`] exactly (type and bytes).
-    fn restore_fx_settings(root: HKEY, fx_key: &str) {
-        for (name, backup) in FX_SETTINGS_BACKUPS {
-            let Some((vtype, data)) = read_reg_raw(root, fx_key, backup) else {
+    /// Put back every value saved by [`backup_fx_settings`] exactly (type and bytes), then drop
+    /// any OpenGear CLSID older versions wrote without a backup. Returns whether everything was
+    /// restored (a failed value keeps its backup for the next detach).
+    fn restore_fx_settings(root: HKEY, fx_key: &str) -> bool {
+        let mut all_ok = true;
+        for (name, backup) in FX_BACKUPS {
+            let Some((vtype, data)) = read_raw(root, fx_key, backup) else {
                 continue;
             };
             let restored = if vtype == REG_NONE {
-                delete_reg_value(root, fx_key, name);
-                true
+                delete_value(root, fx_key, name);
+                read_raw(root, fx_key, name).is_none()
             } else {
-                set_reg_raw(root, fx_key, name, vtype, &data).is_ok()
+                set_raw(root, fx_key, Some(name), vtype, &data).is_ok()
             };
             if restored {
-                delete_reg_value(root, fx_key, backup);
+                delete_value(root, fx_key, backup);
             } else {
+                all_ok = false;
                 tracing::warn!("Restauration de {fx_key}\\{name} échouée, sauvegarde conservée");
             }
         }
-    }
-
-    fn read_reg_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
-        let sub_w = to_wide(subkey);
-        let mut h = HKEY::default();
-        if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut h) }
-            .is_err()
-        {
-            return None;
-        }
-        let name_w = to_wide(name);
-        let mut vtype = REG_VALUE_TYPE(0);
-        let mut buf = [0u8; 512];
-        let mut len = buf.len() as u32;
-        let ok = unsafe {
-            RegQueryValueExW(
-                h,
-                PCWSTR(name_w.as_ptr()),
-                None,
-                Some(&mut vtype),
-                Some(buf.as_mut_ptr()),
-                Some(&mut len),
-            )
-        };
-        unsafe {
-            let _ = RegCloseKey(h);
-        }
-        if ok.is_err() || (vtype != REG_SZ && vtype != REG_MULTI_SZ) {
-            return None;
-        }
-        let u16s: Vec<u16> = buf[..len as usize]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .take_while(|&c| c != 0)
-            .collect();
-        Some(String::from_utf16_lossy(&u16s))
-    }
-
-    fn read_reg_dword(root: HKEY, subkey: &str, name: &str) -> Option<u32> {
-        let sub_w = to_wide(subkey);
-        let mut h = HKEY::default();
-        if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut h) }
-            .is_err()
-        {
-            return None;
-        }
-        let name_w = to_wide(name);
-        let mut vtype = REG_VALUE_TYPE(0);
-        let mut buf = [0u8; 4];
-        let mut len = 4u32;
-        let ok = unsafe {
-            RegQueryValueExW(
-                h,
-                PCWSTR(name_w.as_ptr()),
-                None,
-                Some(&mut vtype),
-                Some(buf.as_mut_ptr()),
-                Some(&mut len),
-            )
-        };
-        unsafe {
-            let _ = RegCloseKey(h);
-        }
-        if ok.is_err() || vtype != REG_DWORD || len < 4 {
-            return None;
-        }
-        Some(u32::from_le_bytes(buf))
-    }
-
-    fn delete_reg_value(root: HKEY, subkey: &str, name: &str) {
-        let sub_w = to_wide(subkey);
-        let mut h = HKEY::default();
-        if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_WRITE, &mut h) }
-            .is_ok()
-        {
-            let name_w = to_wide(name);
-            unsafe {
-                let _ = RegDeleteValueW(h, PCWSTR(name_w.as_ptr()));
-                let _ = RegCloseKey(h);
+        for name in OUR_CLSID_KEYS {
+            if holds_our_clsid(root, fx_key, name) {
+                delete_value(root, fx_key, name);
+                all_ok &= !holds_our_clsid(root, fx_key, name);
             }
         }
+        all_ok
+    }
+
+    /// Record the key's original owner + DACL, once (later attaches see OpenGear's own rights).
+    fn backup_key_security(root: HKEY, fx_key: &str, original_sddl: &str) -> Result<()> {
+        if read_raw(root, fx_key, SECURITY_BACKUP).is_some() {
+            return Ok(());
+        }
+        set_sz(root, fx_key, Some(SECURITY_BACKUP), original_sddl)
+            .context("Sauvegarde des droits du micro impossible")
+    }
+
+    /// Give the key back its original owner (`TrustedInstaller` on stock Windows) and DACL. The
+    /// backup value is removed first, while the key is still writable; it is written back if
+    /// the restore fails so the next detach retries.
+    fn restore_key_security(root: HKEY, fx_key: &str) {
+        let Some(sddl) = read_sz(root, fx_key, SECURITY_BACKUP) else {
+            return;
+        };
+        delete_value(root, fx_key, SECURITY_BACKUP);
+        if let Err(e) = registry::write_key_sddl(root, fx_key, &sddl) {
+            tracing::warn!("Droits d'origine de {fx_key} non restaurés : {e:#}");
+            let _ = set_sz(root, fx_key, Some(SECURITY_BACKUP), &sddl);
+        }
+    }
+
+    /// Back up then write the values that register the APO in `slot` (and only that slot).
+    fn write_attach_values(root: HKEY, fx_key: &str, slot: FxSlot) -> Result<()> {
+        let (clsid_key, modes_key) = slot_keys(slot);
+        // A vendor association is left alone; it is only filled in when missing.
+        let set_association = read_raw(root, fx_key, PKEY_FX_ASSOCIATION).is_none();
+        let mut names = vec![clsid_key, PKEY_DISABLE_SYSFX];
+        names.extend(modes_key);
+        if set_association {
+            names.push(PKEY_FX_ASSOCIATION);
+        }
+        backup_fx_settings(root, fx_key, &names)?;
+        // System effects must be enabled for audiodg.exe to load any APO.
+        let _ = set_dword(root, fx_key, PKEY_DISABLE_SYSFX, 0);
+        if set_association {
+            let _ = set_sz(
+                root,
+                fx_key,
+                Some(PKEY_FX_ASSOCIATION),
+                KSNODETYPE_MICROPHONE,
+            );
+        }
+        set_sz(root, fx_key, Some(clsid_key), OPENGEAR_APO_CLSID_STR)?;
+        if let Some(modes_key) = modes_key {
+            set_multi_sz(
+                root,
+                fx_key,
+                modes_key,
+                &[
+                    AUDIO_SIGNALPROCESSINGMODE_DEFAULT,
+                    AUDIO_SIGNALPROCESSINGMODE_SPEECH,
+                    AUDIO_SIGNALPROCESSINGMODE_COMM,
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn publish_shared_memory(params: &VoiceDspParams) {
@@ -581,14 +582,14 @@ mod imp {
         let dll_str = dll_path.to_string_lossy();
         let clsid_key = format!(r"CLSID\{OPENGEAR_APO_CLSID_STR}");
         let inproc_key = format!(r"{clsid_key}\InprocServer32");
-        set_reg_sz(
+        set_sz(
             HKEY_CLASSES_ROOT,
             &clsid_key,
             None,
             "OpenGear Voice DSP Audio Processing Object",
         )?;
-        set_reg_sz(HKEY_CLASSES_ROOT, &inproc_key, None, &dll_str)?;
-        set_reg_sz(
+        set_sz(HKEY_CLASSES_ROOT, &inproc_key, None, &dll_str)?;
+        set_sz(
             HKEY_CLASSES_ROOT,
             &inproc_key,
             Some("ThreadingModel"),
@@ -598,29 +599,29 @@ mod imp {
         let apo_key = format!(
             r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{OPENGEAR_APO_CLSID_STR}"
         );
-        set_reg_sz(
+        set_sz(
             HKEY_LOCAL_MACHINE,
             &apo_key,
             Some("FriendlyName"),
             "OpenGear Voice DSP APO",
         )?;
-        set_reg_sz(
+        set_sz(
             HKEY_LOCAL_MACHINE,
             &apo_key,
             Some("Copyright"),
             "OpenGear Contributors",
         )?;
-        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MajorVersion", 1)?;
-        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MinorVersion", 0)?;
+        set_dword(HKEY_LOCAL_MACHINE, &apo_key, "MajorVersion", 1)?;
+        set_dword(HKEY_LOCAL_MACHINE, &apo_key, "MinorVersion", 0)?;
         // APO_FLAG_INPLACE (1) | SAMPLESPERFRAME (2) | FRAMESPERSECOND (4) | BITSPERSAMPLE (8) = 0x0F
-        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "Flags", 0x0F)?;
-        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MinInputConnections", 1)?;
-        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MaxInputConnections", 1)?;
-        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MinOutputConnections", 1)?;
-        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MaxOutputConnections", 1)?;
-        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "MaxInstances", 0xFFFF_FFFF)?;
-        set_reg_dword(HKEY_LOCAL_MACHINE, &apo_key, "NumAPOInterfaces", 1)?;
-        set_reg_sz(
+        set_dword(HKEY_LOCAL_MACHINE, &apo_key, "Flags", 0x0F)?;
+        set_dword(HKEY_LOCAL_MACHINE, &apo_key, "MinInputConnections", 1)?;
+        set_dword(HKEY_LOCAL_MACHINE, &apo_key, "MaxInputConnections", 1)?;
+        set_dword(HKEY_LOCAL_MACHINE, &apo_key, "MinOutputConnections", 1)?;
+        set_dword(HKEY_LOCAL_MACHINE, &apo_key, "MaxOutputConnections", 1)?;
+        set_dword(HKEY_LOCAL_MACHINE, &apo_key, "MaxInstances", 0xFFFF_FFFF)?;
+        set_dword(HKEY_LOCAL_MACHINE, &apo_key, "NumAPOInterfaces", 1)?;
+        set_sz(
             HKEY_LOCAL_MACHINE,
             &apo_key,
             Some("APOInterface0"),
@@ -630,53 +631,18 @@ mod imp {
     }
 
     pub fn list_active_capture_endpoints() -> Vec<(String, String)> {
-        let root_w = to_wide(MMDEVICES_CAPTURE);
-        let mut h_root = HKEY::default();
-        if unsafe {
-            RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                PCWSTR(root_w.as_ptr()),
-                Some(0),
-                KEY_READ,
-                &mut h_root,
-            )
-        }
-        .is_err()
-        {
-            return Vec::new();
-        }
         let mut out = Vec::new();
-        let mut idx = 0u32;
-        let mut name_buf = [0u16; 128];
-        loop {
-            let mut len = name_buf.len() as u32;
-            let res = unsafe {
-                RegEnumKeyExW(
-                    h_root,
-                    idx,
-                    Some(PWSTR(name_buf.as_mut_ptr())),
-                    &mut len,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            };
-            if res.is_err() {
-                break;
-            }
-            idx += 1;
-            let guid = String::from_utf16_lossy(&name_buf[..len as usize]);
+        for guid in registry::subkeys(HKEY_LOCAL_MACHINE, MMDEVICES_CAPTURE) {
             let ep_key = format!(r"{MMDEVICES_CAPTURE}\{guid}");
-            if read_reg_dword(HKEY_LOCAL_MACHINE, &ep_key, "DeviceState") != Some(1) {
+            if read_dword(HKEY_LOCAL_MACHINE, &ep_key, "DeviceState") != Some(1) {
                 continue;
             }
             let props_key = format!(r"{ep_key}\Properties");
-            let desc = read_reg_sz(HKEY_LOCAL_MACHINE, &props_key, PKEY_DEVICE_DESC)
-                .or_else(|| read_reg_sz(HKEY_LOCAL_MACHINE, &props_key, PKEY_FRIENDLY_NAME))
+            let desc = read_sz(HKEY_LOCAL_MACHINE, &props_key, PKEY_DEVICE_DESC)
+                .or_else(|| read_sz(HKEY_LOCAL_MACHINE, &props_key, PKEY_FRIENDLY_NAME))
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| guid.clone());
-            let iface = read_reg_sz(HKEY_LOCAL_MACHINE, &props_key, PKEY_IFACE_NAME)
+            let iface = read_sz(HKEY_LOCAL_MACHINE, &props_key, PKEY_IFACE_NAME)
                 .filter(|s| !s.trim().is_empty());
             let name = match iface {
                 Some(ifn)
@@ -689,9 +655,6 @@ mod imp {
                 _ => desc,
             };
             out.push((guid, name));
-        }
-        unsafe {
-            let _ = RegCloseKey(h_root);
         }
         out
     }
@@ -708,222 +671,35 @@ mod imp {
         0
     }
 
+    /// The capture endpoint carrying the APO, whatever its `DeviceState` (an unplugged USB mic
+    /// keeps its `FxProperties`).
     pub fn attached_endpoint_guid() -> Option<String> {
-        let needle = OPENGEAR_APO_CLSID_STR.to_ascii_lowercase();
-        for (guid, _) in list_active_capture_endpoints() {
-            let fx_key = format!(r"{MMDEVICES_CAPTURE}\{guid}\FxProperties");
-            for key in [PKEY_FX_EFX_CLSID, PKEY_FX_LFX_CLSID, PKEY_FX_SFX_CLSID] {
-                if let Some(val) = read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, key)
-                    && val.to_ascii_lowercase().contains(&needle)
-                {
-                    return Some(guid);
-                }
-            }
-        }
-        None
+        attached_endpoint_under(HKEY_LOCAL_MACHINE, MMDEVICES_CAPTURE)
     }
 
-    /// `MMDevices\...\FxProperties` is owned by `TrustedInstaller`/`SYSTEM` by default on Windows 10/11.
-    /// Take ownership for `BUILTIN\Administrators` (`S-1-5-32-544`) and grant `KEY_ALL_ACCESS`
-    /// (same documented Win32 Security API mechanism used by Equalizer APO).
+    fn endpoint_fx_key(capture_root: &str, guid: &str) -> String {
+        format!(r"{capture_root}\{guid}\FxProperties")
+    }
+
+    fn attached_endpoint_under(root: HKEY, capture_root: &str) -> Option<String> {
+        registry::subkeys(root, capture_root)
+            .into_iter()
+            .find(|guid| {
+                let fx_key = endpoint_fx_key(capture_root, guid);
+                OUR_CLSID_KEYS
+                    .iter()
+                    .any(|k| holds_our_clsid(root, &fx_key, k))
+            })
+    }
+
+    /// `MMDevices\...\FxProperties` is owned by `TrustedInstaller`/`SYSTEM` by default on
+    /// Windows 10/11: take ownership for `BUILTIN\Administrators` and grant them full access.
+    /// Attach records the original owner + DACL first; detach puts them back.
     fn ensure_fx_key_writable(subkey: &str) -> Result<()> {
         if !crate::is_elevated() {
             bail!("Droits administrateur requis pour attacher l'APO audio sur ce micro.");
         }
-        #[repr(C)]
-        struct Luid {
-            low_part: u32,
-            high_part: i32,
-        }
-        #[repr(C)]
-        struct LuidAndAttributes {
-            luid: Luid,
-            attributes: u32,
-        }
-        #[repr(C)]
-        struct TokenPrivileges {
-            privilege_count: u32,
-            privileges: [LuidAndAttributes; 1],
-        }
-        #[repr(C)]
-        struct TrusteeW {
-            p_multiple_trustee: *mut c_void,
-            multiple_trustee_operation: u32,
-            trustee_form: u32,
-            trustee_type: u32,
-            ptstr_name: *mut c_void,
-        }
-        #[repr(C)]
-        struct ExplicitAccessW {
-            grf_access_permissions: u32,
-            grf_access_mode: u32,
-            grf_inheritance: u32,
-            trustee: TrusteeW,
-        }
-        #[link(name = "kernel32", kind = "raw-dylib")]
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> *mut c_void;
-        }
-        #[link(name = "advapi32", kind = "raw-dylib")]
-        unsafe extern "system" {
-            fn OpenProcessToken(
-                process_handle: *mut c_void,
-                desired_access: u32,
-                token_handle: *mut *mut c_void,
-            ) -> i32;
-            fn LookupPrivilegeValueW(
-                lp_system_name: *const u16,
-                lp_name: *const u16,
-                lp_luid: *mut Luid,
-            ) -> i32;
-            fn AdjustTokenPrivileges(
-                token_handle: *mut c_void,
-                disable_all: i32,
-                new_state: *const TokenPrivileges,
-                buffer_length: u32,
-                previous_state: *mut c_void,
-                return_length: *mut u32,
-            ) -> i32;
-            fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
-            fn GetNamedSecurityInfoW(
-                object_name: *const u16,
-                object_type: u32,
-                security_info: u32,
-                ppsid_owner: *mut *mut c_void,
-                ppsid_group: *mut *mut c_void,
-                pp_dacl: *mut *mut c_void,
-                pp_sacl: *mut *mut c_void,
-                pp_sd: *mut *mut c_void,
-            ) -> u32;
-            fn SetEntriesInAclW(
-                count: u32,
-                explicit_entries: *const ExplicitAccessW,
-                old_acl: *mut c_void,
-                new_acl: *mut *mut c_void,
-            ) -> u32;
-            fn SetNamedSecurityInfoW(
-                object_name: *mut u16,
-                object_type: u32,
-                security_info: u32,
-                psid_owner: *mut c_void,
-                psid_group: *mut c_void,
-                p_dacl: *mut c_void,
-                p_sacl: *mut c_void,
-            ) -> u32;
-        }
-
-        const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
-        const TOKEN_QUERY: u32 = 0x0008;
-        const SE_PRIVILEGE_ENABLED: u32 = 0x0002;
-        const SE_REGISTRY_KEY: u32 = 4;
-        const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
-        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-        const KEY_ALL_ACCESS: u32 = 0x000F_003F;
-        const GRANT_ACCESS: u32 = 1;
-        const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 0x3;
-        const TRUSTEE_IS_SID: u32 = 0;
-        const TRUSTEE_IS_WELL_KNOWN_GROUP: u32 = 5;
-
-        unsafe {
-            let mut h_token: *mut c_void = std::ptr::null_mut();
-            if OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-                &mut h_token,
-            ) != 0
-            {
-                let priv_w = to_wide("SeTakeOwnershipPrivilege");
-                let mut luid = Luid {
-                    low_part: 0,
-                    high_part: 0,
-                };
-                if LookupPrivilegeValueW(std::ptr::null(), priv_w.as_ptr(), &mut luid) != 0 {
-                    let tp = TokenPrivileges {
-                        privilege_count: 1,
-                        privileges: [LuidAndAttributes {
-                            luid,
-                            attributes: SE_PRIVILEGE_ENABLED,
-                        }],
-                    };
-                    let _ = AdjustTokenPrivileges(
-                        h_token,
-                        0,
-                        &tp,
-                        0,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    );
-                }
-                let _ = CloseHandle(HANDLE(h_token));
-            }
-
-            let sid_str = to_wide("S-1-5-32-544");
-            let mut admin_sid: *mut c_void = std::ptr::null_mut();
-            if ConvertStringSidToSidW(sid_str.as_ptr(), &mut admin_sid) == 0 || admin_sid.is_null()
-            {
-                bail!("Impossible de résoudre le SID Administrateurs");
-            }
-
-            let mut obj_w = to_wide(&format!(r"MACHINE\{subkey}"));
-            let err_owner = SetNamedSecurityInfoW(
-                obj_w.as_mut_ptr(),
-                SE_REGISTRY_KEY,
-                OWNER_SECURITY_INFORMATION,
-                admin_sid,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-            if err_owner != 0 {
-                LocalFree(admin_sid);
-                bail!("Prise de propriété FxProperties refusée (code {err_owner})");
-            }
-
-            let mut old_dacl: *mut c_void = std::ptr::null_mut();
-            let mut sd: *mut c_void = std::ptr::null_mut();
-            let err_get = GetNamedSecurityInfoW(
-                obj_w.as_ptr(),
-                SE_REGISTRY_KEY,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut old_dacl,
-                std::ptr::null_mut(),
-                &mut sd,
-            );
-            if err_get == 0 {
-                let ea = ExplicitAccessW {
-                    grf_access_permissions: KEY_ALL_ACCESS,
-                    grf_access_mode: GRANT_ACCESS,
-                    grf_inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                    trustee: TrusteeW {
-                        p_multiple_trustee: std::ptr::null_mut(),
-                        multiple_trustee_operation: 0,
-                        trustee_form: TRUSTEE_IS_SID,
-                        trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
-                        ptstr_name: admin_sid,
-                    },
-                };
-                let mut new_dacl: *mut c_void = std::ptr::null_mut();
-                if SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) == 0 && !new_dacl.is_null() {
-                    let _ = SetNamedSecurityInfoW(
-                        obj_w.as_mut_ptr(),
-                        SE_REGISTRY_KEY,
-                        DACL_SECURITY_INFORMATION,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        new_dacl,
-                        std::ptr::null_mut(),
-                    );
-                    LocalFree(new_dacl);
-                }
-                if !sd.is_null() {
-                    LocalFree(sd);
-                }
-            }
-            LocalFree(admin_sid);
-        }
-        Ok(())
+        registry::take_ownership_for_admins(subkey)
     }
 
     /// Restarting Audiosrv forces audiodg.exe to reload FxProperties immediately. It takes
@@ -995,47 +771,83 @@ mod imp {
         Ok(())
     }
 
-    /// Restore every microphone the APO is attached to; returns whether anything changed.
+    /// Restore every microphone the APO is attached to, plugged in or not; returns whether
+    /// anything changed.
     fn detach_all_endpoints() -> bool {
-        let needle = OPENGEAR_APO_CLSID_STR.to_ascii_lowercase();
+        detach_endpoints_under(
+            HKEY_LOCAL_MACHINE,
+            MMDEVICES_CAPTURE,
+            ensure_fx_key_writable,
+        )
+    }
+
+    fn detach_endpoints_under(
+        root: HKEY,
+        capture_root: &str,
+        make_writable: impl Fn(&str) -> Result<()>,
+    ) -> bool {
         let mut changed = false;
-        for (guid, _) in list_active_capture_endpoints() {
-            let fx_key = format!(r"{MMDEVICES_CAPTURE}\{guid}\FxProperties");
-            let has_ours = [PKEY_FX_EFX_CLSID, PKEY_FX_LFX_CLSID, PKEY_FX_SFX_CLSID]
+        // Every endpoint, whatever its `DeviceState`: an unplugged mic must not keep our CLSID,
+        // backups and rights forever.
+        for guid in registry::subkeys(root, capture_root) {
+            let fx_key = endpoint_fx_key(capture_root, &guid);
+            let has_ours = OUR_CLSID_KEYS
                 .iter()
-                .any(|k| {
-                    read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, k)
-                        .unwrap_or_default()
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-                });
-            if !has_ours {
+                .any(|k| holds_our_clsid(root, &fx_key, k));
+            // A security backup alone means an earlier detach could not restore the rights.
+            let has_security_backup = read_raw(root, &fx_key, SECURITY_BACKUP).is_some();
+            if !has_ours && !has_security_backup {
                 continue;
             }
-            let _ = ensure_fx_key_writable(&fx_key);
-            for (pkey, backup) in [
-                (PKEY_FX_EFX_CLSID, PKEY_FX_EFX_BACKUP),
-                (PKEY_FX_LFX_CLSID, PKEY_FX_LFX_BACKUP),
-                (PKEY_FX_SFX_CLSID, PKEY_FX_SFX_BACKUP),
-            ] {
-                if let Some(prev) = read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, backup) {
-                    let _ = set_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, Some(pkey), &prev);
-                    delete_reg_value(HKEY_LOCAL_MACHINE, &fx_key, backup);
-                } else if read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, pkey)
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
-                {
-                    delete_reg_value(HKEY_LOCAL_MACHINE, &fx_key, pkey);
-                }
+            let _ = make_writable(&fx_key);
+            // Owner and DACL go back last, and only once every value is back: afterwards the
+            // key is read-only again for OpenGear.
+            if restore_fx_settings(root, &fx_key) {
+                restore_key_security(root, &fx_key);
             }
-            restore_fx_settings(HKEY_LOCAL_MACHINE, &fx_key);
             changed = true;
         }
         changed
     }
 
+    /// The steps of attach that change the key, rolled back on any error: values restored from
+    /// their backups, then the original owner + DACL (the saved backup if an earlier run left
+    /// one, else `original_sd` read just before).
+    fn attach_with_rollback(
+        root: HKEY,
+        fx_key: &str,
+        original_sd: &str,
+        take_ownership: impl FnOnce() -> Result<()>,
+        write_values: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let res = take_ownership()
+            .and_then(|()| backup_key_security(root, fx_key, original_sd))
+            .and_then(|()| write_values());
+        if let Err(e) = res {
+            if restore_fx_settings(root, fx_key) {
+                let sddl = read_sz(root, fx_key, SECURITY_BACKUP)
+                    .unwrap_or_else(|| original_sd.to_string());
+                delete_value(root, fx_key, SECURITY_BACKUP);
+                if let Err(re) = registry::write_key_sddl(root, fx_key, &sddl) {
+                    tracing::warn!("Droits d'origine de {fx_key} non restaurés : {re:#}");
+                    let _ = set_sz(root, fx_key, Some(SECURITY_BACKUP), &sddl);
+                }
+            } else {
+                // Keep (or record) the original rights so the next detach finishes the job.
+                let _ = backup_key_security(root, fx_key, original_sd);
+                tracing::warn!("Attache annulée, restauration partielle de {fx_key}");
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub fn attach_apo_to_endpoint(endpoint_guid: &str) -> Result<()> {
+        let fx_key = capture_fx_key(endpoint_guid);
+        // Refuse before touching anything (not even the microphone attached today) when every
+        // effect slot of this one already runs vendor processing.
+        choose_fx_slot(&read_existing_fx(HKEY_LOCAL_MACHINE, &fx_key))?;
+
         let dll = installed_apo_dll_path();
         if !dll.exists() {
             // Try installing from next to OpenGear.exe
@@ -1058,49 +870,18 @@ mod imp {
         register_apo_com(&dll)?;
         detach_apo_from_all_endpoints(false)?;
 
-        let fx_key = format!(r"{MMDEVICES_CAPTURE}\{endpoint_guid}\FxProperties");
-        ensure_fx_key_writable(&fx_key)?;
-        for (pkey, backup) in [
-            (PKEY_FX_EFX_CLSID, PKEY_FX_EFX_BACKUP),
-            (PKEY_FX_LFX_CLSID, PKEY_FX_LFX_BACKUP),
-            (PKEY_FX_SFX_CLSID, PKEY_FX_SFX_BACKUP),
-        ] {
-            if let Some(prev) = read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, pkey)
-                && !prev.eq_ignore_ascii_case(OPENGEAR_APO_CLSID_STR)
-                && read_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, backup).is_none()
-            {
-                let _ = set_reg_sz(HKEY_LOCAL_MACHINE, &fx_key, Some(backup), &prev);
-            }
-        }
-        // Everything below is overwritten: back it up first so detaching restores it exactly.
-        backup_fx_settings(HKEY_LOCAL_MACHINE, &fx_key)?;
-        // Match the exact Windows 11 Capture APO schema (KSNODETYPE_MICROPHONE + EFX/LFX + modes).
-        let _ = set_reg_dword(HKEY_LOCAL_MACHINE, &fx_key, PKEY_DISABLE_SYSFX, 0);
-        let _ = set_reg_sz(
+        // Decided again on the restored values: detaching may have put a vendor CLSID back.
+        let slot = choose_fx_slot(&read_existing_fx(HKEY_LOCAL_MACHINE, &fx_key))?;
+        let original_sd = registry::read_key_sddl(HKEY_LOCAL_MACHINE, &fx_key)
+            .context("Droits d'origine du micro illisibles : attache annulée")?;
+        attach_with_rollback(
             HKEY_LOCAL_MACHINE,
             &fx_key,
-            Some(PKEY_FX_ASSOCIATION),
-            KSNODETYPE_MICROPHONE,
-        );
-        set_reg_sz(
-            HKEY_LOCAL_MACHINE,
-            &fx_key,
-            Some(PKEY_FX_EFX_CLSID),
-            OPENGEAR_APO_CLSID_STR,
+            &original_sd,
+            || ensure_fx_key_writable(&fx_key),
+            || write_attach_values(HKEY_LOCAL_MACHINE, &fx_key, slot),
         )?;
-        set_reg_sz(
-            HKEY_LOCAL_MACHINE,
-            &fx_key,
-            Some(PKEY_FX_LFX_CLSID),
-            OPENGEAR_APO_CLSID_STR,
-        )?;
-        let modes = &[
-            AUDIO_SIGNALPROCESSINGMODE_DEFAULT,
-            AUDIO_SIGNALPROCESSINGMODE_SPEECH,
-            AUDIO_SIGNALPROCESSINGMODE_COMM,
-        ];
-        set_reg_multi_sz(HKEY_LOCAL_MACHINE, &fx_key, PKEY_FX_EFX_MODES, modes)?;
-        let _ = set_reg_multi_sz(HKEY_LOCAL_MACHINE, &fx_key, PKEY_FX_SFX_MODES, modes);
+        tracing::info!("OpenGear Voice APO attaché sur {endpoint_guid} ({slot:?})");
         restart_audio_service();
         Ok(())
     }
@@ -1108,6 +889,18 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+        fn test_key(tag: &str) -> String {
+            format!(r"Software\OpenGearTest\{tag}_{}", std::process::id())
+        }
+
+        fn delete_test_key(key: &str) {
+            let w = to_wide(key);
+            unsafe {
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()));
+            }
+        }
 
         #[test]
         fn shared_memory_sddl_is_a_valid_protected_dacl() {
@@ -1148,39 +941,250 @@ mod imp {
 
         #[test]
         fn detach_restores_overwritten_fx_values_exactly() {
-            use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
-            let key = format!(r"Software\OpenGearTest\fx_{}", std::process::id());
+            let key = test_key("fx");
             // Before attach: a vendor DWORD and multi-string exist, FxAssociation does not.
-            set_reg_dword(HKEY_CURRENT_USER, &key, PKEY_DISABLE_SYSFX, 1).unwrap();
-            set_reg_multi_sz(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_MODES, &["{VENDOR}"]).unwrap();
-            let before_modes = read_reg_raw(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_MODES).unwrap();
+            set_dword(HKEY_CURRENT_USER, &key, PKEY_DISABLE_SYSFX, 1).unwrap();
+            set_multi_sz(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_MODES, &["{VENDOR}"]).unwrap();
+            let before_modes = read_raw(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_MODES).unwrap();
+            let names = [PKEY_DISABLE_SYSFX, PKEY_FX_EFX_MODES, PKEY_FX_ASSOCIATION];
 
-            backup_fx_settings(HKEY_CURRENT_USER, &key).unwrap();
+            backup_fx_settings(HKEY_CURRENT_USER, &key, &names).unwrap();
             // Attach overwrites all of them.
-            set_reg_dword(HKEY_CURRENT_USER, &key, PKEY_DISABLE_SYSFX, 0).unwrap();
-            set_reg_multi_sz(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_MODES, &["{OURS}"]).unwrap();
-            set_reg_sz(HKEY_CURRENT_USER, &key, Some(PKEY_FX_ASSOCIATION), "{MIC}").unwrap();
+            set_dword(HKEY_CURRENT_USER, &key, PKEY_DISABLE_SYSFX, 0).unwrap();
+            set_multi_sz(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_MODES, &["{OURS}"]).unwrap();
+            set_sz(HKEY_CURRENT_USER, &key, Some(PKEY_FX_ASSOCIATION), "{MIC}").unwrap();
             // A second attach must not replace the original backup with our own values.
-            backup_fx_settings(HKEY_CURRENT_USER, &key).unwrap();
+            backup_fx_settings(HKEY_CURRENT_USER, &key, &names).unwrap();
 
-            restore_fx_settings(HKEY_CURRENT_USER, &key);
+            assert!(restore_fx_settings(HKEY_CURRENT_USER, &key));
             assert_eq!(
-                read_reg_dword(HKEY_CURRENT_USER, &key, PKEY_DISABLE_SYSFX),
+                read_dword(HKEY_CURRENT_USER, &key, PKEY_DISABLE_SYSFX),
                 Some(1)
             );
             assert_eq!(
-                read_reg_raw(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_MODES),
+                read_raw(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_MODES),
                 Some(before_modes)
             );
-            assert!(read_reg_raw(HKEY_CURRENT_USER, &key, PKEY_FX_ASSOCIATION).is_none());
-            for (_, backup) in FX_SETTINGS_BACKUPS {
-                assert!(read_reg_raw(HKEY_CURRENT_USER, &key, backup).is_none());
+            assert!(read_raw(HKEY_CURRENT_USER, &key, PKEY_FX_ASSOCIATION).is_none());
+            for (_, backup) in FX_BACKUPS {
+                assert!(read_raw(HKEY_CURRENT_USER, &key, backup).is_none());
             }
+            delete_test_key(&key);
+        }
 
-            let parent = to_wide(r"Software\OpenGearTest");
-            unsafe {
-                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(parent.as_ptr()));
-            }
+        /// A laptop mic array whose beamforming runs as vendor EFX: attach goes to SFX, never
+        /// touches the EFX value, and detach brings back the exact original key.
+        #[test]
+        fn attach_keeps_vendor_efx_and_detach_restores_everything() {
+            let key = test_key("vendor_efx");
+            const VENDOR: &str = "{11111111-2222-3333-4444-555555555555}";
+            set_sz(HKEY_CURRENT_USER, &key, Some(PKEY_FX_EFX_CLSID), VENDOR).unwrap();
+            set_multi_sz(
+                HKEY_CURRENT_USER,
+                &key,
+                PKEY_FX_EFX_MODES,
+                &[AUDIO_SIGNALPROCESSINGMODE_DEFAULT],
+            )
+            .unwrap();
+            let snapshot = |k: &str| {
+                let mut v: Vec<_> = registry::value_names(HKEY_CURRENT_USER, k)
+                    .into_iter()
+                    .map(|n| {
+                        let raw = read_raw(HKEY_CURRENT_USER, k, &n);
+                        (n.to_ascii_lowercase(), raw)
+                    })
+                    .collect();
+                v.sort_by(|a, b| a.0.cmp(&b.0));
+                v
+            };
+            let before = snapshot(&key);
+
+            let slot = choose_fx_slot(&read_existing_fx(HKEY_CURRENT_USER, &key)).unwrap();
+            assert_eq!(slot, FxSlot::Sfx);
+            write_attach_values(HKEY_CURRENT_USER, &key, slot).unwrap();
+            assert_eq!(
+                read_sz(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_CLSID).as_deref(),
+                Some(VENDOR)
+            );
+            assert!(holds_our_clsid(HKEY_CURRENT_USER, &key, PKEY_FX_SFX_CLSID));
+            // Exactly one slot holds the APO.
+            let ours = OUR_CLSID_KEYS
+                .iter()
+                .filter(|k| holds_our_clsid(HKEY_CURRENT_USER, &key, k))
+                .count();
+            assert_eq!(ours, 1);
+
+            assert!(restore_fx_settings(HKEY_CURRENT_USER, &key));
+            assert_eq!(snapshot(&key), before);
+            delete_test_key(&key);
+        }
+
+        #[test]
+        fn detach_restores_the_original_dacl() {
+            let key = test_key("sec");
+            set_dword(HKEY_CURRENT_USER, &key, PKEY_DISABLE_SYSFX, 1).unwrap();
+            let original = registry::read_key_sddl(HKEY_CURRENT_USER, &key).unwrap();
+            backup_key_security(HKEY_CURRENT_USER, &key, &original).unwrap();
+            // What attach does to the rights (here: a different protected DACL).
+            let (owner, _) = registry::sddl_owner_and_dacl(&original).unwrap();
+            let owner = owner.to_string();
+            registry::write_key_sddl(
+                HKEY_CURRENT_USER,
+                &key,
+                &format!("O:{owner}D:P(A;;KA;;;SY)(A;;KA;;;{owner})"),
+            )
+            .unwrap();
+            // A second attach keeps the first backup.
+            let ours = registry::read_key_sddl(HKEY_CURRENT_USER, &key).unwrap();
+            backup_key_security(HKEY_CURRENT_USER, &key, &ours).unwrap();
+
+            restore_key_security(HKEY_CURRENT_USER, &key);
+            assert_eq!(
+                registry::read_key_sddl(HKEY_CURRENT_USER, &key).unwrap(),
+                original
+            );
+            assert!(read_raw(HKEY_CURRENT_USER, &key, SECURITY_BACKUP).is_none());
+            delete_test_key(&key);
+        }
+
+        /// Write an endpoint `{guid}` under `capture_root` with `DeviceState` and the APO
+        /// attached in SFX next to a vendor EFX; returns its FxProperties key.
+        fn attached_endpoint_fixture(capture_root: &str, guid: &str, state: u32) -> String {
+            set_dword(
+                HKEY_CURRENT_USER,
+                &format!(r"{capture_root}\{guid}"),
+                "DeviceState",
+                state,
+            )
+            .unwrap();
+            let fx_key = endpoint_fx_key(capture_root, guid);
+            set_sz(
+                HKEY_CURRENT_USER,
+                &fx_key,
+                Some(PKEY_FX_EFX_CLSID),
+                VENDOR_FX,
+            )
+            .unwrap();
+            fx_key
+        }
+
+        const VENDOR_FX: &str = "{11111111-2222-3333-4444-555555555555}";
+
+        #[test]
+        fn unplugged_endpoint_is_found_and_detached() {
+            let root = test_key("cap");
+            // Plugged-in mic, never attached; unplugged mic (DeviceState 4) carrying the APO.
+            let plugged = attached_endpoint_fixture(&root, "{plugged}", 1);
+            let unplugged = attached_endpoint_fixture(&root, "{unplugged}", 4);
+            let plugged_before = registry::value_names(HKEY_CURRENT_USER, &plugged);
+            let original = registry::read_key_sddl(HKEY_CURRENT_USER, &unplugged).unwrap();
+            backup_key_security(HKEY_CURRENT_USER, &unplugged, &original).unwrap();
+            write_attach_values(HKEY_CURRENT_USER, &unplugged, FxSlot::Sfx).unwrap();
+
+            assert_eq!(
+                attached_endpoint_under(HKEY_CURRENT_USER, &root).as_deref(),
+                Some("{unplugged}")
+            );
+            assert!(detach_endpoints_under(HKEY_CURRENT_USER, &root, |_| Ok(())));
+            assert_eq!(attached_endpoint_under(HKEY_CURRENT_USER, &root), None);
+            // Back to the vendor EFX alone, no backups, original rights.
+            assert_eq!(
+                registry::value_names(HKEY_CURRENT_USER, &unplugged),
+                [PKEY_FX_EFX_CLSID]
+            );
+            assert_eq!(
+                registry::read_key_sddl(HKEY_CURRENT_USER, &unplugged).unwrap(),
+                original
+            );
+            assert_eq!(
+                registry::value_names(HKEY_CURRENT_USER, &plugged),
+                plugged_before
+            );
+            // Nothing left to do: a second detach changes nothing.
+            assert!(!detach_endpoints_under(
+                HKEY_CURRENT_USER,
+                &root,
+                |_| Ok(())
+            ));
+            delete_test_key(&root);
+        }
+
+        #[test]
+        fn failed_attach_rolls_back_values_and_rights() {
+            let key = test_key("rollback");
+            set_sz(HKEY_CURRENT_USER, &key, Some(PKEY_FX_EFX_CLSID), VENDOR_FX).unwrap();
+            set_dword(HKEY_CURRENT_USER, &key, PKEY_DISABLE_SYSFX, 1).unwrap();
+            let names_before = {
+                let mut v = registry::value_names(HKEY_CURRENT_USER, &key);
+                v.sort();
+                v
+            };
+            let original = registry::read_key_sddl(HKEY_CURRENT_USER, &key).unwrap();
+            let (owner, _) = registry::sddl_owner_and_dacl(&original).unwrap();
+            let changed_sd = format!("O:{owner}D:P(A;;KA;;;SY)(A;;KA;;;{owner})");
+            // Stand-in for taking ownership: the rights change.
+            let take = || registry::write_key_sddl(HKEY_CURRENT_USER, &key, &changed_sd);
+
+            // 1. Failure right after the rights changed (e.g. the DACL grant failed).
+            let err = attach_with_rollback(
+                HKEY_CURRENT_USER,
+                &key,
+                &original,
+                || {
+                    take()?;
+                    bail!("grant DACL simulé")
+                },
+                || unreachable!("no write after a failed ownership step"),
+            );
+            assert!(err.is_err());
+            assert_eq!(
+                registry::read_key_sddl(HKEY_CURRENT_USER, &key).unwrap(),
+                original
+            );
+
+            // 2. Failure after the values were written.
+            let err = attach_with_rollback(HKEY_CURRENT_USER, &key, &original, take, || {
+                write_attach_values(HKEY_CURRENT_USER, &key, FxSlot::Sfx)?;
+                bail!("écriture simulée en échec")
+            });
+            assert!(err.is_err());
+            let mut names_after = registry::value_names(HKEY_CURRENT_USER, &key);
+            names_after.sort();
+            assert_eq!(names_after, names_before, "no backup or APO value left");
+            assert_eq!(
+                read_sz(HKEY_CURRENT_USER, &key, PKEY_FX_EFX_CLSID).as_deref(),
+                Some(VENDOR_FX)
+            );
+            assert_eq!(
+                read_dword(HKEY_CURRENT_USER, &key, PKEY_DISABLE_SYSFX),
+                Some(1)
+            );
+            assert_eq!(
+                registry::read_key_sddl(HKEY_CURRENT_USER, &key).unwrap(),
+                original
+            );
+            delete_test_key(&key);
+        }
+
+        #[test]
+        fn corrupt_security_backup_is_kept_not_applied() {
+            let key = test_key("sec_bad");
+            set_dword(HKEY_CURRENT_USER, &key, PKEY_DISABLE_SYSFX, 1).unwrap();
+            let original = registry::read_key_sddl(HKEY_CURRENT_USER, &key).unwrap();
+            set_sz(
+                HKEY_CURRENT_USER,
+                &key,
+                Some(SECURITY_BACKUP),
+                "O:BAD:NO_ACCESS_CONTROL",
+            )
+            .unwrap();
+            restore_key_security(HKEY_CURRENT_USER, &key);
+            assert_eq!(
+                registry::read_key_sddl(HKEY_CURRENT_USER, &key).unwrap(),
+                original
+            );
+            assert!(read_raw(HKEY_CURRENT_USER, &key, SECURITY_BACKUP).is_some());
+            delete_test_key(&key);
         }
     }
 }
@@ -1294,6 +1298,21 @@ pub struct VoiceMicDevice {
     preset: String,
     params: VoiceDspParams,
     monitor: Option<MicMonitor>,
+    heartbeat: std::sync::Mutex<HeartbeatWatch>,
+}
+
+impl VoiceMicDevice {
+    /// Whether the APO is processing audio right now (see [`HeartbeatWatch`]).
+    fn apo_alive(&self) -> bool {
+        let mut watch = self.heartbeat.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if watch.needs_fresh_pair(now) {
+            // No recent reading to compare with: take two, a few APO periods (~10 ms) apart.
+            watch.observe(imp::read_apo_heartbeat(), now);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        watch.observe(imp::read_apo_heartbeat(), std::time::Instant::now())
+    }
 }
 
 impl VoiceMicDevice {
@@ -1321,6 +1340,7 @@ impl VoiceMicDevice {
             preset: "custom".to_string(),
             params,
             monitor: None,
+            heartbeat: std::sync::Mutex::new(HeartbeatWatch::default()),
         })
     }
 }
@@ -1336,7 +1356,7 @@ impl Device for VoiceMicDevice {
 
     fn specs(&self) -> Vec<DeviceSpec> {
         let dll_ok = installed_apo_dll_path().exists();
-        let hb = imp::read_apo_heartbeat();
+        let alive = self.apo_alive();
         vec![
             DeviceSpec::simple(
                 "Moteur DSP",
@@ -1348,8 +1368,8 @@ impl Device for VoiceMicDevice {
             ),
             DeviceSpec::simple(
                 "Statut temps réel",
-                if hb > 0 {
-                    format!("Actif dans audiodg.exe ({hb} trames traitées)")
+                if alive {
+                    "Actif dans audiodg.exe (traitement en cours)".to_string()
                 } else {
                     "En attente d'un flux micro (attacher un micro puis parler)".to_string()
                 },
@@ -1365,6 +1385,12 @@ impl Device for VoiceMicDevice {
         let mut mic_choices = vec![ChoiceOption::new("none", "Désactivé (aucun micro attaché)")];
         for (guid, name) in &self.endpoints {
             mic_choices.push(ChoiceOption::new(guid, name));
+        }
+        if self.target_mic != "none" && !self.endpoints.iter().any(|(g, _)| *g == self.target_mic) {
+            mic_choices.push(ChoiceOption::new(
+                &self.target_mic,
+                "Micro débranché (APO toujours attaché)",
+            ));
         }
 
         vec![
@@ -1546,14 +1572,15 @@ impl Device for VoiceMicDevice {
                 let target = value.as_str().context("micro cible attendu")?;
                 // Stop live mic monitor cleanly before restarting Audiosrv
                 self.monitor = None;
-                if target == "none" {
-                    detach_apo_from_all_endpoints(true)?;
-                    self.target_mic = "none".to_string();
+                let res = if target == "none" {
+                    detach_apo_from_all_endpoints(true)
                 } else {
-                    attach_apo_to_endpoint(target)?;
-                    self.target_mic = target.to_string();
-                }
-                return Ok(());
+                    attach_apo_to_endpoint(target)
+                };
+                // What the registry says now, success or not (a refused attach may still have
+                // detached the previous microphone).
+                self.target_mic = attached_endpoint_guid().unwrap_or_else(|| "none".to_string());
+                return res;
             }
             S_MIC_TEST => {
                 let on = value.as_bool().context("booléen attendu")?;
@@ -1654,5 +1681,142 @@ impl Driver for VoiceMicDriver {
         VoiceMicDevice::discover()
             .map(|d| vec![Box::new(d) as Box<dyn Device>])
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const VENDOR: &str = "{11111111-2222-3333-4444-555555555555}";
+    const NULL_GUID: &str = "{00000000-0000-0000-0000-000000000000}";
+
+    fn some(s: &str) -> Option<String> {
+        Some(s.to_string())
+    }
+
+    #[test]
+    fn endpoint_without_effects_uses_the_legacy_slot_only() {
+        assert_eq!(choose_fx_slot(&ExistingFx::default()).unwrap(), FxSlot::Lfx);
+        // Our own CLSID in LFX (stale attach) is a free slot, not a vendor effect.
+        let fx = ExistingFx {
+            lfx: some(OPENGEAR_APO_CLSID_STR),
+            ..Default::default()
+        };
+        assert_eq!(choose_fx_slot(&fx).unwrap(), FxSlot::Lfx);
+    }
+
+    #[test]
+    fn new_style_placeholders_make_a_new_style_endpoint() {
+        // Placeholder new-style values (null GUID, empty): Windows reads the new-style keys
+        // there, so LFX would never load. They are free slots.
+        for placeholder in [NULL_GUID, "", "  "] {
+            let fx = ExistingFx {
+                efx: some(placeholder),
+                ..Default::default()
+            };
+            assert_eq!(choose_fx_slot(&fx).unwrap(), FxSlot::Efx, "{placeholder:?}");
+            let fx = ExistingFx {
+                mfx: some(placeholder),
+                lfx: some(VENDOR),
+                ..Default::default()
+            };
+            assert_eq!(choose_fx_slot(&fx).unwrap(), FxSlot::Efx, "{placeholder:?}");
+        }
+        // Our own CLSID in a new-style slot also marks the endpoint new-style.
+        let fx = ExistingFx {
+            sfx: some(OPENGEAR_APO_CLSID_STR),
+            efx: some(VENDOR),
+            ..Default::default()
+        };
+        assert_eq!(choose_fx_slot(&fx).unwrap(), FxSlot::Sfx);
+    }
+
+    #[test]
+    fn legacy_vendor_effect_is_never_replaced() {
+        let fx = ExistingFx {
+            lfx: some(VENDOR),
+            ..Default::default()
+        };
+        let err = choose_fx_slot(&fx).unwrap_err().to_string();
+        assert!(err.contains("LFX"), "{err}");
+    }
+
+    #[test]
+    fn new_style_endpoint_gets_one_free_new_style_slot() {
+        // Vendor SFX + MFX: EFX is free.
+        let fx = ExistingFx {
+            sfx: some(VENDOR),
+            mfx: some(VENDOR),
+            ..Default::default()
+        };
+        assert_eq!(choose_fx_slot(&fx).unwrap(), FxSlot::Efx);
+        // Vendor EFX (e.g. mic-array beamforming): SFX, never EFX nor legacy LFX.
+        let fx = ExistingFx {
+            efx: some(VENDOR),
+            ..Default::default()
+        };
+        assert_eq!(choose_fx_slot(&fx).unwrap(), FxSlot::Sfx);
+        let fx = ExistingFx {
+            efx: some(VENDOR),
+            sfx: some(VENDOR),
+            ..Default::default()
+        };
+        assert_eq!(choose_fx_slot(&fx).unwrap(), FxSlot::Mfx);
+        // Windows 11 composite lists occupy their slot too.
+        let fx = ExistingFx {
+            composite_efx: some(VENDOR),
+            ..Default::default()
+        };
+        assert_eq!(choose_fx_slot(&fx).unwrap(), FxSlot::Sfx);
+    }
+
+    #[test]
+    fn every_slot_taken_refuses_to_attach() {
+        let fx = ExistingFx {
+            sfx: some(VENDOR),
+            mfx: some(VENDOR),
+            composite_efx: some(VENDOR),
+            lfx: None,
+            ..Default::default()
+        };
+        let err = choose_fx_slot(&fx).unwrap_err().to_string();
+        assert!(err.contains("constructeur"), "{err}");
+    }
+
+    #[test]
+    fn heartbeat_is_alive_only_while_the_counter_moves() {
+        let t0 = Instant::now();
+        let mut w = HeartbeatWatch::default();
+        assert!(w.needs_fresh_pair(t0));
+        // One reading proves nothing, even a large counter left by a dead audiodg.exe.
+        assert!(!w.observe(5_000, t0));
+        assert!(w.observe(5_003, t0 + Duration::from_millis(30)));
+        // Still alive shortly after the last change, dead once the window has passed.
+        assert!(w.observe(5_003, t0 + Duration::from_millis(1_500)));
+        assert!(!w.observe(5_003, t0 + Duration::from_millis(2_100)));
+        // Frozen counter: never alive.
+        let mut frozen = HeartbeatWatch::default();
+        for i in 0..5 {
+            assert!(!frozen.observe(42, t0 + Duration::from_millis(30 * i)));
+        }
+    }
+
+    #[test]
+    fn heartbeat_change_across_a_long_gap_is_not_recent() {
+        let t0 = Instant::now();
+        let mut w = HeartbeatWatch::default();
+        w.observe(1, t0);
+        let later = t0 + Duration::from_secs(10);
+        assert!(w.needs_fresh_pair(later));
+        // It changed at some point in the last 10 s: not proof that it runs now.
+        assert!(!w.observe(900, later));
+        assert!(!w.needs_fresh_pair(later));
+        assert!(w.observe(901, later + Duration::from_millis(30)));
+        // Wrapping counter still counts as a change.
+        let mut wrap = HeartbeatWatch::default();
+        wrap.observe(u32::MAX, t0);
+        assert!(wrap.observe(0, t0 + Duration::from_millis(10)));
     }
 }

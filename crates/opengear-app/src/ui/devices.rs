@@ -48,23 +48,27 @@ pub(crate) fn rediscover_for_vendors(
     enabled_experimental: &std::collections::BTreeSet<String>,
     vendors: &[u16],
 ) -> Vec<String> {
-    let touched_prefixes: Vec<String> = drivers
+    let touched: Vec<String> = drivers
         .iter()
         .filter(|d| {
             (!d.experimental() || enabled_experimental.contains(d.name()))
                 && d.usb_vendor_ids().iter().any(|v| vendors.contains(v))
         })
-        .map(|d| format!("{}:", d.name()))
+        .map(|d| d.name().to_string())
         .collect();
-    if touched_prefixes.is_empty() {
-        return touched_prefixes;
+    if touched.is_empty() {
+        return touched;
     }
 
+    // Same ownership rule as the fan watchdog: `driver:…` and `driver_…` ids (e.g.
+    // `corsair_cooling_bragi_…`) are both dropped, so a re-scan never keeps a stale open handle.
     let mut rebuilt: Vec<Box<dyn Device>> = driver_devices
         .drain(..)
         .filter(|d| {
             let id = d.info().id;
-            !touched_prefixes.iter().any(|p| id.starts_with(p))
+            !touched
+                .iter()
+                .any(|name| crate::fan_watchdog::driver_owns_id(name, &id))
         })
         .collect();
     let enabled: Vec<&Box<dyn Driver>> = drivers
@@ -92,7 +96,7 @@ pub(crate) fn rediscover_for_vendors(
         });
     }
     *driver_devices = rebuilt;
-    touched_prefixes
+    touched
 }
 
 /// Discover the devices of every registered driver in parallel (preserving driver order);
@@ -536,9 +540,38 @@ mod tests {
         assert_eq!(other_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let touched = rediscover_for_vendors(&mut devs, &drivers, &enabled, &[0x1234]);
-        assert_eq!(touched, vec!["fake:".to_string()]);
+        assert_eq!(touched, vec!["fake".to_string()]);
         assert_eq!(other_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(devs.len(), 3);
+    }
+
+    #[test]
+    fn rescan_drops_underscore_ids_owned_by_the_driver() {
+        struct StaleCooling;
+        impl Device for StaleCooling {
+            fn info(&self) -> DeviceInfo {
+                DeviceInfo {
+                    id: "fake_cooling_hub_1".into(),
+                    vendor: "Fake".into(),
+                    model: "Hub".into(),
+                    kind: DeviceKind::Keyboard,
+                    connection: Connection::Usb,
+                    firmware: None,
+                }
+            }
+        }
+        let drivers: Vec<Box<dyn Driver>> = vec![Box::new(FakeDriver)];
+        let enabled = std::collections::BTreeSet::new();
+        let mut devs = discover_all(&drivers, &enabled);
+        let fresh = devs.len();
+        devs.push(Box::new(StaleCooling));
+        rediscover_for_vendors(&mut devs, &drivers, &enabled, &[0x1234]);
+        assert_eq!(
+            devs.len(),
+            fresh,
+            "stale `fake_…` device must not survive a re-scan"
+        );
+        assert!(devs.iter().all(|d| d.info().id != "fake_cooling_hub_1"));
     }
 
     #[test]

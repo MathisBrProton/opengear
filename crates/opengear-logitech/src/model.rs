@@ -105,7 +105,6 @@ const HYBRID_TRACKING: &str = "logitech.hybrid_tracking";
 const BUTTON_SWAP: &str = "logitech.button_swap";
 const HIRES_SCROLL: &str = "logitech.hires_scroll";
 const INVERT_SCROLL: &str = "logitech.invert_scroll";
-const RATCHET_FREESPIN: &str = "logitech.ratchet_freespin";
 const POINTER_SPEED: &str = "logitech.pointer_speed";
 const SMARTSHIFT_MODE: &str = "logitech.smartshift_mode";
 const SMARTSHIFT_TORQUE: &str = "logitech.smartshift_torque";
@@ -338,30 +337,21 @@ impl Device for LogitechMouse {
                     HIRES_SCROLL,
                     "Défilement haute résolution (HiRes)",
                     Section::Input,
-                    (mask & 0x02) != 0,
+                    (mask & crate::mouse::WHEEL_MODE_HIRES) != 0,
                 )
                 .expert(),
             );
-            out.push(
-                Setting::toggle(
-                    INVERT_SCROLL,
-                    "Inverser le sens de défilement",
-                    Section::Input,
-                    (mask & 0x01) != 0,
-                )
-                .expert(),
-            );
-        }
-        if let Some(freespin) = i.ratchet_wheel_freespin {
-            out.push(
-                Setting::toggle(
-                    RATCHET_FREESPIN,
-                    "Molette en défilement libre",
-                    Section::Input,
-                    freespin,
-                )
-                .expert(),
-            );
+            if i.wheel_can_invert {
+                out.push(
+                    Setting::toggle(
+                        INVERT_SCROLL,
+                        "Inverser le sens de défilement",
+                        Section::Input,
+                        (mask & crate::mouse::WHEEL_MODE_INVERT) != 0,
+                    )
+                    .expert(),
+                );
+            }
         }
         if let Some(raw) = i.pointer_speed_raw {
             let pct = ((u32::from(raw) * 100 + 128) / 256).clamp(50, 200);
@@ -477,26 +467,9 @@ impl Device for LogitechMouse {
             }
             BUTTON_SWAP => self.set_button_swap(value.as_bool().context("booléen attendu")?)?,
             HIRES_SCROLL => {
-                let cur = self.info.hires_wheel_mode.unwrap_or(0);
-                let next = if value.as_bool().context("booléen attendu")? {
-                    cur | 0x02
-                } else {
-                    cur & !0x02
-                };
-                self.set_hires_wheel_mode(next)?;
+                self.set_hires_wheel_resolution(value.as_bool().context("booléen attendu")?)?
             }
-            INVERT_SCROLL => {
-                let cur = self.info.hires_wheel_mode.unwrap_or(0);
-                let next = if value.as_bool().context("booléen attendu")? {
-                    cur | 0x01
-                } else {
-                    cur & !0x01
-                };
-                self.set_hires_wheel_mode(next)?;
-            }
-            RATCHET_FREESPIN => {
-                self.set_ratchet_wheel_freespin(value.as_bool().context("booléen attendu")?)?
-            }
+            INVERT_SCROLL => self.set_wheel_invert(value.as_bool().context("booléen attendu")?)?,
             POINTER_SPEED => {
                 self.set_pointer_speed_pct(value.as_f64().context("nombre attendu")? as u16)?
             }
@@ -1444,11 +1417,12 @@ impl OnboardMemory for LogitechMouse {
     }
 
     fn onboard_backups(&self) -> Vec<OnboardBackupEntry> {
-        crate::onboard::SECTOR_BACKUPS.list()
+        crate::onboard::SECTOR_BACKUPS.list_for_device(&self.backup_key())
     }
 
     fn restore_onboard_backup(&mut self, file: &str) -> Result<String> {
-        let path = backup_path_for(file).context("Sauvegarde introuvable ou nom invalide")?;
+        let path = backup_path_for(&self.backup_key(), file)
+            .context("Sauvegarde introuvable ou nom invalide")?;
         LogitechMouse::restore_onboard_backup(self, &path).map_err(anyhow::Error::from)?;
         self.refresh_telemetry();
         Ok(format!("Sauvegarde {file} restaurée et vérifiée"))
@@ -1771,7 +1745,8 @@ mod tests {
         let writes = io.writes.lock().unwrap();
         assert_eq!(writes[0][2..5], [2, 0x1A, 0x01]);
         assert_eq!(writes[1][2..5], [3, 0x1A, 60]);
-        assert_eq!(writes[2][2..10], [4, 0x3A, 0x02, 2, 2, 0, 4, 1]);
+        // 0x8310 fn 3 setFrequencyGains: persistence 1 (RAM + EEPROM), then the gains.
+        assert_eq!(writes[2][2..10], [4, 0x3A, 0x01, 2, 2, 0, 4, 1]);
         assert_eq!(writes[3][2..9], [5, 0x1A, 0x00, 0x01, 0x01, 0x02, 0x03]);
     }
 
@@ -1810,5 +1785,35 @@ mod tests {
         assert_eq!(writes[0][2..7], [1, 0x2A, 1, 25, 50]);
         assert_eq!(writes[1][2..7], [1, 0x2A, 1, 25, 75]);
         assert_eq!(writes[2][2..7], [2, 0x5A, 0x00, 0x02, 15]);
+    }
+
+    #[test]
+    fn wheel_settings_follow_x2121_capabilities_and_never_divert() {
+        let io = RecordingLogiIo::new();
+        let t = HidppTransport::from_io(Box::new(io), 1, true);
+        let mut mouse = LogitechMouse::from_test_transport(t, Vec::new());
+        // target bit set by another program, hi-res on, invert unsupported.
+        mouse.info.hires_wheel_mode = Some(0x03);
+        let ids = |m: &LogitechMouse| m.settings().into_iter().map(|s| s.id).collect::<Vec<_>>();
+        let without_invert = ids(&mouse);
+        assert!(without_invert.iter().any(|id| id == HIRES_SCROLL));
+        assert!(!without_invert.iter().any(|id| id == INVERT_SCROLL));
+        assert!(
+            !without_invert
+                .iter()
+                .any(|id| id == "logitech.ratchet_freespin")
+        );
+        mouse.info.wheel_can_invert = true;
+        assert!(ids(&mouse).iter().any(|id| id == INVERT_SCROLL));
+        let invert = mouse
+            .settings()
+            .into_iter()
+            .find(|s| s.id == INVERT_SCROLL)
+            .unwrap();
+        assert_eq!(
+            invert.value,
+            Value::Bool(false),
+            "bit 0 is target, not invert"
+        );
     }
 }

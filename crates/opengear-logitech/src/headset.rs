@@ -8,6 +8,9 @@ use opengear_core::Rgb;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
+/// `0x8310` setFrequencyGains `persistence` = volatile and non-volatile (RAM and EEPROM).
+const EQ_PERSIST_RAM_AND_EEPROM: u8 = 0x01;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EqualizerInfo {
     pub band_count: usize,
@@ -270,7 +273,7 @@ impl LogitechHeadset {
             self.transport
                 .request_feature(FEAT_HEADSET_AUDIO_SIDETONE, 0x10, &[0x01, pct])?;
         } else if self.info.pid == 0x0AAA {
-            // Direct G PRO X fallback verified from HeadsetControl (`logitech_gpro.hpp`: {0x05, 0x1a, level})
+            // G PRO X raw sidetone report: docs/protocols/logitech_gpro_sidetone.md (unconfirmed).
             self.transport.write_raw_long(0xFF, &[0x05, 0x1A, pct])?;
         } else {
             return Err(HidppError::UnsupportedFeature(FEAT_SIDETONE));
@@ -345,29 +348,72 @@ impl LogitechHeadset {
             let info_r = t
                 .request_feature(FEAT_CENTURION_ONBOARD_EQ, 0x00, &[])
                 .ok()?;
-            let count = info_r.first().copied().unwrap_or(5).clamp(3, 10) as usize;
-            let mut gains_db = vec![0i8; count];
+            let layout = Self::parse_centurion_eq_info(&info_r)
+                .unwrap_or_else(|| Self::fallback_centurion_eq(&info_r));
+            let mut gains_db = vec![0i8; layout.band_count];
             if let Ok(gr) = t.request_feature(FEAT_CENTURION_ONBOARD_EQ, 0x10, &[0x00]) {
                 for (i, slot) in gains_db.iter_mut().enumerate() {
                     if let Some(&b) = gr.get(i + 1) {
-                        *slot = (b as i8).clamp(-12, 12);
+                        *slot = (b as i8).clamp(layout.min_db, layout.max_db);
                     }
                 }
             }
-            let default_freqs: &[u16] = if count <= 5 {
-                &[80, 240, 750, 2200, 6600]
-            } else {
-                &[32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
-            };
-            return Some(EqualizerInfo {
-                band_count: count,
-                min_db: -12,
-                max_db: 12,
-                frequencies_hz: default_freqs[..count].to_vec(),
-                gains_db,
-            });
+            return Some(EqualizerInfo { gains_db, ..layout });
         }
         None
+    }
+
+    /// Centurion `0x0636` getEQInfos (`fn 0`) as recorded in `docs/protocols/logitech.md`
+    /// (no public Logitech spec): `[band_count, (freq_hi, freq_lo, min_db, max_db) * band_count]`.
+    /// Returns the band layout with the bounds every band accepts (the tightest min/max), or
+    /// `None` when the response does not hold a complete, plausible table.
+    fn parse_centurion_eq_info(r: &[u8]) -> Option<EqualizerInfo> {
+        let count = usize::from(*r.first()?);
+        if count == 0 || count > 15 || r.len() < 1 + count * 4 {
+            return None;
+        }
+        let mut frequencies_hz = Vec::with_capacity(count);
+        let (mut min_db, mut max_db) = (i8::MIN, i8::MAX);
+        for &[f_hi, f_lo, lo, hi] in r[1..1 + count * 4].as_chunks::<4>().0 {
+            let freq = u16::from_be_bytes([f_hi, f_lo]);
+            let (lo, hi) = (lo as i8, hi as i8);
+            let plausible = (20..=20_000).contains(&freq)
+                && frequencies_hz.last().is_none_or(|&prev| freq > prev)
+                && (-30..0).contains(&lo)
+                && (1..=30).contains(&hi);
+            if !plausible {
+                return None;
+            }
+            frequencies_hz.push(freq);
+            min_db = min_db.max(lo);
+            max_db = max_db.min(hi);
+        }
+        Some(EqualizerInfo {
+            band_count: count,
+            min_db,
+            max_db,
+            frequencies_hz,
+            gains_db: Vec::new(),
+        })
+    }
+
+    /// Layout used when getEQInfos cannot be parsed: historical constants (5 or 10 bands,
+    /// +/-12 dB), keeping the band count the device reported when it is usable.
+    fn fallback_centurion_eq(r: &[u8]) -> EqualizerInfo {
+        let count = r.first().copied().unwrap_or(5).clamp(3, 10) as usize;
+        let default_freqs: &[u16] = if count <= 5 {
+            &[80, 240, 750, 2200, 6600]
+        } else {
+            &[32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+        };
+        let count = count.min(default_freqs.len());
+        EqualizerInfo {
+            band_count: count,
+            min_db: -12,
+            max_db: 12,
+            frequencies_hz: default_freqs[..count].to_vec(),
+            gains_db: Vec::new(),
+        }
     }
 
     /// Write hardware equalizer band gains (in dB) to the headset via `0x8310` or Centurion `0x0636` `fn 2`.
@@ -384,7 +430,9 @@ impl LogitechHeadset {
         }
         if self.transport.get_feature_index(FEAT_EQUALIZER).is_some() {
             let mut payload = Vec::with_capacity(1 + eq.band_count);
-            payload.push(0x02); // Solaar write_prefix_bytes = 0x02 (save/apply)
+            // setFrequencyGains persistence (public spec x8310_audioeq v2): 0 = RAM only,
+            // 1 = RAM + EEPROM, 2 = EEPROM only (the active EQ would not change).
+            payload.push(EQ_PERSIST_RAM_AND_EEPROM);
             for i in 0..eq.band_count {
                 let g = gains
                     .get(i)
@@ -556,11 +604,23 @@ impl LogitechHeadset {
     }
 
     /// Set Centurion ANC mode (`0=Off`, `1=ANC`, `2=Transparency`) via `0x0605` `fn 1`.
+    ///
+    /// No public spec describes `0x0605`, and the repo's two protocol notes disagree on its
+    /// function layout (`fn 0` get / `fn 1` set vs `fn 0` info / `fn 1` get / `fn 2` set).
+    /// `fn 1` is the only choice harmless under both readings (at worst a getter), and the
+    /// mode is only reported as applied once `fn 0` reads it back.
     pub fn set_anc_mode(&mut self, mode: u8) -> Result<(), HidppError> {
         let clamped = mode.min(2);
         self.transport
             .request_feature(FEAT_CENTURION_ANC, 0x10, &[clamped])?;
-        self.info.anc_mode = Some(clamped);
+        let applied = Self::read_anc_mode_inner(&self.transport);
+        self.info.anc_mode = applied.or(self.info.anc_mode);
+        if applied != Some(clamped) {
+            return Err(HidppError::Protocol(
+                0x09,
+                "Mode ANC non confirmé par le casque (protocole 0x0605 non vérifié)",
+            ));
+        }
         Ok(())
     }
 
@@ -843,7 +903,8 @@ mod tests {
         let mut hs = LogitechHeadset::from_test_transport(t);
         writes.lock().unwrap().clear();
 
-        hs.set_anc_mode(2).unwrap();
+        // The echo mock reads ANC back as 0: the write is sent but reported unconfirmed.
+        assert!(hs.set_anc_mode(2).is_err());
         hs.set_mic_gain(75).unwrap();
         hs.set_logivoice(true).unwrap();
         hs.set_battery_saver(true).unwrap();
@@ -866,5 +927,170 @@ mod tests {
             log.iter()
                 .any(|p| p[2] == 4 && (p[3] & 0xF0) == 0x10 && p[4] == 1)
         );
+    }
+
+    /// Mock answering per (feature index, function): a fixed table, plus a one-byte register
+    /// per feature that `fn 1` writes and `fn 0` reads (used for ANC read-back).
+    struct TableHid {
+        writes: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        table: Vec<((u8, u8), Vec<u8>)>,
+        register: std::sync::Mutex<Option<u8>>,
+        latch_register: bool,
+    }
+
+    impl crate::hidpp::HidIo for TableHid {
+        fn write(&self, data: &[u8]) -> Result<usize, hidapi::HidError> {
+            if self.latch_register && data[3] & 0xF0 == 0x10 {
+                *self.register.lock().unwrap() = Some(data[4]);
+            }
+            self.writes.lock().unwrap().push(data.to_vec());
+            Ok(data.len())
+        }
+        fn read_timeout(
+            &self,
+            buf: &mut [u8],
+            _timeout_ms: i32,
+        ) -> Result<usize, hidapi::HidError> {
+            let last = self
+                .writes
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .unwrap_or_default();
+            let key = (last[2], last[3] & 0xF0);
+            let mut r = vec![0x11, 0xFF, last[2], last[3]];
+            if let Some((_, payload)) = self.table.iter().find(|(k, _)| *k == key) {
+                r.extend_from_slice(payload);
+            } else if key.1 == 0x00
+                && let Some(v) = *self.register.lock().unwrap()
+            {
+                r.push(v);
+            }
+            r.resize(20, 0);
+            buf[..20].copy_from_slice(&r);
+            Ok(20)
+        }
+    }
+
+    fn table_transport(
+        feature: u16,
+        table: Vec<((u8, u8), Vec<u8>)>,
+        latch_register: bool,
+    ) -> (
+        HidppTransport,
+        std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    ) {
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let io = TableHid {
+            writes: writes.clone(),
+            table,
+            register: std::sync::Mutex::new(None),
+            latch_register,
+        };
+        let mut t = HidppTransport::from_io(Box::new(io), 0xFF, true);
+        t.features = vec![FeatureEntry {
+            index: 1,
+            id: feature,
+            flags: 0,
+            version: 0,
+            name: "test".into(),
+        }];
+        (t, writes)
+    }
+
+    #[test]
+    fn centurion_eq_reads_bands_and_bounds_from_device() {
+        let info = vec![
+            3, // band count
+            0x00, 0x7D, 0xF6, 0x0A, // 125 Hz, -10..+10
+            0x03, 0xE8, 0xF4, 0x08, // 1 kHz, -12..+8
+            0x1F, 0x40, 0xF8, 0x0C, // 8 kHz, -8..+12
+        ];
+        let gains = vec![0x00, 0x0C, 0xF0, 0x02]; // slot, +12, -16, +2
+        let (t, _) = table_transport(
+            FEAT_CENTURION_ONBOARD_EQ,
+            vec![((1, 0x00), info), ((1, 0x10), gains)],
+            false,
+        );
+        let eq = LogitechHeadset::read_equalizer_inner(&t).unwrap();
+        assert_eq!(eq.band_count, 3);
+        assert_eq!(eq.frequencies_hz, vec![125, 1000, 8000]);
+        // Tightest bounds every band accepts.
+        assert_eq!((eq.min_db, eq.max_db), (-8, 8));
+        assert_eq!(eq.gains_db, vec![8, -8, 2]);
+    }
+
+    #[test]
+    fn centurion_eq_write_clamps_to_device_bounds() {
+        let info = vec![
+            3, 0x00, 0x7D, 0xFA, 0x06, 0x03, 0xE8, 0xFA, 0x06, 0x1F, 0x40, 0xFA, 0x06,
+        ];
+        let (t, writes) =
+            table_transport(FEAT_CENTURION_ONBOARD_EQ, vec![((1, 0x00), info)], false);
+        let mut hs = LogitechHeadset::from_test_transport(t);
+        let eq = hs.info.equalizer.clone().unwrap();
+        assert_eq!((eq.min_db, eq.max_db), (-6, 6));
+        writes.lock().unwrap().clear();
+        hs.set_equalizer_gains(&[12, -12, 3]).unwrap();
+        let w = writes.lock().unwrap();
+        // fn 2 setEQParameters: [slot 0, gains clamped to +/-6 dB]
+        assert_eq!(&w[0][2..8], &[0x01, 0x2A, 0x00, 0x06, 0xFA, 0x03]);
+        assert_eq!(hs.info.equalizer.unwrap().gains_db, vec![6, -6, 3]);
+    }
+
+    #[test]
+    fn centurion_eq_falls_back_to_constants_when_info_is_unusable() {
+        // 5 bands announced but the 16-byte report cannot hold their descriptors.
+        let (t, _) = table_transport(
+            FEAT_CENTURION_ONBOARD_EQ,
+            vec![((1, 0x00), vec![5, 0x00, 0x50, 0xF4, 0x0C])],
+            false,
+        );
+        let eq = LogitechHeadset::read_equalizer_inner(&t).unwrap();
+        assert_eq!(eq.band_count, 5);
+        assert_eq!(eq.frequencies_hz, vec![80, 240, 750, 2200, 6600]);
+        assert_eq!((eq.min_db, eq.max_db), (-12, 12));
+        // Implausible table (decreasing frequencies) is rejected too.
+        let bad = [
+            3, 0x1F, 0x40, 0xF4, 0x0C, 0x00, 0x7D, 0xF4, 0x0C, 0x03, 0xE8, 0xF4, 0x0C,
+        ];
+        assert!(LogitechHeadset::parse_centurion_eq_info(&bad).is_none());
+    }
+
+    #[test]
+    fn anc_mode_is_confirmed_by_read_back() {
+        let (t, writes) = table_transport(FEAT_CENTURION_ANC, vec![], true);
+        let mut hs = LogitechHeadset::from_test_transport(t);
+        writes.lock().unwrap().clear();
+        hs.set_anc_mode(1).unwrap();
+        let w = writes.lock().unwrap();
+        assert_eq!(&w[0][2..5], &[0x01, 0x1A, 0x01]);
+        assert_eq!(&w[1][2..4], &[0x01, 0x0A]);
+        assert!(w.iter().all(|f| f[3] & 0xF0 != 0x20), "fn 2 is never used");
+        assert_eq!(hs.info.anc_mode, Some(1));
+    }
+
+    #[test]
+    fn anc_absent_from_feature_table_is_hidden() {
+        let (t, writes) = table_transport(FEAT_SIDETONE, vec![], false);
+        let hs = LogitechHeadset::from_test_transport(t);
+        assert_eq!(hs.info.anc_mode, None);
+        assert!(writes.lock().unwrap().iter().all(|f| f[2] == 1));
+    }
+
+    #[test]
+    fn gpro_x_raw_sidetone_frame_matches_fact_sheet() {
+        let (mut t, writes) = table_transport(FEAT_SIDETONE, vec![], false);
+        t.features.clear();
+        t.pid = 0x0AAA;
+        let mut hs = LogitechHeadset::from_test_transport(t);
+        writes.lock().unwrap().clear();
+        hs.set_sidetone(140).unwrap();
+        let w = writes.lock().unwrap();
+        assert_eq!(w.len(), 1);
+        let mut expected = vec![0x11, 0xFF, 0x05, 0x1A, 100];
+        expected.resize(20, 0);
+        assert_eq!(w[0], expected);
     }
 }

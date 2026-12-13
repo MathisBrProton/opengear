@@ -14,7 +14,6 @@ use opengear_core::driver::{
     ChoiceOption, Connection, Device, DeviceInfo, DeviceKeyGeom, DeviceKeyboardLayout, DeviceKind,
     DeviceSpec, DeviceStatus, Driver, Section, Setting, Value, polling_rate_options, setting_ids,
 };
-use opengear_core::fans::{Cooling, FanInfo, FanTarget};
 use opengear_core::lighting::{
     EffectParams, EffectRequest, HardwareEffect, Led, Lighting, Zone, ZoneKind,
 };
@@ -22,7 +21,6 @@ use opengear_core::{
     OnboardBackupEntry, OnboardMemory, OnboardMemoryInfo, OnboardProfileSummary, OperatingMode,
     PointerDevice, PointerDpiInfo, PollingRate, Rgb,
 };
-use std::time::Duration;
 
 /// Read-only Bragi flash file dump for CLI diagnostics (`opengear corsair hwp-dump`).
 pub fn dump_first_hwp_flash() -> Result<String> {
@@ -135,9 +133,10 @@ impl Driver for CorsairDriver {
 /// Name of [`CorsairCoolingDriver`]; its device ids start with `corsair_cooling_`.
 pub const COOLING_DRIVER_NAME: &str = "corsair_cooling";
 
-/// Standalone Corsair coolers and PSUs (Platinum / Pro XT / Elite AIOs, Asetek AIOs, HXi/RMi
-/// PSUs). They write pump, fan and OCP settings and are not yet validated on physical hardware
-/// (`docs/DEBT.md`): opt-in only.
+/// Corsair cooling control not yet validated on physical hardware (`docs/DEBT.md`), opt-in only:
+/// standalone coolers and PSUs (Platinum / Pro XT / Elite AIOs, Asetek AIOs, HXi/RMi PSUs) and the
+/// fans/pump of Bragi hubs (Commander CORE / CORE XT / DUO, iCUE LINK). A hub's lighting stays on
+/// the stable [`CorsairDriver`]; its cooling is a separate device with a `corsair_cooling_` id.
 pub struct CorsairCoolingDriver;
 
 impl Driver for CorsairCoolingDriver {
@@ -146,7 +145,7 @@ impl Driver for CorsairCoolingDriver {
     }
 
     fn display_name(&self) -> &'static str {
-        "Corsair AIO (Platinum, Pro XT, Elite, Asetek) et alimentations HXi/RMi"
+        "Corsair : AIO (Platinum, Pro XT, Elite, Asetek), ventilateurs des hubs Commander / iCUE LINK et alimentations HXi/RMi"
     }
 
     fn usb_vendor_ids(&self) -> &'static [u16] {
@@ -167,6 +166,9 @@ impl Driver for CorsairCoolingDriver {
         }
         for psu in crate::psu::CorsairPsuDevice::discover_all() {
             out.push(Box::new(psu));
+        }
+        for hub in crate::bragi_cooling::CorsairHubCoolingDevice::discover_all() {
+            out.push(Box::new(hub));
         }
         out
     }
@@ -291,9 +293,6 @@ impl Device for CorsairDevice {
 
     fn refresh_status(&mut self) {
         self.refresh_battery();
-        if let Some(ref mut cs) = self.cooling_state {
-            cs.refresh(&mut self.transport);
-        }
     }
 
     fn specs(&self) -> Vec<DeviceSpec> {
@@ -328,14 +327,6 @@ impl Device for CorsairDevice {
                     "ID iCUE LINK",
                     format!("0x{v:08X}"),
                     true,
-                ));
-            }
-        }
-        if let Some(ref cs) = self.cooling_state {
-            for (idx, &t) in cs.temps_c.iter().enumerate() {
-                out.push(DeviceSpec::simple(
-                    format!("Température sonde #{}", idx + 1),
-                    format!("{t:.1} °C"),
                 ));
             }
         }
@@ -777,12 +768,6 @@ impl Device for CorsairDevice {
         .then_some(self as &mut dyn Lighting)
     }
 
-    fn cooling(&mut self) -> Option<&mut dyn Cooling> {
-        self.cooling_state
-            .is_some()
-            .then_some(self as &mut dyn Cooling)
-    }
-
     fn pointer(&mut self) -> Option<&mut dyn PointerDevice> {
         self.info
             .mouse
@@ -1108,52 +1093,6 @@ pub(crate) const CORSAIR_EQ_PRESETS: [(&str, [i8; 10]); 5] = [
     ("Bass Boost", [6, 5, 4, 2, 0, 0, 0, 1, 1, 0]),
 ];
 
-impl Cooling for CorsairDevice {
-    fn fans(&self) -> Vec<FanInfo> {
-        self.cooling_state
-            .as_ref()
-            .map(|cs| cs.fans())
-            .unwrap_or_default()
-    }
-
-    fn refresh(&mut self) {
-        if let Some(ref mut cs) = self.cooling_state {
-            cs.refresh(&mut self.transport);
-        }
-    }
-
-    fn set_fan(&mut self, fan: Option<&str>, target: FanTarget) -> Result<()> {
-        let Some(ref mut cs) = self.cooling_state else {
-            bail!("Refroidissement non pris en charge sur cet appareil Corsair");
-        };
-        cs.set_fan(&mut self.transport, fan, target)
-    }
-
-    fn overridden(&self) -> bool {
-        self.cooling_state.as_ref().is_some_and(|cs| cs.overridden)
-    }
-
-    fn restore_firmware_control(&mut self) -> Result<()> {
-        let Some(ref mut cs) = self.cooling_state else {
-            return Ok(());
-        };
-        cs.restore_firmware_control(&mut self.transport)
-    }
-
-    fn keep_alive_interval(&self) -> Option<Duration> {
-        self.cooling_state
-            .as_ref()
-            .and_then(|cs| cs.keep_alive_interval())
-    }
-
-    fn keep_alive(&mut self) -> Result<()> {
-        if let Some(ref mut cs) = self.cooling_state {
-            cs.keep_alive(&mut self.transport)?;
-        }
-        Ok(())
-    }
-}
-
 impl Equalizer for CorsairDevice {
     fn eq_info(&self) -> Option<EqInfo> {
         let h = self.info.headset.as_ref()?;
@@ -1342,7 +1281,7 @@ impl OnboardMemory for CorsairDevice {
     }
 
     fn onboard_backups(&self) -> Vec<OnboardBackupEntry> {
-        crate::hwp::HWP_BACKUPS.list()
+        crate::hwp::HWP_BACKUPS.list_for_device(&crate::hwp::corsair_backup_key(&self.transport))
     }
 
     fn restore_onboard_backup(&mut self, file: &str) -> Result<String> {
@@ -1583,27 +1522,12 @@ mod tests {
         assert!(pinfo.supports_lod);
         assert_eq!(pinfo.lod.as_deref(), Some("Moyenne"));
 
-        // Verify corrected PropertyIds: AngleSnapping=0x07, MotionSync=0x0113, LiftHeight=0x06
-        dev.apply_setting(setting_ids::ANGLE_SNAPPING, &Value::Bool(true))
-            .unwrap();
-        dev.apply_setting(MOTION_SYNC, &Value::Bool(true)).unwrap();
-        dev.apply_setting(LIFT_HEIGHT, &Value::Text("2".into()))
-            .unwrap();
+        // Property frames are checked against the documented wire ids in
+        // `settings_send_the_documented_bragi_property_frames`.
         dev.set_frame(&[Rgb::RED, Rgb::GREEN, Rgb::BLUE, Rgb::WHITE])
             .unwrap();
 
         let w = io.writes.lock().unwrap();
-        assert!(
-            w.iter()
-                .any(|p| p[2] == CMD_SET && p[3] == PROP_ANGLE_SNAPPING_ENABLED && p[4] == 0)
-        );
-        assert!(w.iter().any(|p| p[2] == CMD_SET
-            && p[3] == (PROP_EXT_MOTION_SYNC & 0xFF) as u8
-            && p[4] == (PROP_EXT_MOTION_SYNC >> 8) as u8));
-        assert!(
-            w.iter()
-                .any(|p| p[2] == CMD_SET && p[3] == PROP_LIFT_HEIGHT && p[5] == 2)
-        );
         assert!(w.iter().any(|p| p[2] == CMD_WRITE_DATA));
     }
 
@@ -1627,19 +1551,71 @@ mod tests {
         assert_eq!(eq.band_count, 10);
         assert_eq!(eq.presets.len(), 5);
 
-        dev.apply_setting(ANC_MODE, &Value::Text("2".into()))
-            .unwrap();
         dev.set_eq_gains(&CORSAIR_EQ_PRESETS[4].1).unwrap();
         dev.set_frame(&[Rgb::CYAN, Rgb::new(255, 0, 255)]).unwrap();
 
+        // "Bass Boost" is preset 4: Bragi SET (0x01) of property 0x00C8 (active EQ preset).
         let w = io.writes.lock().unwrap();
         assert!(
             w.iter()
-                .any(|p| p[2] == CMD_SET && p[3] == PROP_ANC_MODE && p[5] == 2)
+                .any(|p| p[..9] == [0x00, 0x08, 0x01, 0xC8, 0x00, 4, 0, 0, 0])
         );
-        assert!(
-            w.iter()
-                .any(|p| p[2] == CMD_SET && p[3] == PROP_ACTIVE_EQ_PRESET && p[5] == 4)
-        );
+    }
+
+    /// Every property-backed setting must send exactly the documented Bragi SET frame
+    /// `[report 0x00, magic 0x08, CMD_SET 0x01, prop_lo, prop_hi, value u32 LE]`. The property
+    /// ids below are literals copied from `docs/protocols/corsair_bragi.md`, not the constants
+    /// of `proto.rs`, so a wrong constant makes this test fail.
+    #[test]
+    fn settings_send_the_documented_bragi_property_frames() {
+        let text = |s: &str| Value::Text(s.into());
+        let cases: Vec<(&str, Value, u16, u32)> = vec![
+            (LIFT_HEIGHT, text("2"), 0x0006, 2),
+            (setting_ids::ANGLE_SNAPPING, Value::Bool(true), 0x0007, 1),
+            (DEBOUNCE_ALGO, text("1"), 0x00B0, 1),
+            (SENSOR_POWER_MODE, text("1"), 0x00C9, 1),
+            (MOTION_POWER_SAVING, Value::Bool(true), 0x00D7, 1),
+            (WIRELESS_POLLRATE, text("2000"), 0x00DF, 5),
+            (MOTION_SYNC, Value::Bool(true), 0x0113, 1),
+            (RIPPLE_CONTROL, Value::Bool(true), 0x0114, 1),
+            (ANC_MODE, text("2"), 0x00D1, 2),
+            (EQ_PRESET, text("3"), 0x00C8, 3),
+            (MIC_MUTE, Value::Bool(true), 0x008E, 1),
+            (RAPID_TRIGGER, Value::Bool(true), 0x00D6, 1),
+            (GAME_MODE, Value::Bool(true), 0x00E1, 1),
+            (MS_DYNAMIC_LIGHTING, Value::Bool(true), 0x00E9, 1),
+            (setting_ids::HW_SOCD, Value::Bool(false), 0x00FB, 0),
+            (FLASHTAP_MODE, text("2"), 0x00FC, 2),
+            (SCREEN_BRIGHTNESS, Value::Number(50.0), 0x0118, 500),
+            (FROW_LOCK, Value::Bool(true), 0x0119, 1),
+        ];
+        for (setting, value, prop, wire) in cases {
+            let io = RecordingHid::new();
+            let mut dev = fake_kb(io.clone(), LightingEndpoint::Planar0x01);
+            dev.apply_setting(setting, &value)
+                .unwrap_or_else(|e| panic!("{setting}: {e:#}"));
+            let p = prop.to_le_bytes();
+            let v = wire.to_le_bytes();
+            let expected = [0x00, 0x08, 0x01, p[0], p[1], v[0], v[1], v[2], v[3]];
+            let w = io.writes.lock().unwrap();
+            assert!(
+                w.iter().any(|f| f[..9] == expected),
+                "{setting}: trame {expected:02X?} absente de {:02X?}",
+                w.iter().map(|f| &f[..9]).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// A Bragi hub keeps its lighting on the stable driver; its fans are only reachable through
+    /// the experimental `corsair_cooling` driver.
+    #[test]
+    fn stable_hub_device_exposes_lighting_but_no_cooling() {
+        let mut dev = fake_kb(RecordingHid::new(), LightingEndpoint::Triplets0x22);
+        dev.info.kind = CorsairDeviceKind::CoolerHub;
+        dev.info.pid = crate::proto::PID_COMMANDER_CORE;
+        assert!(dev.lighting().is_some());
+        assert!(dev.cooling().is_none());
+        assert!(CorsairCoolingDriver.experimental());
+        assert!(!CorsairDriver.experimental());
     }
 }

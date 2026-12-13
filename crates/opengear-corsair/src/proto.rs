@@ -209,6 +209,9 @@ pub const RES_LIGHTING_EXTRA: u16 = 0x002E;
 
 // Handle slots
 pub const HANDLE_LIGHTING: u8 = 0x00;
+/// Buffer slot used by the hub cooling device for its file reads/writes, so it never closes the
+/// lighting buffer kept open on slot 0 by the hub's lighting device.
+pub const HANDLE_COOLING_FILES: u8 = 0x01;
 
 // Protocol error codes returned in response[2]
 pub const ERR_OK: u8 = 0x00;

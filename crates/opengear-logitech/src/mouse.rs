@@ -10,6 +10,22 @@ use opengear_core::Rgb;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
+/// `0x2121` HiRes Wheel mode byte, per Logitech's public "x2121 - HiRes Wheel" spec (v0/v1):
+/// bit 0 `target` (1 = wheel reported as HID++ notifications instead of native HID, i.e. the
+/// wheel stops scrolling in Windows), bit 1 `resolution`, bit 2 `invert`, bit 3 `analytics` (v1).
+pub const WHEEL_MODE_TARGET_HIDPP: u8 = 0x01;
+pub const WHEEL_MODE_HIRES: u8 = 0x02;
+pub const WHEEL_MODE_INVERT: u8 = 0x04;
+/// getWheelCapability byte 1 bit 2 (`hasInvert`).
+const WHEEL_CAP_HAS_INVERT: u8 = 0x04;
+
+/// New `0x2121` mode byte with only `flag` (resolution or invert) changed. `target` and any
+/// other bit are never touched by OpenGear: it does not consume HID++ wheel notifications.
+pub(crate) fn wheel_mode_with(current: u8, flag: u8, on: bool) -> u8 {
+    let flag = flag & (WHEEL_MODE_HIRES | WHEEL_MODE_INVERT);
+    if on { current | flag } else { current & !flag }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatteryPowerModel {
     pub capacity_mwh: f32,
@@ -181,8 +197,10 @@ pub struct LogitechMouseInfo {
     pub angle_snapping: Option<bool>,
     pub hybrid_tracking: Option<bool>,
     pub button_swap: Option<bool>,
+    /// Raw `0x2121` wheel mode byte (see [`WHEEL_MODE_HIRES`], [`WHEEL_MODE_INVERT`]).
     pub hires_wheel_mode: Option<u8>,
-    pub ratchet_wheel_freespin: Option<bool>,
+    /// `0x2121` getWheelCapability `hasInvert`: the wheel can invert its native HID reports.
+    pub wheel_can_invert: bool,
     pub pointer_speed_raw: Option<u16>,
     pub led_zones: Vec<LedZoneInfo>,
     pub smart_shift: Option<SmartShiftInfo>,
@@ -250,7 +268,8 @@ impl LogitechMouse {
         let hybrid_tracking = Self::read_hybrid_tracking_inner(&transport);
         let button_swap = Self::read_button_swap_inner(&transport);
         let hires_wheel_mode = Self::read_hires_wheel_inner(&transport);
-        let ratchet_wheel_freespin = Self::read_ratchet_wheel_inner(&transport);
+        let wheel_can_invert =
+            hires_wheel_mode.is_some() && Self::read_wheel_can_invert(&transport);
         let pointer_speed_raw = Self::read_pointer_speed_inner(&transport);
         let led_zones = Self::read_led_zones_inner(&transport);
         let smart_shift = Self::read_smart_shift_inner(&transport);
@@ -275,7 +294,7 @@ impl LogitechMouse {
             hybrid_tracking,
             button_swap,
             hires_wheel_mode,
-            ratchet_wheel_freespin,
+            wheel_can_invert,
             pointer_speed_raw,
             led_zones,
             smart_shift,
@@ -321,7 +340,7 @@ impl LogitechMouse {
             hybrid_tracking: None,
             button_swap: None,
             hires_wheel_mode: None,
-            ratchet_wheel_freespin: None,
+            wheel_can_invert: false,
             pointer_speed_raw: None,
             led_zones,
             smart_shift: None,
@@ -380,6 +399,7 @@ impl LogitechMouse {
             macro_sector,
             steps,
             replace_existing,
+            &self.backup_key(),
         )?;
         self.info.onboard_profiles[profile_idx].buttons[button_idx] = action;
         let flashed = self.flash_onboard_profile(profile_idx);
@@ -391,6 +411,18 @@ impl LogitechMouse {
         crate::onboard::rollback_on_error(flashed, || {
             crate::onboard::restore_previous_sector(&self.transport, &desc, macro_sector, &previous)
         })
+    }
+
+    /// Folder key of this mouse's flash backups (`VID_PID_<device index>_<model name>`,
+    /// sanitized by the core store). Sector numbers are shared by every mouse, so backups are
+    /// never pruned across devices. Stable across reboots and USB ports (no HID path in it).
+    pub fn backup_key(&self) -> String {
+        backup_key_for(
+            self.info.vid,
+            self.info.pid,
+            self.info.device_index,
+            &self.info.name,
+        )
     }
 
     /// Restore a sector backup written by OpenGear before a flash
@@ -855,10 +887,12 @@ impl LogitechMouse {
             .iter()
             .map(|p| p.enabled)
             .collect();
+        let backup_key = self.backup_key();
         self.info.onboard_profiles[profile_idx_0based].flash_to_mouse(
             &self.transport,
             &desc,
             &enabled_flags,
+            &backup_key,
         )?;
         // Re-select active profile (by sector address) so firmware reloads the newly flashed parameters immediately
         let sector = self.info.onboard_profiles[profile_idx_0based].sector_addr;
@@ -1060,29 +1094,45 @@ impl LogitechMouse {
         Ok(())
     }
 
+    /// `0x2121` getWheelMode (`fn 1`): the raw wheel mode byte.
     fn read_hires_wheel_inner(t: &HidppTransport) -> Option<u8> {
         let r = t.request_feature(FEAT_HIRES_WHEEL, 0x10, &[]).ok()?;
         r.first().copied()
     }
 
-    /// Configure `0x2121` HiRes wheel mode bitmask (`bit 0 = invert`, `bit 1 = hires`, `bit 2 = divert`).
-    pub fn set_hires_wheel_mode(&mut self, mode_mask: u8) -> Result<(), HidppError> {
-        self.transport
-            .request_feature(FEAT_HIRES_WHEEL, 0x20, &[mode_mask])?;
-        self.info.hires_wheel_mode = Some(mode_mask);
-        Ok(())
+    /// `0x2121` getWheelCapability (`fn 0`): byte 1 bit 2 is `hasInvert`.
+    fn read_wheel_can_invert(t: &HidppTransport) -> bool {
+        t.request_feature(FEAT_HIRES_WHEEL, 0x00, &[])
+            .ok()
+            .and_then(|r| r.get(1).copied())
+            .is_some_and(|caps| caps & WHEEL_CAP_HAS_INVERT != 0)
     }
 
-    fn read_ratchet_wheel_inner(t: &HidppTransport) -> Option<bool> {
-        let r = t.request_feature(FEAT_RATCHET_WHEEL, 0x00, &[]).ok()?;
-        Some(r.first().copied().unwrap_or(0) != 0)
+    /// Switch the `0x2121` wheel between low and high resolution.
+    pub fn set_hires_wheel_resolution(&mut self, hires: bool) -> Result<(), HidppError> {
+        self.update_wheel_mode(WHEEL_MODE_HIRES, hires)
     }
 
-    /// Toggle `0x2130` Ratchet Wheel mode (`false` = ratchet, `true` = free-spin).
-    pub fn set_ratchet_wheel_freespin(&mut self, freespin: bool) -> Result<(), HidppError> {
-        self.transport
-            .request_feature(FEAT_RATCHET_WHEEL, 0x10, &[u8::from(freespin)])?;
-        self.info.ratchet_wheel_freespin = Some(freespin);
+    /// Invert the natively reported (HID) wheel direction via `0x2121`.
+    pub fn set_wheel_invert(&mut self, inverted: bool) -> Result<(), HidppError> {
+        if !self.info.wheel_can_invert {
+            return Err(HidppError::UnsupportedFeature(FEAT_HIRES_WHEEL));
+        }
+        self.update_wheel_mode(WHEEL_MODE_INVERT, inverted)
+    }
+
+    /// Read-modify-write of the `0x2121` mode byte: only `flag` changes, every other bit
+    /// (notably `target`, which diverts the wheel away from Windows, and v1 `analytics`)
+    /// is written back exactly as the device reported it. No write without a fresh read.
+    fn update_wheel_mode(&mut self, flag: u8, on: bool) -> Result<(), HidppError> {
+        let current = Self::read_hires_wheel_inner(&self.transport)
+            .ok_or(HidppError::UnsupportedFeature(FEAT_HIRES_WHEEL))?;
+        let next = wheel_mode_with(current, flag, on);
+        if next != current {
+            self.transport
+                .request_feature(FEAT_HIRES_WHEEL, 0x20, &[next])?;
+        }
+        self.info.hires_wheel_mode = Some(next);
         Ok(())
     }
 
@@ -1107,12 +1157,27 @@ impl LogitechMouse {
     }
 }
 
+/// See [`LogitechMouse::backup_key`].
+pub(crate) fn backup_key_for(vid: u16, pid: u16, device_index: u8, name: &str) -> String {
+    opengear_core::backup_device_key(&format!("{vid:04X}_{pid:04X}_{device_index:02X}_{name}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hidpp::HidIo;
     use std::collections::VecDeque;
     use std::sync::Mutex;
+
+    #[test]
+    fn backup_key_separates_mice_and_cannot_escape_the_store() {
+        let a = backup_key_for(0x046D, 0xC547, 1, "G502 X PLUS");
+        let b = backup_key_for(0x046D, 0xC547, 2, "PRO X SUPERLIGHT");
+        assert_ne!(a, b);
+        assert_eq!(a, "046D_C547_01_G502_X_PLUS");
+        let evil = backup_key_for(0x046D, 0xC547, 1, "..\\..\\Windows");
+        assert!(!evil.contains(['.', '\\', '/', ':']), "{evil}");
+    }
 
     struct ScriptedHid {
         writes: Mutex<Vec<Vec<u8>>>,
@@ -1294,7 +1359,7 @@ mod tests {
                 hybrid_tracking: None,
                 button_swap: None,
                 hires_wheel_mode: None,
-                ratchet_wheel_freespin: None,
+                wheel_can_invert: false,
                 pointer_speed_raw: None,
                 led_zones: vec![],
                 smart_shift: None,
@@ -1342,7 +1407,9 @@ mod tests {
             Box::new(ScriptedHid::new(vec![
                 resp(1, 0x1A, &[]),
                 resp(2, 0x1A, &[]),
-                resp(3, 0x2A, &[]),
+                // 0x2121 getWheelMode: target=1 (diverted by someone else), low-res
+                resp(3, 0x1A, &[0x01]),
+                resp(3, 0x2A, &[0x03]),
                 resp(4, 0x1A, &[]),
             ])),
             0xFF,
@@ -1381,11 +1448,120 @@ mod tests {
         let mut mouse = LogitechMouse::from_test_transport(t, vec![]);
         mouse.set_hybrid_tracking(true).unwrap();
         mouse.set_button_swap(true).unwrap();
-        mouse.set_hires_wheel_mode(0x03).unwrap();
+        mouse.set_hires_wheel_resolution(true).unwrap();
         mouse.set_pointer_speed_pct(150).unwrap();
         assert_eq!(mouse.info.hybrid_tracking, Some(true));
         assert_eq!(mouse.info.button_swap, Some(true));
         assert_eq!(mouse.info.hires_wheel_mode, Some(0x03));
         assert_eq!(mouse.info.pointer_speed_raw, Some(384));
+    }
+
+    /// Records every frame written and answers from a script.
+    struct RecordingHid {
+        writes: std::sync::Arc<Mutex<Vec<Vec<u8>>>>,
+        reads: Mutex<VecDeque<Vec<u8>>>,
+    }
+
+    impl HidIo for RecordingHid {
+        fn write(&self, data: &[u8]) -> Result<usize, hidapi::HidError> {
+            self.writes.lock().unwrap().push(data.to_vec());
+            Ok(data.len())
+        }
+        fn read_timeout(
+            &self,
+            buf: &mut [u8],
+            _timeout_ms: i32,
+        ) -> Result<usize, hidapi::HidError> {
+            match self.reads.lock().unwrap().pop_front() {
+                Some(r) => {
+                    let n = r.len().min(buf.len());
+                    buf[..n].copy_from_slice(&r[..n]);
+                    Ok(n)
+                }
+                None => Ok(0),
+            }
+        }
+    }
+
+    fn wheel_mouse(
+        reads: Vec<Vec<u8>>,
+        can_invert: bool,
+    ) -> (LogitechMouse, std::sync::Arc<Mutex<Vec<Vec<u8>>>>) {
+        let writes = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let io = RecordingHid {
+            writes: writes.clone(),
+            reads: Mutex::new(reads.into()),
+        };
+        let mut t = HidppTransport::from_io(Box::new(io), 0xFF, true);
+        t.features = vec![FeatureEntry {
+            index: 5,
+            id: FEAT_HIRES_WHEEL,
+            flags: 0,
+            version: 1,
+            name: "HiResWheel".into(),
+        }];
+        let mut mouse = LogitechMouse::from_test_transport(t, vec![]);
+        mouse.info.wheel_can_invert = can_invert;
+        (mouse, writes)
+    }
+
+    #[test]
+    fn wheel_mode_bits_follow_public_x2121_spec() {
+        assert_eq!(WHEEL_MODE_TARGET_HIDPP, 0x01);
+        assert_eq!(WHEEL_MODE_HIRES, 0x02);
+        assert_eq!(WHEEL_MODE_INVERT, 0x04);
+        // Only resolution / invert can ever be changed; target (bit 0) and analytics
+        // (bit 3) are preserved.
+        assert_eq!(wheel_mode_with(0x09, WHEEL_MODE_INVERT, true), 0x0D);
+        assert_eq!(wheel_mode_with(0x0F, WHEEL_MODE_HIRES, false), 0x0D);
+        assert_eq!(wheel_mode_with(0x00, WHEEL_MODE_TARGET_HIDPP, true), 0x00);
+        assert_eq!(wheel_mode_with(0x01, WHEEL_MODE_TARGET_HIDPP, false), 0x01);
+    }
+
+    #[test]
+    fn wheel_invert_frame_sets_bit2_and_keeps_native_hid_target() {
+        let (mut mouse, writes) = wheel_mouse(
+            vec![
+                // getWheelMode -> hi-res, HID target
+                resp(5, 0x1A, &[0x02]),
+                // setWheelMode echo
+                resp(5, 0x2A, &[0x06]),
+            ],
+            true,
+        );
+        mouse.set_wheel_invert(true).unwrap();
+        let w = writes.lock().unwrap();
+        assert_eq!(w.len(), 2);
+        // getWheelMode request: long report, feature index 5, fn 1 | sw id
+        assert_eq!(&w[0][..4], &[0x11, 0xFF, 0x05, 0x1A]);
+        // setWheelMode: fn 2, mode byte 0x06 = hi-res + invert, target bit 0 stays 0
+        assert_eq!(&w[1][..5], &[0x11, 0xFF, 0x05, 0x2A, 0x06]);
+        assert_eq!(w[1][4] & WHEEL_MODE_TARGET_HIDPP, 0);
+        assert_eq!(mouse.info.hires_wheel_mode, Some(0x06));
+    }
+
+    #[test]
+    fn wheel_resolution_off_preserves_other_bits() {
+        let (mut mouse, writes) =
+            wheel_mouse(vec![resp(5, 0x1A, &[0x0E]), resp(5, 0x2A, &[0x0C])], true);
+        mouse.set_hires_wheel_resolution(false).unwrap();
+        let w = writes.lock().unwrap();
+        assert_eq!(&w[1][..5], &[0x11, 0xFF, 0x05, 0x2A, 0x0C]);
+    }
+
+    #[test]
+    fn wheel_write_is_skipped_without_fresh_read_or_invert_capability() {
+        // getWheelMode answers nothing: no setWheelMode may be sent.
+        let (mut mouse, writes) = wheel_mouse(vec![], true);
+        assert!(mouse.set_hires_wheel_resolution(true).is_err());
+        assert!(writes.lock().unwrap().iter().all(|f| f[3] & 0xF0 != 0x20));
+        // Device without hasInvert: invert is refused before any I/O.
+        let (mut mouse, writes) = wheel_mouse(vec![], false);
+        assert!(mouse.set_wheel_invert(true).is_err());
+        assert!(writes.lock().unwrap().is_empty());
+        // Already in the requested state: no write.
+        let (mut mouse, writes) = wheel_mouse(vec![resp(5, 0x1A, &[0x02])], true);
+        mouse.set_hires_wheel_resolution(true).unwrap();
+        assert_eq!(writes.lock().unwrap().len(), 1);
     }
 }

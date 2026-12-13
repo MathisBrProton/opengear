@@ -238,9 +238,21 @@ pub(crate) const HWP_BACKUPS: opengear_core::BackupStore = opengear_core::Backup
     prefix: "file",
 };
 
-/// Durable Corsair backup folder: `%APPDATA%\OpenGear\backups\corsair`.
-pub fn corsair_backup_dir() -> PathBuf {
-    HWP_BACKUPS.dir()
+/// Backup key of the device behind `t`: FileIds are shared by every Corsair device, so backups
+/// are kept per device (`VID_PID_sub<n>_<serial or path hash>`).
+pub fn corsair_backup_key(t: &BragiTransport) -> String {
+    format!(
+        "{:04X}_{:04X}_sub{}_{}",
+        t.vid,
+        t.pid,
+        t.subdevice_id,
+        crate::device::device_uniq(&t.serial, &t.path)
+    )
+}
+
+/// Durable backup folder of one device: `%APPDATA%\OpenGear\backups\corsair\<key>`.
+pub fn corsair_backup_dir(device_key: &str) -> PathBuf {
+    HWP_BACKUPS.device_dir(device_key)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -256,9 +268,10 @@ fn parse_corsair_backup_name(name: &str) -> Option<(u16, String, u64)> {
     HWP_BACKUPS.parse_name(name)
 }
 
-pub fn list_corsair_backups() -> Vec<CorsairFlashBackup> {
+/// Backups of one device plus legacy (pre per-device) backups, newest first.
+pub fn list_corsair_backups(device_key: &str) -> Vec<CorsairFlashBackup> {
     HWP_BACKUPS
-        .list()
+        .list_for_device(device_key)
         .into_iter()
         .map(|b| CorsairFlashBackup {
             file: b.file,
@@ -270,9 +283,12 @@ pub fn list_corsair_backups() -> Vec<CorsairFlashBackup> {
         .collect()
 }
 
-pub fn corsair_backup_path_for(file_name: &str) -> Option<PathBuf> {
-    HWP_BACKUPS.path_for(file_name)
+pub fn corsair_backup_path_for(device_key: &str, file_name: &str) -> Option<PathBuf> {
+    HWP_BACKUPS.path_for_device(device_key, file_name)
 }
+
+/// Backups kept per `FileId`, the original (oldest) one included.
+const BACKUPS_KEPT_PER_FILE: usize = 20;
 
 pub(crate) fn save_corsair_backup_to(
     dir: &Path,
@@ -280,8 +296,9 @@ pub(crate) fn save_corsair_backup_to(
     tag: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, BragiError> {
+    // The shared store keeps the original (oldest) backup and prunes intermediate ones.
     HWP_BACKUPS
-        .save_to(dir, file_id, tag, bytes, Some(20))
+        .save_to(dir, file_id, tag, bytes, Some(BACKUPS_KEPT_PER_FILE))
         .map_err(|_| BragiError::Protocol(0x04, "Impossible d'écrire la sauvegarde Flash Corsair"))
 }
 
@@ -332,7 +349,8 @@ fn write_bragi_file_verified(
 }
 
 pub fn restore_corsair_backup(t: &mut BragiTransport, file_name: &str) -> Result<u16, BragiError> {
-    let path = corsair_backup_path_for(file_name).ok_or(BragiError::Protocol(
+    let key = corsair_backup_key(t);
+    let path = corsair_backup_path_for(&key, file_name).ok_or(BragiError::Protocol(
         0x01,
         "Sauvegarde Corsair introuvable ou invalide",
     ))?;
@@ -350,7 +368,7 @@ pub fn restore_corsair_backup(t: &mut BragiTransport, file_name: &str) -> Result
     }
     // Backup current flash contents before restoring so verification failures roll back safely.
     let orig = t.read_file(file_id)?;
-    save_corsair_backup_to(&corsair_backup_dir(), file_id, "prerestore", &orig)?;
+    save_corsair_backup_to(&corsair_backup_dir(&key), file_id, "prerestore", &orig)?;
     write_bragi_file_verified(
         t,
         file_id,
@@ -522,7 +540,7 @@ pub fn flash_hwp_profile_lighting(
     ))?;
 
     // 1. Durable timestamped backup BEFORE writing anything (abort flash if backup fails!)
-    let bdir = corsair_backup_dir();
+    let bdir = corsair_backup_dir(&corsair_backup_key(t));
     let orig_l = t.read_file(existing.file_id)?;
     save_corsair_backup_to(&bdir, existing.file_id, "lighting", &orig_l)?;
     let orig_prof = t.read_file(profile.profile_file_id)?;
@@ -615,8 +633,8 @@ mod tests {
 
     #[test]
     fn backup_path_rejects_traversal() {
-        assert!(corsair_backup_path_for("../file6D67_lighting_1.bin").is_none());
-        assert!(corsair_backup_path_for("file6D67_lighting_1.bin").is_none()); // missing in non-existent dir, valid syntax
+        assert!(corsair_backup_path_for("KEY", "../file6D67_lighting_1.bin").is_none());
+        assert!(corsair_backup_path_for("../..", "file6D67_lighting_1.bin").is_none()); // missing in non-existent dir, valid syntax
         assert!(parse_corsair_backup_name("file6D67_lighting_1700000000.bin").is_some());
         assert!(parse_corsair_backup_name("bad_name.bin").is_none());
     }
@@ -646,5 +664,59 @@ mod tests {
         );
         assert!(res.is_err());
         assert_eq!(flash, [9, 8, 7]);
+    }
+
+    #[test]
+    fn backup_key_identifies_the_device() {
+        let t = BragiTransport::from_io(Box::new(NoIo), 0, 65, 65);
+        assert_eq!(corsair_backup_key(&t), "1B1C_1B73_sub0_MOCK");
+        assert!(corsair_backup_dir(&corsair_backup_key(&t)).ends_with("1B1C_1B73_sub0_MOCK"));
+    }
+
+    struct NoIo;
+
+    impl crate::transport::HidIo for NoIo {
+        fn write(&self, data: &[u8]) -> Result<usize, hidapi::HidError> {
+            Ok(data.len())
+        }
+
+        fn read_timeout(
+            &self,
+            _buf: &mut [u8],
+            _timeout_ms: i32,
+        ) -> Result<usize, hidapi::HidError> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn pruning_never_deletes_the_original_backup() {
+        let dir =
+            std::env::temp_dir().join(format!("opengear_hwp_prune_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let original = save_corsair_backup_to(&dir, 0x6D67, "lighting", &[0xAA]).unwrap();
+        let mut newest = original.clone();
+        for i in 0..(BACKUPS_KEPT_PER_FILE + 10) {
+            newest = save_corsair_backup_to(&dir, 0x6D67, "lighting", &[i as u8]).unwrap();
+        }
+        // Another FileId is counted separately and left alone.
+        let other = save_corsair_backup_to(&dir, 0x6D68, "profile", &[1]).unwrap();
+
+        let count_for = |id: u16| {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    parse_corsair_backup_name(&e.file_name().to_string_lossy())
+                        .is_some_and(|(fid, _, _)| fid == id)
+                })
+                .count()
+        };
+        assert_eq!(count_for(0x6D67), BACKUPS_KEPT_PER_FILE);
+        assert!(original.exists(), "la sauvegarde d'origine doit survivre");
+        assert_eq!(std::fs::read(&original).unwrap(), [0xAA]);
+        assert!(newest.exists());
+        assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

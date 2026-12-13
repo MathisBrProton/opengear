@@ -1,6 +1,8 @@
 use crate::proto::*;
 use hidapi::{HidApi, HidDevice};
+use std::collections::HashMap;
 use std::ffi::CString;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tracing::{debug, trace, warn};
 
@@ -43,6 +45,25 @@ pub(crate) fn match_reply(rx: &[u8], expected_magic: u8, expected_cmd: u8) -> Op
         return Some(&rx[1..]);
     }
     None
+}
+
+/// One lock per HID interface path, shared by every [`BragiTransport`] of the process that talks
+/// to it. Windows delivers each input report to every open handle and Bragi replies only carry
+/// the command byte, so two handles on one device (a hub's lighting device and its cooling
+/// device) must never have a request in flight at the same time.
+fn bus_lock_for(path: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+    let mut map = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, w| w.strong_count() > 0);
+    if let Some(lock) = map.get(path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(path.to_string(), Arc::downgrade(&lock));
+    lock
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +150,8 @@ pub struct BragiTransport {
     in_report_len: usize,
     tx_buf: Vec<u8>,
     rx_buf: Vec<u8>,
+    /// Serialises request/reply pairs with the other transports open on the same interface.
+    bus: Arc<Mutex<()>>,
 }
 
 impl BragiTransport {
@@ -153,7 +176,14 @@ impl BragiTransport {
             in_report_len: in_len,
             tx_buf: vec![0u8; out_len],
             rx_buf: vec![0u8; in_len],
+            bus: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Test transport sharing the bus lock of `other` (two handles on one device).
+    #[cfg(test)]
+    pub(crate) fn share_bus_with(&mut self, other: &Self) {
+        self.bus = Arc::clone(&other.bus);
     }
 
     pub fn out_report_len(&self) -> usize {
@@ -245,6 +275,7 @@ impl BragiTransport {
             in_report_len,
             tx_buf: vec![0u8; out_report_len],
             rx_buf: vec![0u8; in_report_len],
+            bus: bus_lock_for(&cand.path),
         };
         transport.drain_input();
         Ok(transport)
@@ -316,6 +347,7 @@ impl BragiTransport {
                     self.in_report_len = fresh.in_report_len;
                     self.tx_buf = fresh.tx_buf;
                     self.rx_buf = fresh.rx_buf;
+                    self.bus = fresh.bus;
                     debug!(
                         "Corsair {:04X}:{:04X} réouvert après ré-énumération USB",
                         self.vid, self.pid
@@ -343,6 +375,8 @@ impl BragiTransport {
     }
 
     fn exchange_once(&mut self, payload: &[u8]) -> Result<Vec<u8>, BragiError> {
+        let bus = Arc::clone(&self.bus);
+        let _in_flight = bus.lock().unwrap_or_else(|e| e.into_inner());
         let copy_n = payload.len().min(self.payload_len());
         self.tx_buf.fill(0);
         self.tx_buf[0] = 0x00;
@@ -394,6 +428,11 @@ impl BragiTransport {
     }
 
     fn write_chunk_once(&mut self, payload: &[u8], wait_reply: bool) -> Result<(), BragiError> {
+        let bus = Arc::clone(&self.bus);
+        let _in_flight = bus.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the bus lock, like `exchange_once`: a stale reply left by another handle on this
+        // interface (Windows broadcasts input reports) must not be taken for this write's ack.
+        self.drain_pending();
         let copy_n = payload.len().min(self.payload_len());
         self.tx_buf.fill(0);
         self.tx_buf[0] = 0x00;
@@ -653,7 +692,11 @@ impl BragiTransport {
     }
 
     pub fn read_file(&mut self, file_id: u16) -> Result<Vec<u8>, BragiError> {
-        let handle = 0x00u8;
+        self.read_file_via(0x00, file_id)
+    }
+
+    /// Read a whole Bragi file through buffer `handle` (closed again afterwards).
+    pub fn read_file_via(&mut self, handle: u8, file_id: u16) -> Result<Vec<u8>, BragiError> {
         let _ = self.close_handle(handle);
         let code = self.open_handle(handle, file_id)?;
         if code != ERR_OK {
@@ -695,7 +738,16 @@ impl BragiTransport {
 
     /// Write raw bytes to an existing Bragi flash file by `FileId` with full ACK verification.
     pub fn write_file(&mut self, file_id: u16, data: &[u8]) -> Result<(), BragiError> {
-        let handle = 0x00u8;
+        self.write_file_via(0x00, file_id, data)
+    }
+
+    /// Write a whole Bragi file through buffer `handle` with full ACK verification.
+    pub fn write_file_via(
+        &mut self,
+        handle: u8,
+        file_id: u16,
+        data: &[u8],
+    ) -> Result<(), BragiError> {
         let _ = self.close_handle(handle);
         let code = self.open_handle(handle, file_id)?;
         if code != ERR_OK {
@@ -777,6 +829,128 @@ mod tests {
         let mut t = BragiTransport::from_io(Box::new(io), 0, 16, 16);
         let err = t.write_handle_data_reliable(0, &[0xAA; 30]).unwrap_err();
         assert!(matches!(err, BragiError::Protocol(ERR_INVALID_VALUE, _)));
+    }
+
+    /// Two handles on one device: like Windows, every reply is delivered to both handles.
+    struct BroadcastIo {
+        me: usize,
+        queues: Arc<Mutex<[VecDeque<Vec<u8>>; 2]>>,
+    }
+
+    impl HidIo for BroadcastIo {
+        fn write(&self, data: &[u8]) -> Result<usize, hidapi::HidError> {
+            // Reply to CMD_GET with the requested property id as value.
+            let reply = vec![0x00, data[1], data[2], ERR_OK, data[3], 0, 0, 0];
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            for q in self.queues.lock().unwrap().iter_mut() {
+                q.push_back(reply.clone());
+            }
+            Ok(data.len())
+        }
+
+        fn read_timeout(&self, buf: &mut [u8], timeout_ms: i32) -> Result<usize, hidapi::HidError> {
+            let pkt = self.queues.lock().unwrap()[self.me].pop_front();
+            match pkt {
+                Some(p) => {
+                    let n = p.len().min(buf.len());
+                    buf[..n].copy_from_slice(&p[..n]);
+                    Ok(n)
+                }
+                None => {
+                    if timeout_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Ok(0)
+                }
+            }
+        }
+    }
+
+    /// Input reports already queued before a write and readable without waiting (like a reply
+    /// broadcast to this handle for another handle's command); each write is then acked OK.
+    struct StaleReplyIo {
+        pending: Mutex<VecDeque<Vec<u8>>>,
+    }
+
+    impl HidIo for StaleReplyIo {
+        fn write(&self, data: &[u8]) -> Result<usize, hidapi::HidError> {
+            self.pending
+                .lock()
+                .unwrap()
+                .push_back(vec![data[1], data[2], ERR_OK]);
+            Ok(data.len())
+        }
+
+        fn read_timeout(
+            &self,
+            buf: &mut [u8],
+            _timeout_ms: i32,
+        ) -> Result<usize, hidapi::HidError> {
+            let Some(pkt) = self.pending.lock().unwrap().pop_front() else {
+                return Ok(0);
+            };
+            buf[..pkt.len()].copy_from_slice(&pkt);
+            Ok(pkt.len())
+        }
+    }
+
+    #[test]
+    fn chunk_write_ignores_a_stale_reply_queued_before_it() {
+        let io = StaleReplyIo {
+            pending: Mutex::new(VecDeque::from([vec![
+                0x08,
+                CMD_WRITE_DATA,
+                ERR_FAILED_OR_OPEN,
+            ]])),
+        };
+        let mut t = BragiTransport::from_io(Box::new(io), 0, 65, 65);
+        t.write_chunk(&[0x08, CMD_WRITE_DATA, 0x00], true)
+            .expect("the stale error reply is drained; the write's own ack is OK");
+    }
+
+    #[test]
+    fn bus_lock_is_shared_per_interface_path() {
+        let a = bus_lock_for("\\\\?\\hid#test_a");
+        let a2 = bus_lock_for("\\\\?\\hid#test_a");
+        let b = bus_lock_for("\\\\?\\hid#test_b");
+        assert!(Arc::ptr_eq(&a, &a2));
+        assert!(!Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn two_handles_on_one_device_never_steal_each_other_replies() {
+        let queues = Arc::new(Mutex::new([VecDeque::new(), VecDeque::new()]));
+        let mut t0 = BragiTransport::from_io(
+            Box::new(BroadcastIo {
+                me: 0,
+                queues: queues.clone(),
+            }),
+            0,
+            65,
+            65,
+        );
+        let mut t1 = BragiTransport::from_io(
+            Box::new(BroadcastIo {
+                me: 1,
+                queues: queues.clone(),
+            }),
+            0,
+            65,
+            65,
+        );
+        t1.share_bus_with(&t0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..40 {
+                    assert_eq!(t0.get_property(PROP_VID).unwrap(), PROP_VID as u32);
+                }
+            });
+            s.spawn(|| {
+                for _ in 0..40 {
+                    assert_eq!(t1.get_property(PROP_PID).unwrap(), PROP_PID as u32);
+                }
+            });
+        });
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Protocole Logitech G (HID++ 2.0, récepteurs Lightspeed & Centurion)
 
-> **Note salle blanche** : Fiche technique factuelle établie par rétro-ingénierie de l'architecture matérielle HID++/Centurion (sans reprise de code ni de binaire propriétaire tiers). Tout paramètre non vérifié sur matériel réel est signalé explicitement (**incertain**).
+> **Note salle blanche** : Fiche technique factuelle (sans reprise de code ni de binaire propriétaire tiers). Tout paramètre non vérifié sur matériel réel est signalé explicitement (**incertain**). L'origine de chaque fait (spec publique Logitech, analyse de binaire G HUB, projets tiers) est détaillée dans la section [Provenance de logitech_ghub.md](logitech_ghub.md#provenance). Specs publiques Logitech utilisées : dossier « HID++ 2.0 » publié par Logitech (https://drive.google.com/drive/folders/0BxbRzx7vEV7eWmgwazJ3NUFfQ28) et son miroir partiel https://lekensteyn.nl/files/logitech/.
 
 ---
 
@@ -77,14 +77,16 @@ Les courbes de décharge et bilans de puissance (`Wh` / `mAh` vs courant MCU + c
 |---|---|---|---|
 | `0x2110` | SmartShift | `fn 0` lire, `fn 1` écrire | `[wheel_mode (1=FreeSpin, 2=Ratchet), auto_disengage (1..=100, 0xFF=off)]` |
 | `0x2111` | SmartShift Tunable Torque | `fn 0` caps, `fn 1` lire, `fn 2` écrire | Caps: `[flags (bit0=tunable), def_disengage, def_torque, max_force]`. Get/Set: `[wheel_mode, auto_disengage, torque]` |
-| `0x2130` | Ratchet Wheel | `fn 0` lire, `fn 1` écrire | `[divert_flag (0/1)]` |
+| `0x2121` | HiRes Wheel | `fn 0` getWheelCapability, `fn 1` getWheelMode, `fn 2` setWheelMode, `fn 3` getRatchetSwitchState | Caps : octet 0 multiplicateur, octet 1 `bit 2 = hasInvert`, `bit 3 = hasSwitch`, `bit 4 = hasAnalyticsData` (v1). Mode (1 octet) : **`bit 0 = target`** (1 = molette détournée en notifications HID++, elle ne défile plus sous Windows), `bit 1 = résolution haute`, `bit 2 = inversion` (rapports HID natifs seulement), `bit 3 = analytics` (v1). Écriture OpenGear : lecture `fn 1` puis réécriture avec seul le bit résolution ou inversion modifié. Source : spec publique Logitech `x2121_hires_wheel` v0/v1. |
+| `0x2130` | Ratchet Wheel (molette standard, basse résolution) | `fn 0` GetWheelMode, `fn 1` SetWheelMode | `[bit 0 = divert]` : 0 = rapports HID, 1 = notifications HID++ (la molette ne défile plus sous Windows). **Ce n'est pas** une bascule cranté / roue libre (celle-ci est `0x2110` SmartShift). OpenGear n'utilise pas cette feature. Source : spec publique `x2130_ratchetwheel`. |
 | `0x2201` | Adjustable DPI | `fn 0..fn 3` | Sensor 0, BE16 DPI min/max/actif |
 | `0x2202` | Extended Adjustable DPI | `fn 0` count, `fn 1` caps, `fn 2` plages, `fn 4` LOD list, `fn 5` lire, `fn 6` écrire | `flags bit0` = X/Y indépendant, `flags bit1` = LOD (`0=Low, 1=Med, 2=High`). Set `fn 6`: `[idx, x_hi, x_lo, (y_hi, y_lo)?, (lod)?]` |
-| `0x2205` | Angle Snapping | `fn 0` lire, `fn 1` écrire | `[0/1]` |
+| `0x2205` | Pointer Motion Scaling | `fn 0` lire, `fn 1` écrire | BE16 virgule fixe 8.8 (`0x0100` = ×1, plage recommandée `0x0010..=0x1000`). Source : spec publique `x2205_pointermotionscaling`. |
+| `0x2230` | Angle Snapping | `fn 0` lire, `fn 1` écrire | `[0/1]` (**incertain** : pas de spec publique trouvée) |
 | `0x2240` | Surface Tuning | `fn 0` lire état (9 octets), `fn 1` appliquer | Calibration surface capteur (**incertain** sur détail des modes surface avancés) |
 | `0x8060` | Report Rate | `fn 0` caps (ms bitmask), `fn 1` lire, `fn 2` écrire | Intervalle en ms (`8=125 Hz, 4=250 Hz, 2=500 Hz, 1=1000 Hz`) |
 | `0x8061` | Extended Report Rate | `fn 0` caps, `fn 1` list BE16, `fn 2` lire, `fn 3` écrire | Index `0..6` → `125, 250, 500, 1000, 2000, 4000, 8000 Hz` |
-| `0x8100` | Onboard Profiles | `fn 0..fn C` | Mémoire embarquée flash/ROM (profils DPI/boutons/RGB, CRC-16 CCITT) |
+| `0x8100` | Onboard Profiles | `fn 0..fn C` | Mémoire embarquée flash/ROM (profils DPI/boutons/RGB, CRC-16 CCITT). Bytecode des macros : [logitech_onboard_macros.md](logitech_onboard_macros.md) (**incertain**). |
 
 ---
 
@@ -98,9 +100,15 @@ Les courbes de décharge et bilans de puissance (`Wh` / `mAh` vs courant MCU + c
 | `0x4522` | Disable Keys By Usage | `fn 0` max count, `fn 1` désactiver `[usages...]`, `fn 2` réactiver, `fn 3` reset | Usages HID (ex. `0xE3` Win Gauche, `0xE7` Win Droite, `0x65` Menu). |
 | `0x4523` | Disable Controls | `fn 0..fn 4` | Désactivation étendue par identifiants de contrôles |
 | `0x8010` | G-Key | `fn 0` count, `fn 1` layout BE16, `fn 2` software control `[divert]` | Touches programmables G1..G9 |
-| `0x1982` | Backlight | `fn 0` info, `fn 1` lire état, `fn 2/3` modifier | Rétroéclairage monochrome / niveau / extinction d'inactivité |
-| `0x1983` | Keyboard Backlight | `fn 0..fn 3` | Rétroéclairage clavier (niveau, minuterie d'inactivité en s/min) |
+| `0x1982` | Backlight | `fn 0` getBacklightConfig, `fn 1` setBacklightConfig (**persistant, NVM**), `fn 2` getBacklightInfo, `fn 3` setBacklightEffect (RAM) | Voir § 4.1. Source : spec publique Logitech `x1982_backlight` v2 et v3. |
+| `0x1983` | Keyboard Backlight | `fn 0` lire, `fn 1` écrire `[enabled, 0, level 0..7]` | **incertain** : aucune spec publique ; disposition reprise des notes G HUB (voir [logitech_ghub.md](logitech_ghub.md#provenance)). |
 | `0x1990` | Illumination Light | Get/Set illumination & luminosité | Éclairage fonctionnel / webcam |
+
+### 4.1 Backlight `0x1982` (spec publique v2/v3)
+
+- **getBacklightConfig** (`fn 0`) : octet 0 `bit 0 = bcklEn` ; octet 1 options (`bit 0` wow, `bit 1` crown, `bit 2` pwrSave, `bits 3..4` bcklMode en v3 : `1` automatique, `2` manuel temporaire, `3` manuel permanent) ; octet 2 options supportées (`bit 0` wow_s, `bit 1` crown_s, `bit 2` pwrSave_s, `bit 3` autoMode_s, `bit 4` tempManualMode_s, `bit 5` permManualMode_s) ; octets 3..4 liste d'effets. v3 ajoute octet 5 niveau courant (`0..=7`) et trois durées 16 bits **petit-boutistes** (octets 6..11, unité 5 s, plage `0x0001..=0x05A0`).
+- **setBacklightConfig** (`fn 1`, écrit en NVM) : `[configuration, options, effet (v2+, 0xFF = inchangé), niveau (v3), durées (v3)]`. Le logiciel ne peut pas choisir le mode manuel temporaire (`2`) ; durée hors plage → `INVALID_ARGUMENT`.
+- OpenGear relit toujours la configuration avant d'écrire, ne change que `bcklEn` (et, en v3 avec mode manuel permanent supporté, le mode `3` + le niveau), recopie le reste et refuse d'écrire si la lecture est incomplète ou invalide.
 
 ---
 
@@ -126,17 +134,17 @@ Les courbes de décharge et bilans de puissance (`Wh` / `mAh` vs courant MCU + c
 
 | Feature ID | Nom | Fonctions / Format | Notes |
 |---|---|---|---|
-| `0x8300` | Sidetone | `fn 0` lire `[pct]`, `fn 1` écrire `[pct]` (`0..100`), `fn 2` getMute, `fn 3` setMute | Retour microphone matériel |
+| `0x8300` | Sidetone | `fn 0` lire `[pct]`, `fn 1` écrire `[pct]` (`0..100`), `fn 2` getMute, `fn 3` setMute | Retour microphone matériel. G PRO X `046D:0AAA` sans `0x8300` : rapport brut, voir [logitech_gpro_sidetone.md](logitech_gpro_sidetone.md) (**incertain**). |
 | `0x8305` | Bass Tone / Acoustics | `fn 0` lire `[level]`, `fn 1` écrire `[level]` | Renforcement des basses matériel quand présent |
-| `0x8310` | Equalizer | `fn 0` info (`[count, db_range, ..., min_i8, max_i8]`), `fn 1` freqs, `fn 2` lire `[i8...]`, `fn 3` écrire `[save, i8...]` | 10 bandes standard `[32, 64, 125, 250, 500, 1K, 2K, 4K, 8K, 16K]` ou 5 bandes PRO `[80, 240, 750, 2200, 6600]` |
+| `0x8310` | Equalizer | `fn 0` getEqInfo `[bandCount, dbRange, capabilities, dbMin_i8, dbMax_i8]` (min/max à 0 → `±dbRange`), `fn 1` getFrequencies(`index`) → `[index, freq BE16 ×7 max]`, `fn 2` getFrequencyGains(`location` : 0 = EEPROM, 1 = RAM), `fn 3` setFrequencyGains(`persistence` : 0 = RAM, 1 = RAM + EEPROM, 2 = EEPROM seule, gains i8…) — OpenGear envoie `1`, `fn 4/5` réduction de bruit micro | Source : spec publique `x8310_audioeq` v2. Fréquences lues sur l'appareil (ex. 10 bandes `[32 … 16K]`). |
 | `0x0108` | Centurion AutoSleep | `fn 0` lire, `fn 1` écrire `[minutes_0, ...]`, `fn 2` état | Minuterie de veille sans fil |
 | `0x0600` | Centurion RGB Effects | `fn 0..8` | Effets et contrôle SW/NV |
 | `0x0601` | Centurion Mic Mute | `fn 0/3` lire, `fn 1` écrire bit0 | Souris/casque mute micro matériel |
 | `0x0604` | Centurion Sidetone | `fn 0` lire, `fn 1` écrire (`[0xFF, level]` v2+, `[level]` v1) | Retour micro Centurion |
-| `0x0605` | Centurion ANC | `fn 0` info, `fn 1` mode, `fn 2` écrire mode | Réduction de bruit active / transparence |
+| `0x0605` | Centurion ANC | **incertain** (aucune spec publique) : OpenGear lit `fn 0` (`0=Off, 1=ANC, 2=Transparence`) et écrit `fn 1` `[mode]`, puis relit `fn 0` ; sans confirmation, le réglage est signalé non appliqué. `fn 2` n'est jamais utilisé. | Réduction de bruit active / transparence. L'ID n'est utilisé que si l'appareil l'annonce dans sa table de features (racine `0x0000` / `0x0001`) ; sinon le réglage est masqué. Une version antérieure de cette fiche donnait `fn 0` info / `fn 1` lire / `fn 2` écrire : non confirmé. |
 | `0x060B` | Centurion Headset Tones | `fn 0..5` | Invite vocale / bips système |
 | `0x0611` | Centurion Mic Gain | `fn 0` info, `fn 1` lire, `fn 2` écrire `[gain]` | Gain entrée micro matériel |
 | `0x0618` | Centurion Battery Saver | `fn 0` lire, `fn 1` écrire `[enabled]` | Mode éco batterie |
-| `0x0636` | Centurion Onboard EQ | `fn 0` info (`num_bands`, `[freq_be16, min, max]` par bande), `fn 1` lire `[slot]`, `fn 2` écrire `[slot, ...]` | 10 bandes `[48, 64, 125, 250, 500, 1K, 2K, 4K, 8K, 16K]` ou 5 bandes `[125, 250, 1K, 4K, 8K]` |
+| `0x0636` | Centurion Onboard EQ | `fn 0` info (`num_bands`, puis `[freq_be16, min_i8, max_i8]` par bande), `fn 1` lire `[slot]` → `[slot, gains i8…]`, `fn 2` écrire `[slot, gains i8…]` | **incertain** (aucune spec publique ; un rapport long de 16 octets ne contient que 3 descripteurs de bande, la pagination éventuelle est inconnue). OpenGear lit fréquences et bornes sur l'appareil (bornes = intersection des bornes de bande) ; si la table est incomplète ou invalide, repli sur les constantes historiques : 5 bandes `[80, 240, 750, 2200, 6600]` / 10 bandes `[32 … 16K]`, ±12 dB. |
 
 > Les filtres logiciels Windows (**Blue VO!CE 1/2** et **DTS Headphone:X 2.0**) reposent sur des APO COM attachés au pilote audio Windows et sont documentés séparément dans [logitech-windows-apo.md](../a-faire/logitech-windows-apo.md).

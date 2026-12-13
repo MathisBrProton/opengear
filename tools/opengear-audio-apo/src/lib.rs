@@ -15,11 +15,15 @@
 #[path = "../../../crates/opengear-platform/src/voice_dsp.rs"]
 mod voice_dsp;
 
+mod dsp;
+
+use dsp::VoiceDspChain;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering, fence};
-use voice_dsp::{
-    HEARTBEAT_WORD, MAX_CHANNELS, PARAMS_WORDS, SEQ_WORD, VoiceDspChain, VoiceDspParams,
-};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use voice_dsp::{HEARTBEAT_WORD, MAX_CHANNELS, PARAMS_WORDS, SEQ_WORD, VoiceDspParams};
 
 /// `Global\OpenGearVoiceApoState`, NUL-terminated UTF-16: opening it is retried from the
 /// real-time thread, which must not allocate.
@@ -49,6 +53,65 @@ const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
 const CLASS_E_NOAGGREGATION: HRESULT = 0x8004_0110u32 as i32;
 const APOERR_FORMAT_NOT_SUPPORTED: HRESULT = 0x887D_000Au32 as i32;
 const BUFFER_VALID: u32 = 1;
+const BUFFER_SILENT: u32 = 2;
+
+/// Sets flush-to-zero (MXCSR bit 15) and denormals-are-zero (bit 6) for one `APOProcess` call and
+/// restores the caller's MXCSR on drop: the audiodg thread's FP state is not ours to keep.
+/// `_mm_getcsr`/`_mm_setcsr` are deprecated, hence `stmxcsr`/`ldmxcsr`. Only results that would
+/// be subnormal change (flushed to 0), which is the intent for audio.
+#[cfg(target_arch = "x86_64")]
+struct DenormalGuard {
+    saved: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+const MXCSR_FTZ_DAZ: u32 = (1 << 15) | (1 << 6);
+
+#[cfg(target_arch = "x86_64")]
+impl DenormalGuard {
+    #[inline]
+    fn new() -> Self {
+        let saved = read_mxcsr();
+        write_mxcsr(saved | MXCSR_FTZ_DAZ);
+        Self { saved }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for DenormalGuard {
+    #[inline]
+    fn drop(&mut self) {
+        write_mxcsr(self.saved);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn read_mxcsr() -> u32 {
+    let mut csr = 0u32;
+    // SAFETY: `stmxcsr` stores the 32-bit MXCSR into `csr`, nothing else.
+    unsafe {
+        std::arch::asm!(
+            "stmxcsr dword ptr [{}]",
+            in(reg) &mut csr,
+            options(nostack, preserves_flags)
+        );
+    }
+    csr
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn write_mxcsr(csr: u32) {
+    // SAFETY: loads a value read from MXCSR, at most with FTZ/DAZ added (no reserved bits).
+    unsafe {
+        std::arch::asm!(
+            "ldmxcsr dword ptr [{}]",
+            in(reg) &csr,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -319,17 +382,132 @@ struct OpenGearApo {
     p_outer: *mut c_void,
     ref_count: AtomicU32,
     channels: u32,
-    sample_rate: f32,
     dsp: VoiceDspChain,
     last_seq: u32,
-    shm_handle: *mut c_void,
-    shm_view: *mut u8,
-    shm_writable: bool,
-    poll_counter: u32,
+    /// Shared-memory mapping, also owned by the retry thread while one runs.
+    shm: Arc<ShmState>,
+    /// Background opener, alive between `LockForProcess` and `UnlockForProcess`/`Release` while
+    /// the mapping is still missing (OpenGear.exe not started yet).
+    shm_retry: Option<JoinHandle<()>>,
+}
+
+/// `Global\OpenGearVoiceApoState` mapping. It is opened only from non-RT threads
+/// (`CreateInstance`, `Initialize`, `LockForProcess`, retry thread) and published once through
+/// `view`; the RT path only does an Acquire load of it. Unmapped in `Drop`, after the retry
+/// thread has been joined, when no `APOProcess` call can still run.
+struct ShmState {
+    name: &'static [u16],
+    retry_period: Duration,
+    view: AtomicPtr<u8>,
+    handle: AtomicPtr<c_void>,
+    /// Stored before `view` is published (Release), read after it is loaded (Acquire).
+    writable: AtomicBool,
+    stop: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl ShmState {
+    fn new(name: &'static [u16], retry_period: Duration) -> Self {
+        Self {
+            name,
+            retry_period,
+            view: AtomicPtr::new(std::ptr::null_mut()),
+            handle: AtomicPtr::new(std::ptr::null_mut()),
+            writable: AtomicBool::new(false),
+            stop: Mutex::new(false),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// RT-safe: one atomic load. Null until the mapping is published.
+    #[inline]
+    fn view(&self) -> *mut u8 {
+        self.view.load(Ordering::Acquire)
+    }
+
+    /// Non-RT only (syscalls). Opens and publishes the mapping if it is still missing; returns
+    /// whether a mapping is published. Publication is a single compare-exchange, so a concurrent
+    /// opener can never replace a view the RT path may already use.
+    fn try_open(&self) -> bool {
+        if !self.view().is_null() {
+            return true;
+        }
+        let mut writable = true;
+        let mut h =
+            unsafe { OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, 0, self.name.as_ptr()) };
+        if h.is_null() {
+            writable = false;
+            h = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, self.name.as_ptr()) };
+        }
+        if h.is_null() {
+            return false;
+        }
+        let access = if writable {
+            FILE_MAP_READ | FILE_MAP_WRITE
+        } else {
+            FILE_MAP_READ
+        };
+        let view = unsafe { MapViewOfFile(h, access, 0, 0, std::mem::size_of::<VoiceDspParams>()) }
+            as *mut u8;
+        if view.is_null() {
+            unsafe { CloseHandle(h) };
+            return false;
+        }
+        let published = self.view.compare_exchange(
+            std::ptr::null_mut(),
+            view,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+        if published.is_ok() {
+            // Only the winner records its handle and access. `writable` goes true after the view
+            // is visible: the RT path may skip one heartbeat, but never writes to a read-only view.
+            self.handle.store(h, Ordering::Relaxed);
+            self.writable.store(writable, Ordering::Release);
+        } else {
+            // Lost a race against another opener: keep theirs (same mapping object), drop ours.
+            unsafe {
+                UnmapViewOfFile(view as *const c_void);
+                CloseHandle(h);
+            }
+        }
+        true
+    }
+
+    /// Unmaps the view. Only once the retry thread is joined and no RT call can run (`Drop`).
+    fn close(&self) {
+        let view = self.view.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !view.is_null() {
+            unsafe { UnmapViewOfFile(view as *const c_void) };
+        }
+        let h = self.handle.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !h.is_null() {
+            unsafe { CloseHandle(h) };
+        }
+    }
+
+    /// Retry thread body: one attempt per period until published or stopped.
+    fn retry_loop(&self) {
+        let mut stop = self.stop.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*stop {
+            stop = self
+                .wake
+                .wait_timeout(stop, self.retry_period)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            if *stop || self.try_open() {
+                return;
+            }
+        }
+    }
 }
 
 impl OpenGearApo {
     fn new(p_outer: *mut c_void) -> *mut Self {
+        Self::with_shm(p_outer, &SHM_NAME, Duration::from_secs(1))
+    }
+
+    fn with_shm(p_outer: *mut c_void, name: &'static [u16], retry_period: Duration) -> *mut Self {
         DLL_LOCK_COUNT.fetch_add(1, Ordering::AcqRel);
         let mut apo = Box::new(Self {
             vtbl_apo: &APO_VTBL,
@@ -340,56 +518,52 @@ impl OpenGearApo {
             p_outer,
             ref_count: AtomicU32::new(1),
             channels: 1,
-            sample_rate: 48_000.0,
-            dsp: VoiceDspChain::new(48_000.0),
+            dsp: VoiceDspChain::new(48_000.0, 1),
             last_seq: u32::MAX,
-            shm_handle: std::ptr::null_mut(),
-            shm_view: std::ptr::null_mut(),
-            shm_writable: false,
-            poll_counter: 0,
+            shm: Arc::new(ShmState::new(name, retry_period)),
+            shm_retry: None,
         });
-        apo.try_open_shm();
+        apo.shm.try_open();
         apo.load_initial_file();
         Box::into_raw(apo)
     }
 
-    fn try_open_shm(&mut self) {
-        if !self.shm_view.is_null() {
+    /// `LockForProcess` (non-RT): one synchronous attempt, then a background retry while the
+    /// mapping is missing, so an OpenGear.exe started after the stream is still picked up.
+    fn start_shm_retry(&mut self) {
+        self.stop_shm_retry();
+        if self.shm.try_open() {
             return;
         }
-        let name = SHM_NAME;
-        let mut writable = true;
-        let mut h = unsafe { OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, 0, name.as_ptr()) };
-        if h.is_null() {
-            writable = false;
-            h = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
-        }
-        if h.is_null() {
-            return;
-        }
-        let access = if writable {
-            FILE_MAP_READ | FILE_MAP_WRITE
-        } else {
-            FILE_MAP_READ
-        };
-        let view = unsafe { MapViewOfFile(h, access, 0, 0, std::mem::size_of::<VoiceDspParams>()) };
-        if view.is_null() {
-            unsafe {
-                CloseHandle(h);
-            }
-            return;
-        }
-        self.shm_handle = h;
-        self.shm_view = view as *mut u8;
-        self.shm_writable = writable;
+        *self.shm.stop.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        let shm = Arc::clone(&self.shm);
+        // A failed spawn only loses the late pick-up; the next LockForProcess tries again.
+        self.shm_retry = std::thread::Builder::new()
+            .name("OpenGear APO shm".into())
+            .spawn(move || shm.retry_loop())
+            .ok();
     }
 
+    /// `UnlockForProcess`/`Drop` (non-RT): wakes and joins the retry thread. The wait is at most
+    /// one open attempt; the RT thread never calls this.
+    fn stop_shm_retry(&mut self) {
+        if let Some(thread) = self.shm_retry.take() {
+            *self.shm.stop.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            self.shm.wake.notify_all();
+            let _ = thread.join();
+        }
+    }
+
+    /// Once per `APOProcess` call (valid, silent or invalid buffer): `OpenGear.exe` reads two
+    /// samples of this word to tell whether audiodg is running us. Atomic RMW because several APO
+    /// instances (one per stream) may share the block; it never goes back to 0 ("never ran").
     #[inline]
     fn bump_heartbeat(&mut self) {
-        if self.shm_writable && !self.shm_view.is_null() {
-            let ptr = unsafe { (self.shm_view as *const AtomicU32).add(HEARTBEAT_WORD) };
-            unsafe {
-                (*ptr).fetch_add(1, Ordering::Relaxed);
+        let view = self.shm.view();
+        if !view.is_null() && self.shm.writable.load(Ordering::Relaxed) {
+            let word = unsafe { &*(view as *const AtomicU32).add(HEARTBEAT_WORD) };
+            if word.fetch_add(1, Ordering::Relaxed) == u32::MAX {
+                word.fetch_add(1, Ordering::Relaxed); // wrapped to 0: skip it
             }
         }
     }
@@ -407,18 +581,14 @@ impl OpenGearApo {
         }
     }
 
-    /// Lock-free refresh from shared memory (zero heap allocations on RT thread).
+    /// Lock-free refresh from shared memory: an atomic load, no syscall, no allocation.
     #[inline]
     fn poll_shared_params(&mut self) {
-        if self.shm_view.is_null() {
-            // Retry opening shared memory roughly once per second (~100 buffers of 10 ms)
-            self.poll_counter = self.poll_counter.wrapping_add(1);
-            if self.poll_counter.is_multiple_of(100) {
-                self.try_open_shm();
-            }
+        let view = self.shm.view();
+        if view.is_null() {
             return;
         }
-        if let Some((seq, p)) = unsafe { read_published_params(self.shm_view, self.last_seq) } {
+        if let Some((seq, p)) = unsafe { read_published_params(view, self.last_seq) } {
             self.last_seq = seq;
             self.dsp.update_params(p);
         }
@@ -451,17 +621,10 @@ unsafe fn read_published_params(view: *const u8, last_seq: u32) -> Option<(u32, 
 
 impl Drop for OpenGearApo {
     fn drop(&mut self) {
-        if !self.shm_view.is_null() {
-            unsafe {
-                UnmapViewOfFile(self.shm_view as *const c_void);
-            }
-        }
-        if !self.shm_handle.is_null() {
-            unsafe {
-                CloseHandle(self.shm_handle);
-            }
-        }
-        DLL_LOCK_COUNT.fetch_sub(1, Ordering::AcqRel);
+        // Final release: no APOProcess can run any more. Join first, then unmap.
+        self.stop_shm_retry();
+        self.shm.close();
+        // DLL_LOCK_COUNT is released by `nd_release_impl`, after the fields are dropped too.
     }
 }
 
@@ -519,6 +682,9 @@ unsafe fn nd_release_impl(obj: *mut OpenGearApo) -> u32 {
         unsafe {
             drop(Box::from_raw(obj));
         }
+        // Only now is no code of this DLL running for the object (Drop body, then every field's
+        // destructor: Arc<ShmState>, boxed RNNoise states): the DLL may be unloaded.
+        DLL_LOCK_COUNT.fetch_sub(1, Ordering::AcqRel);
         0
     } else {
         prev - 1
@@ -573,12 +739,15 @@ unsafe extern "system" fn apo_reset(this: *mut c_void) -> HRESULT {
     }
     S_OK
 }
-unsafe extern "system" fn apo_get_latency(_this: *mut c_void, p_time: *mut i64) -> HRESULT {
+/// Added delay in 100-ns units: 20 ms at 48 kHz with 1–2 channels (RNNoise frame buffering +
+/// overlap-add), 0 for formats RNNoise can't take. Constant for the locked format: the bypass and
+/// non-RNNoise paths go through the same delay, so toggling the DSP never changes it.
+unsafe extern "system" fn apo_get_latency(this: *mut c_void, p_time: *mut i64) -> HRESULT {
     if p_time.is_null() {
         return E_POINTER;
     }
     unsafe {
-        *p_time = 0;
+        *p_time = (*(this as *mut OpenGearApo)).dsp.latency_hns();
     }
     S_OK
 }
@@ -621,11 +790,9 @@ unsafe extern "system" fn apo_get_reg_props(
     }
     S_OK
 }
-unsafe extern "system" fn apo_initialize(
-    _this: *mut c_void,
-    _cb: u32,
-    _data: *const u8,
-) -> HRESULT {
+unsafe extern "system" fn apo_initialize(this: *mut c_void, _cb: u32, _data: *const u8) -> HRESULT {
+    // Non-RT: a cheap early attempt (the retry thread only starts with LockForProcess).
+    unsafe { (*(this as *mut OpenGearApo)).shm.try_open() };
     S_OK
 }
 unsafe extern "system" fn apo_is_format_supported(
@@ -713,10 +880,15 @@ unsafe extern "system" fn rt_process(
     num_out: u32,
     pp_out: *mut *mut APO_CONNECTION_PROPERTY,
 ) {
+    // Denormals (decaying envelopes and filters on exact-zero input) cost ~100x per operation.
+    #[cfg(target_arch = "x86_64")]
+    let _denormals = DenormalGuard::new();
     if num_in == 0 || num_out == 0 || pp_in.is_null() || pp_out.is_null() {
         return;
     }
     let obj = unsafe { &mut *from_offset(this, OFF_RT) };
+    obj.bump_heartbeat();
+    obj.poll_shared_params();
     let in_conn = unsafe { &*(*pp_in) };
     let out_conn = unsafe { &mut *(*pp_out) };
 
@@ -726,22 +898,30 @@ unsafe extern "system" fn rt_process(
     out_conn.u32ValidFrameCount = in_conn.u32ValidFrameCount;
     out_conn.u32BufferFlags = in_conn.u32BufferFlags;
 
-    if total_samples == 0 || in_conn.pBuffer == 0 || out_conn.pBuffer == 0 {
+    let flags = in_conn.u32BufferFlags;
+    if total_samples == 0
+        || in_conn.pBuffer == 0
+        || out_conn.pBuffer == 0
+        || (flags != BUFFER_VALID && flags != BUFFER_SILENT)
+    {
         return;
     }
     let src = in_conn.pBuffer as *const f32;
     let dst = out_conn.pBuffer as *mut f32;
-    if src != dst {
+    if flags == BUFFER_SILENT {
+        // Silent input may hold garbage: run zeros through the chain so the delayed tail and
+        // the DSP state stay continuous; the output then carries real (delayed) samples.
+        unsafe {
+            std::ptr::write_bytes(dst, 0, total_samples);
+        }
+        out_conn.u32BufferFlags = BUFFER_VALID;
+    } else if src != dst {
         unsafe {
             std::ptr::copy_nonoverlapping(src, dst, total_samples);
         }
     }
-    if in_conn.u32BufferFlags == BUFFER_VALID {
-        obj.poll_shared_params();
-        obj.bump_heartbeat();
-        let slice = unsafe { std::slice::from_raw_parts_mut(dst, total_samples) };
-        obj.dsp.process_interleaved_f32(slice, ch);
-    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(dst, total_samples) };
+    obj.dsp.process(slice);
 }
 unsafe extern "system" fn rt_calc_frames(_this: *mut c_void, frames: u32) -> u32 {
     frames
@@ -780,11 +960,17 @@ unsafe extern "system" fn cfg_lock_for_process(
     }
     let obj = unsafe { &mut *from_offset(this, OFF_CFG) };
     obj.channels = fmt.dwSamplesPerFrame;
-    obj.sample_rate = fmt.fFramesPerSecond;
-    obj.dsp.set_sample_rate(fmt.fFramesPerSecond);
+    // Always a full reset (also when only the channel count changed): no state of the previous
+    // stream may leak into this one.
+    obj.dsp
+        .set_format(fmt.fFramesPerSecond, fmt.dwSamplesPerFrame as usize);
+    obj.start_shm_retry();
     S_OK
 }
-unsafe extern "system" fn cfg_unlock_for_process(_this: *mut c_void) -> HRESULT {
+unsafe extern "system" fn cfg_unlock_for_process(this: *mut c_void) -> HRESULT {
+    // APOProcess can't run after this: the retry thread is no longer needed (the view itself
+    // stays mapped until Drop, for the next LockForProcess).
+    unsafe { (*from_offset(this, OFF_CFG)).stop_shm_retry() };
     S_OK
 }
 
@@ -986,9 +1172,58 @@ pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
     }
 }
 
+/// Test-only global allocator counting allocations, reallocations and frees per thread: proves
+/// the real-time path never touches the heap.
+#[cfg(test)]
+mod alloc_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        // `const` init, no destructor: reading it never allocates or registers anything.
+        static HEAP_OPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn bump() {
+        let _ = HEAP_OPS.try_with(|n| n.set(n.get() + 1));
+    }
+
+    /// Heap operations made so far by the calling thread.
+    pub fn this_thread() -> usize {
+        HEAP_OPS.with(Cell::get)
+    }
+
+    struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            bump();
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            bump();
+            unsafe { System.alloc_zeroed(layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            bump();
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            bump();
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests creating APO objects share `DLL_LOCK_COUNT`, which the lifecycle test checks.
+    static COM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[repr(C)]
     struct MockOuter {
@@ -1093,6 +1328,7 @@ mod tests {
 
     #[test]
     fn com_aggregation_and_full_audiodg_lifecycle_succeeds() {
+        let _com = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mock_mt_vtbl = IAudioMediaTypeVtbl {
             QueryInterface: std::ptr::null(),
             AddRef: mock_mt_addref,
@@ -1144,7 +1380,10 @@ mod tests {
             unsafe { ((*apo_vtbl).GetLatency)(apo_ptr, &mut latency) },
             S_OK
         );
-        assert_eq!(latency, 0);
+        assert_eq!(
+            latency, 200_000,
+            "20 ms (RNNoise) in 100-ns units at 48 kHz"
+        );
 
         let mut mt = MockMediaType {
             vtbl: &mock_mt_vtbl,
@@ -1218,11 +1457,38 @@ mod tests {
         };
         let in_ptr: *const APO_CONNECTION_PROPERTY = &in_prop;
         let mut out_ptr: *mut APO_CONNECTION_PROPERTY = &mut out_prop;
+        let csr_before = read_mxcsr();
         unsafe {
             ((*rt_vtbl).APOProcess)(rt_ptr, 1, &in_ptr, 1, &mut out_ptr);
         }
+        assert_eq!(read_mxcsr(), csr_before, "caller MXCSR not restored");
         assert_eq!(out_prop.u32ValidFrameCount, 480);
         assert_eq!(unsafe { ((*rt_vtbl).Release)(rt_ptr) }, 1);
+
+        // 4b. A new format (44.1 kHz) re-locks: no RNNoise, no added latency.
+        unsafe {
+            (*(mt_ptr as *mut MockMediaType)).fmt.fFramesPerSecond = 44_100.0;
+        }
+        let mut cfg_ptr: *mut c_void = std::ptr::null_mut();
+        let mut apo_ptr: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                ((*nd_vtbl).QueryInterface)(inner_unk, &IID_IAPO_CFG, &mut cfg_ptr),
+                S_OK
+            );
+            assert_eq!(
+                ((*cfg_vtbl).LockForProcess)(cfg_ptr, 1, &desc_ptr, 1, &desc_ptr),
+                S_OK
+            );
+            assert_eq!(((*cfg_vtbl).Release)(cfg_ptr), 1);
+            assert_eq!(
+                ((*nd_vtbl).QueryInterface)(inner_unk, &IID_IAPO, &mut apo_ptr),
+                S_OK
+            );
+            assert_eq!(((*apo_vtbl).GetLatency)(apo_ptr, &mut latency), S_OK);
+            assert_eq!(((*apo_vtbl).Release)(apo_ptr), 1);
+        }
+        assert_eq!(latency, 0);
 
         // 6. Query IAudioSystemEffects2 -> GetEffectsList
         let mut fx2_ptr: *mut c_void = std::ptr::null_mut();
@@ -1252,5 +1518,373 @@ mod tests {
         // 7. Outer releases inner_unk -> cleanly destroys OpenGearApo
         assert_eq!(unsafe { ((*nd_vtbl).Release)(inner_unk) }, 0);
         assert_eq!(unsafe { DllCanUnloadNow() }, S_OK);
+    }
+
+    #[test]
+    fn denormal_guard_sets_ftz_daz_then_restores_the_caller_state() {
+        let caller = read_mxcsr();
+        assert_eq!(
+            caller & MXCSR_FTZ_DAZ,
+            0,
+            "test thread starts in default FP mode"
+        );
+        {
+            let _guard = DenormalGuard::new();
+            assert_eq!(read_mxcsr(), caller | MXCSR_FTZ_DAZ);
+            let tiny = std::hint::black_box(f32::MIN_POSITIVE);
+            assert_eq!(
+                std::hint::black_box(tiny * 0.5),
+                0.0,
+                "subnormal not flushed"
+            );
+        }
+        assert_eq!(read_mxcsr(), caller);
+    }
+
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn CreateFileMappingW(
+            hFile: *mut c_void,
+            lpAttributes: *const c_void,
+            flProtect: u32,
+            dwMaximumSizeHigh: u32,
+            dwMaximumSizeLow: u32,
+            lpName: *const u16,
+        ) -> *mut c_void;
+    }
+
+    /// Unique per-test `Local\` mapping name (leaked: `'static` like `SHM_NAME`).
+    fn test_shm_name(tag: &str) -> &'static [u16] {
+        let name = format!(r"Local\OpenGearApoTest-{}-{tag}", std::process::id());
+        Box::leak(name.encode_utf16().chain([0]).collect::<Box<[u16]>>())
+    }
+
+    /// Creates the block the way OpenGear.exe does; returns the handle and our own view of it.
+    fn create_test_shm(name: &[u16]) -> (*mut c_void, *const AtomicU32) {
+        let size = std::mem::size_of::<VoiceDspParams>();
+        let h = unsafe {
+            CreateFileMappingW(
+                -1isize as *mut c_void, // INVALID_HANDLE_VALUE: pagefile-backed
+                std::ptr::null(),
+                0x04, // PAGE_READWRITE
+                0,
+                size as u32,
+                name.as_ptr(),
+            )
+        };
+        assert!(!h.is_null());
+        let view = unsafe { MapViewOfFile(h, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size) };
+        assert!(!view.is_null());
+        (h, view as *const AtomicU32)
+    }
+
+    fn close_test_shm((h, view): (*mut c_void, *const AtomicU32)) {
+        unsafe {
+            UnmapViewOfFile(view as *const c_void);
+            CloseHandle(h);
+        }
+    }
+
+    fn heartbeat(view: *const AtomicU32) -> u32 {
+        unsafe { (*view.add(HEARTBEAT_WORD)).load(Ordering::Relaxed) }
+    }
+
+    /// One 480-frame `APOProcess` call; returns the output buffer flags.
+    fn process_buffer(obj: *mut OpenGearApo, flags: u32) -> u32 {
+        process_samples(obj, &mut [0.1f32; 480], flags)
+    }
+
+    /// One `APOProcess` call on `samples` (in place); returns the output buffer flags.
+    fn process_samples(obj: *mut OpenGearApo, samples: &mut [f32; 480], flags: u32) -> u32 {
+        let in_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: samples.as_mut_ptr() as usize,
+            u32ValidFrameCount: 480,
+            u32BufferFlags: flags,
+            u32Signature: 0,
+        };
+        let mut out_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: samples.as_mut_ptr() as usize,
+            u32ValidFrameCount: 0,
+            u32BufferFlags: 0,
+            u32Signature: 0,
+        };
+        let in_ptr: *const APO_CONNECTION_PROPERTY = &in_prop;
+        let mut out_ptr: *mut APO_CONNECTION_PROPERTY = &mut out_prop;
+        let rt = unsafe { &mut (*obj).vtbl_rt as *mut _ as *mut c_void };
+        unsafe { rt_process(rt, 1, &in_ptr, 1, &mut out_ptr) };
+        out_prop.u32BufferFlags
+    }
+
+    fn lock_for_process(obj: *mut OpenGearApo) -> HRESULT {
+        let vtbl = IAudioMediaTypeVtbl {
+            QueryInterface: std::ptr::null(),
+            AddRef: mock_mt_addref,
+            Release: mock_mt_release,
+            IsCompressedFormat: std::ptr::null(),
+            IsEqual: std::ptr::null(),
+            GetAudioFormat: std::ptr::null(),
+            GetUncompressedAudioFormat: mock_mt_get_fmt,
+        };
+        let mut mt = MockMediaType {
+            vtbl: &vtbl,
+            refs: AtomicU32::new(1),
+            fmt: UNCOMPRESSED_AUDIO_FORMAT {
+                guidFormatType: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+                dwSamplesPerFrame: 1,
+                dwBytesPerSampleContainer: 4,
+                dwValidBitsPerSample: 32,
+                fFramesPerSecond: 48_000.0,
+                dwChannelMask: 4,
+            },
+        };
+        let desc = APO_CONNECTION_DESCRIPTOR {
+            Type: 0,
+            pBuffer: 0,
+            u32MaxFrameCount: 480,
+            pFormat: &mut mt as *mut MockMediaType as *mut c_void,
+            u32Signature: 0,
+        };
+        let p: *const APO_CONNECTION_DESCRIPTOR = &desc;
+        let cfg = unsafe { &mut (*obj).vtbl_cfg as *mut _ as *mut c_void };
+        unsafe { cfg_lock_for_process(cfg, 1, &p, 1, &p) }
+    }
+
+    fn unlock_for_process(obj: *mut OpenGearApo) -> HRESULT {
+        let cfg = unsafe { &mut (*obj).vtbl_cfg as *mut _ as *mut c_void };
+        unsafe { cfg_unlock_for_process(cfg) }
+    }
+
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !cond() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out: {what}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn heartbeat_ticks_on_every_buffer_and_never_returns_to_zero() {
+        let _com = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = test_shm_name("heartbeat");
+        let shm = create_test_shm(name);
+        let obj = OpenGearApo::with_shm(std::ptr::null_mut(), name, Duration::from_millis(10));
+        assert!(
+            !unsafe { (*obj).shm.view() }.is_null(),
+            "opened at creation"
+        );
+
+        assert_eq!(process_buffer(obj, BUFFER_VALID), BUFFER_VALID);
+        assert_eq!(
+            process_buffer(obj, BUFFER_SILENT),
+            BUFFER_VALID,
+            "silent input yields real samples"
+        );
+        assert_eq!(process_buffer(obj, 0), 0, "invalid stays invalid");
+        assert_eq!(heartbeat(shm.1), 3);
+
+        unsafe { (*shm.1.add(HEARTBEAT_WORD)).store(u32::MAX, Ordering::Relaxed) };
+        process_buffer(obj, BUFFER_VALID);
+        assert_eq!(heartbeat(shm.1), 1, "0 is skipped on wrap");
+
+        unsafe { nd_release_impl(obj) };
+        close_test_shm(shm);
+    }
+
+    #[test]
+    fn late_shared_memory_is_published_once_by_the_retry_thread() {
+        let _com = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = test_shm_name("late");
+        let obj = OpenGearApo::with_shm(std::ptr::null_mut(), name, Duration::from_millis(10));
+        assert_eq!(lock_for_process(obj), S_OK);
+        assert!(
+            unsafe { (*obj).shm_retry.is_some() },
+            "retry thread started"
+        );
+        process_buffer(obj, BUFFER_VALID); // RT path with no mapping: nothing to do
+
+        // OpenGear.exe starts after the stream.
+        let shm = create_test_shm(name);
+        wait_until("view published", || !unsafe { (*obj).shm.view() }.is_null());
+        let published = unsafe { (*obj).shm.view() };
+        wait_until("retry thread done", || unsafe {
+            (*obj)
+                .shm_retry
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished)
+        });
+        assert_eq!(unsafe { (*obj).shm.view() }, published, "published once");
+
+        process_buffer(obj, BUFFER_VALID);
+        assert_eq!(heartbeat(shm.1), 1, "RT path uses the published view");
+
+        assert_eq!(unlock_for_process(obj), S_OK);
+        assert!(unsafe { (*obj).shm_retry.is_none() }, "joined on unlock");
+        assert_eq!(
+            unsafe { (*obj).shm.view() },
+            published,
+            "kept for the next lock"
+        );
+        assert_eq!(lock_for_process(obj), S_OK);
+        assert!(
+            unsafe { (*obj).shm_retry.is_none() },
+            "no thread when already open"
+        );
+
+        unsafe { nd_release_impl(obj) };
+        close_test_shm(shm);
+    }
+
+    #[test]
+    fn retry_thread_is_joined_on_unlock_and_on_release() {
+        let _com = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = test_shm_name("missing");
+        // Long period: stopping must not wait for it (the condvar wakes the thread).
+        let obj = OpenGearApo::with_shm(std::ptr::null_mut(), name, Duration::from_secs(30));
+        let shm = Arc::clone(unsafe { &(*obj).shm });
+        assert_eq!(Arc::strong_count(&shm), 2);
+
+        assert_eq!(lock_for_process(obj), S_OK);
+        assert_eq!(Arc::strong_count(&shm), 3, "thread holds the state");
+        let start = std::time::Instant::now();
+        assert_eq!(unlock_for_process(obj), S_OK);
+        assert_eq!(Arc::strong_count(&shm), 2, "thread exited on unlock");
+
+        assert_eq!(lock_for_process(obj), S_OK);
+        assert_eq!(Arc::strong_count(&shm), 3);
+        unsafe { nd_release_impl(obj) };
+        assert_eq!(Arc::strong_count(&shm), 1, "thread exited on final release");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "stop waited for the period"
+        );
+        assert!(shm.view().is_null());
+    }
+
+    /// Publishes a parameter block the way OpenGear.exe does (heartbeat word left alone).
+    fn publish_params(view: *const AtomicU32, p: VoiceDspParams) {
+        let bytes = p.to_bytes();
+        for i in (0..PARAMS_WORDS).filter(|&i| i != HEARTBEAT_WORD) {
+            let w = u32::from_le_bytes([
+                bytes[i * 4],
+                bytes[i * 4 + 1],
+                bytes[i * 4 + 2],
+                bytes[i * 4 + 3],
+            ]);
+            unsafe { (*view.add(i)).store(w, Ordering::Release) };
+        }
+    }
+
+    /// Deterministic voice-ish test signal (sine + noise) written in place, without allocating.
+    fn fill_signal(buf: &mut [f32], seed: &mut u32, t0: usize) {
+        for (n, s) in buf.iter_mut().enumerate() {
+            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = ((*seed >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+            let t = (t0 + n) as f32 / 48_000.0;
+            *s = 0.2 * (2.0 * std::f32::consts::PI * 180.0 * t).sin() + 0.02 * noise;
+        }
+    }
+
+    #[test]
+    fn audio_thread_never_allocates_even_on_first_rnnoise_frames() {
+        let _com = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = test_shm_name("alloc");
+        let shm = create_test_shm(name);
+        let on = VoiceDspParams {
+            seq: 2,
+            enabled: 1,
+            nr_enabled: 1,
+            nr_strength_db: 12.0,
+            ..Default::default() // every other stage on
+        };
+        publish_params(shm.1, on);
+        let obj = OpenGearApo::with_shm(std::ptr::null_mut(), name, Duration::from_millis(10));
+        assert_eq!(lock_for_process(obj), S_OK);
+
+        // A thread that never ran RNNoise, like a fresh audiodg thread.
+        let (obj_addr, view_addr) = (obj as usize, shm.1 as usize);
+        let (heap_ops, rnnoise_ran) = std::thread::spawn(move || {
+            let obj = obj_addr as *mut OpenGearApo;
+            let view = view_addr as *const AtomicU32;
+            let mut buf = [0.0f32; 480];
+            let mut seed = 0x1234_5678u32;
+            let mut rnnoise_ran = false;
+            let before = alloc_count::this_thread();
+            for i in 0..300 {
+                // NR off then on again: RNNoise restart + flush also run on this thread.
+                if i == 100 {
+                    publish_params(
+                        view,
+                        VoiceDspParams {
+                            seq: 4,
+                            nr_enabled: 0,
+                            ..on
+                        },
+                    );
+                }
+                if i == 150 {
+                    publish_params(view, VoiceDspParams { seq: 6, ..on });
+                }
+                fill_signal(&mut buf, &mut seed, i * 480);
+                process_samples(obj, &mut buf, BUFFER_VALID);
+                rnnoise_ran |= unsafe { (*obj).dsp.rnnoise_running() };
+            }
+            (alloc_count::this_thread() - before, rnnoise_ran)
+        })
+        .join()
+        .expect("audio thread");
+        assert!(rnnoise_ran, "RNNoise path not exercised");
+        assert_eq!(heap_ops, 0, "heap operations on the audio thread");
+
+        assert_eq!(unlock_for_process(obj), S_OK);
+        unsafe { nd_release_impl(obj) };
+        close_test_shm(shm);
+    }
+
+    #[test]
+    fn vendored_rnnoise_matches_upstream_without_its_first_frame_allocations() {
+        let mut ours = nnnoiseless::DenoiseState::new();
+        let mut upstream = nnnoiseless_upstream::DenoiseState::new();
+        let mut input = vec![0.0f32; 480 * 100];
+        fill_signal(&mut input, &mut 0xBEEF_u32, 0);
+        input.iter_mut().for_each(|s| *s *= 32_768.0);
+
+        let (ours_ops, upstream_ops, max_diff, max_vad_diff) = std::thread::spawn(move || {
+            let (mut out_ours, mut out_up) = ([0.0f32; 480], [0.0f32; 480]);
+            let (mut ours_ops, mut upstream_ops) = (0, 0);
+            let (mut max_diff, mut max_vad_diff) = (0.0f32, 0.0f32);
+            for frame in input.as_chunks::<480>().0 {
+                let c0 = alloc_count::this_thread();
+                let vad_ours = ours.process_frame(&mut out_ours, frame);
+                let c1 = alloc_count::this_thread();
+                let vad_up = upstream.process_frame(&mut out_up, frame);
+                let c2 = alloc_count::this_thread();
+                ours_ops += c1 - c0;
+                upstream_ops += c2 - c1;
+                max_vad_diff = max_vad_diff.max((vad_ours - vad_up).abs());
+                for (a, b) in out_ours.iter().zip(&out_up) {
+                    max_diff = max_diff.max((a - b).abs());
+                }
+            }
+            (ours_ops, upstream_ops, max_diff, max_vad_diff)
+        })
+        .join()
+        .expect("rnnoise thread");
+        assert!(
+            upstream_ops > 0,
+            "the counter must see upstream's first-frame allocations"
+        );
+        assert_eq!(ours_ops, 0);
+        // 16-bit PCM scale: well under one LSB.
+        assert!(
+            max_diff < 0.05,
+            "output differs from upstream by {max_diff}"
+        );
+        assert!(
+            max_vad_diff < 1e-4,
+            "VAD differs from upstream by {max_vad_diff}"
+        );
     }
 }

@@ -9,6 +9,10 @@
 //!   and a curve-mode byte without curve points could stop the fans. Fail-safe until validated
 //!   on hardware.
 //! - `Drop` automatically restores firmware control when overridden.
+//! - Read before write: `0x80` replaces the whole pump/fan configuration and the protocol has no
+//!   documented way to read that configuration back, so the driver keeps the full state itself
+//!   and only sends a manual configuration after a successful status read (`0x00`, also the
+//!   read-only `refresh_readings()` probe). Restoring firmware control never waits for a read.
 
 use crate::model::COOLING_DRIVER_NAME;
 use crate::proto::CORSAIR_VID;
@@ -310,53 +314,65 @@ impl CorsairPlatinumDevice {
         Ok(out)
     }
 
-    pub(crate) fn refresh_readings(&mut self) {
-        if let Ok(rx) = self.exchange(CMD_GET_STATUS, &[]) {
-            if rx[2] > 0 || rx[3] > 0 {
-                self.firmware = Some(format!("{}.{}.{}", rx[2] >> 4, rx[2] & 0x0F, rx[3]));
-            }
-            let (temp, fans, pump) = parse_platinum_status(&rx, self.fan_count);
-            self.liquid_temp_c = temp;
-            self.fan_rpms = fans;
-            self.pump_rpm = pump;
+    /// Read-only status read (firmware, liquid temperature, RPMs).
+    fn read_status(&mut self) -> Result<()> {
+        let rx = self.exchange(CMD_GET_STATUS, &[])?;
+        if rx[2] > 0 || rx[3] > 0 {
+            self.firmware = Some(format!("{}.{}.{}", rx[2] >> 4, rx[2] & 0x0F, rx[3]));
         }
+        let (temp, fans, pump) = parse_platinum_status(&rx, self.fan_count);
+        self.liquid_temp_c = temp;
+        self.fan_rpms = fans;
+        self.pump_rpm = pump;
+        Ok(())
     }
 
-    fn write_cooling_state(&mut self) -> Result<()> {
-        let payload = self.cooling_payload();
+    pub(crate) fn refresh_readings(&mut self) {
+        let _ = self.read_status();
+    }
+
+    /// Send a whole pump/fan configuration. The caller only commits it to `self` once this
+    /// succeeded, so a failed exchange never clears the override flags the watchdog relies on.
+    fn write_cooling(&mut self, pump: Option<u8>, fans: &[Option<u8>]) -> Result<()> {
+        let payload = cooling_payload_for(pump, fans);
         self.exchange(CMD_SET_PUMP_FAN, &payload)?;
         Ok(())
     }
 
-    /// `[pump_mode, pump_pwm, fan0_mode, fan0_pwm, fan1_mode, fan1_pwm, ...]`.
-    /// Fans never get the curve mode (`0x00`): it would need curve points this driver does not
-    /// know how to encode, so a fan outside manual control runs at fixed full duty instead.
+    #[cfg(test)]
     fn cooling_payload(&self) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(2 + self.fan_count * 2);
-        match self.pump_manual_pct {
+        cooling_payload_for(self.pump_manual_pct, &self.fan_manual_pct)
+    }
+}
+
+/// `[pump_mode, pump_pwm, fan0_mode, fan0_pwm, fan1_mode, fan1_pwm, ...]`.
+/// Fans never get the curve mode (`0x00`): it would need curve points this driver does not
+/// know how to encode, so a fan outside manual control runs at fixed full duty instead.
+fn cooling_payload_for(pump: Option<u8>, fans: &[Option<u8>]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(2 + fans.len() * 2);
+    match pump {
+        Some(pct) => {
+            payload.push(0x02);
+            payload.push(((pct.clamp(PLATINUM_MIN_PUMP_PCT, 100) as u16 * 255) / 100) as u8);
+        }
+        None => {
+            payload.push(0x01); // Balanced hardware pump mode
+            payload.push(0x00);
+        }
+    }
+    for &m in fans {
+        match m {
             Some(pct) => {
                 payload.push(0x02);
-                payload.push(((pct.clamp(PLATINUM_MIN_PUMP_PCT, 100) as u16 * 255) / 100) as u8);
+                payload.push(((pct.clamp(PLATINUM_MIN_FAN_PCT, 100) as u16 * 255) / 100) as u8);
             }
             None => {
-                payload.push(0x01); // Balanced hardware pump mode
-                payload.push(0x00);
+                payload.push(0x02); // Fixed PWM
+                payload.push(0xFF); // 100 % (fail-safe, see module docs)
             }
         }
-        for &m in &self.fan_manual_pct {
-            match m {
-                Some(pct) => {
-                    payload.push(0x02);
-                    payload.push(((pct.clamp(PLATINUM_MIN_FAN_PCT, 100) as u16 * 255) / 100) as u8);
-                }
-                None => {
-                    payload.push(0x02); // Fixed PWM
-                    payload.push(0xFF); // 100 % (fail-safe, see module docs)
-                }
-            }
-        }
-        payload
     }
+    payload
 }
 
 impl Drop for CorsairPlatinumDevice {
@@ -436,6 +452,8 @@ impl Cooling for CorsairPlatinumDevice {
 
     fn set_fan(&mut self, fan: Option<&str>, target: FanTarget) -> Result<()> {
         let infos = self.fans();
+        // Work on a copy: `self` only changes once the device acknowledged the configuration.
+        let (mut pump, mut fans) = (self.pump_manual_pct, self.fan_manual_pct.clone());
         let mut matched = false;
         for info in &infos {
             if fan.is_some_and(|id| id != info.id) {
@@ -444,7 +462,7 @@ impl Cooling for CorsairPlatinumDevice {
             matched = true;
             let clamped = clamp_target(info, target);
             if info.id == "pump" {
-                self.pump_manual_pct = match clamped {
+                pump = match clamped {
                     FanTarget::Auto => None,
                     FanTarget::Fixed(p) => Some(p),
                 };
@@ -452,9 +470,9 @@ impl Cooling for CorsairPlatinumDevice {
                 .id
                 .strip_prefix("fan_")
                 .and_then(|s| s.parse::<usize>().ok())
-                && idx < self.fan_manual_pct.len()
+                && idx < fans.len()
             {
-                self.fan_manual_pct[idx] = match clamped {
+                fans[idx] = match clamped {
                     FanTarget::Auto => None,
                     FanTarget::Fixed(p) => Some(p),
                 };
@@ -463,17 +481,38 @@ impl Cooling for CorsairPlatinumDevice {
         if !matched {
             bail!("Canal ventilateur Platinum introuvable : {:?}", fan);
         }
-        self.write_cooling_state()
+        // A new manual speed is only sent to a device that answered a status read; when it
+        // does not, nothing is written. Going back to Auto is never blocked by a failed read.
+        if matches!(target, FanTarget::Fixed(_)) {
+            self.read_status()
+                .context("Lecture de l'état Platinum avant écriture")?;
+        }
+        if let Err(e) = self.write_cooling(pump, &fans) {
+            // The device may have applied the new configuration or not: keep every channel that
+            // was or may now be manual flagged, so `Drop` and the watchdog restore it.
+            self.pump_manual_pct = pump.or(self.pump_manual_pct);
+            for (cur, new) in self.fan_manual_pct.iter_mut().zip(&fans) {
+                *cur = new.or(*cur);
+            }
+            return Err(e);
+        }
+        (self.pump_manual_pct, self.fan_manual_pct) = (pump, fans);
+        Ok(())
     }
 
     fn overridden(&self) -> bool {
         self.pump_manual_pct.is_some() || self.fan_manual_pct.iter().any(|p| p.is_some())
     }
 
+    /// No status read first: giving control back must work even on a device that answers
+    /// badly. The flags are only cleared once the device acknowledged the restore.
     fn restore_firmware_control(&mut self) -> Result<()> {
+        let fans = vec![None; self.fan_manual_pct.len()];
+        self.write_cooling(None, &fans)
+            .context("Retour au mode matériel Platinum")?;
         self.pump_manual_pct = None;
-        self.fan_manual_pct.fill(None);
-        self.write_cooling_state()
+        self.fan_manual_pct = fans;
+        Ok(())
     }
 }
 
@@ -510,10 +549,15 @@ impl Lighting for CorsairPlatinumDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     struct MockPlatinumHid {
         writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        /// The device stops answering.
+        dead: Arc<AtomicBool>,
+        /// Only status reads (`CMD_GET_STATUS`) go unanswered.
+        status_dead: Arc<AtomicBool>,
     }
 
     impl HidIo for MockPlatinumHid {
@@ -527,6 +571,12 @@ mod tests {
             buf: &mut [u8],
             _timeout_ms: i32,
         ) -> std::result::Result<usize, hidapi::HidError> {
+            let last_cmd = self.writes.lock().unwrap().last().map(|w| w[3]);
+            if self.dead.load(Ordering::SeqCst)
+                || (self.status_dead.load(Ordering::SeqCst) && last_cmd == Some(CMD_GET_STATUS))
+            {
+                return Ok(0);
+            }
             let mut rx = [0u8; 64];
             rx[2] = 0x10;
             rx[3] = 0x09;
@@ -552,6 +602,8 @@ mod tests {
             16,
             Box::new(MockPlatinumHid {
                 writes: writes.clone(),
+                dead: Arc::new(AtomicBool::new(false)),
+                status_dead: Arc::new(AtomicBool::new(false)),
             }),
         );
         dev.refresh_readings();
@@ -578,5 +630,137 @@ mod tests {
             restored[2..].chunks(2).all(|f| f == [0x02, 0xFF]),
             "ventilateurs à 100 % : {restored:02X?}"
         );
+    }
+
+    /// Command byte (`pkt[3]`) of every frame written since the last call.
+    fn commands(writes: &Arc<Mutex<Vec<Vec<u8>>>>) -> Vec<u8> {
+        writes.lock().unwrap().drain(..).map(|w| w[3]).collect()
+    }
+
+    #[test]
+    fn manual_configuration_requires_a_prior_status_read() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let dead = Arc::new(AtomicBool::new(false));
+        let mut dev = CorsairPlatinumDevice::from_io(
+            "corsair_cooling_platinum_test".into(),
+            "Corsair H100i RGB Platinum".into(),
+            "S1".into(),
+            2,
+            16,
+            Box::new(MockPlatinumHid {
+                writes: writes.clone(),
+                dead: dead.clone(),
+                status_dead: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+
+        dev.set_fan(Some("fan_1"), FanTarget::Fixed(70)).unwrap();
+        assert_eq!(
+            commands(&writes),
+            [CMD_GET_STATUS, CMD_SET_PUMP_FAN],
+            "statut lu avant la configuration"
+        );
+
+        // Device silent: the status read fails, nothing is written, the state is unchanged.
+        dead.store(true, Ordering::SeqCst);
+        assert!(dev.set_fan(Some("pump"), FanTarget::Fixed(90)).is_err());
+        assert_eq!(dev.pump_manual_pct, None);
+        assert_eq!(dev.fan_manual_pct[1], Some(70));
+        assert_eq!(commands(&writes), [CMD_GET_STATUS]);
+
+        // Restoring firmware control is sent without waiting for a read.
+        dead.store(false, Ordering::SeqCst);
+        dev.restore_firmware_control().unwrap();
+        assert_eq!(commands(&writes), [CMD_SET_PUMP_FAN]);
+        assert!(!dev.overridden());
+    }
+
+    type Writes = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    /// `(device, frames written, device silent, status reads unanswered)`.
+    fn mock_platinum() -> (
+        CorsairPlatinumDevice,
+        Writes,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+    ) {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let dead = Arc::new(AtomicBool::new(false));
+        let status_dead = Arc::new(AtomicBool::new(false));
+        let dev = CorsairPlatinumDevice::from_io(
+            "corsair_cooling_platinum_test".into(),
+            "Corsair H100i RGB Platinum".into(),
+            "S1".into(),
+            2,
+            16,
+            Box::new(MockPlatinumHid {
+                writes: writes.clone(),
+                dead: dead.clone(),
+                status_dead: status_dead.clone(),
+            }),
+        );
+        (dev, writes, dead, status_dead)
+    }
+
+    #[test]
+    fn failed_restore_or_write_keeps_the_override_for_the_watchdog() {
+        let (mut dev, writes, dead, _) = mock_platinum();
+        dev.set_fan(Some("fan_0"), FanTarget::Fixed(60)).unwrap();
+        commands(&writes);
+
+        // The restore is sent but never acknowledged: the device stays flagged.
+        dead.store(true, Ordering::SeqCst);
+        assert!(dev.restore_firmware_control().is_err());
+        assert_eq!(commands(&writes), [CMD_SET_PUMP_FAN], "restauration tentée");
+        assert!(dev.overridden());
+        assert_eq!(dev.fan_manual_pct[0], Some(60));
+
+        // Device back: the retry succeeds and only then clears the flags.
+        dead.store(false, Ordering::SeqCst);
+        dev.restore_firmware_control().unwrap();
+        assert!(!dev.overridden());
+
+        // A manual write whose acknowledgement is lost after a good status read keeps the new
+        // channel flagged (the device may have applied it).
+        let (mut dev, _, dead, status_dead) = mock_platinum();
+        status_dead.store(false, Ordering::SeqCst);
+        dev.set_fan(Some("pump"), FanTarget::Fixed(80)).unwrap();
+        dev.read_status().unwrap();
+        dead.store(true, Ordering::SeqCst);
+        assert!(dev.set_fan(Some("pump"), FanTarget::Auto).is_err());
+        assert_eq!(dev.pump_manual_pct, Some(80), "pompe toujours signalée");
+    }
+
+    #[test]
+    fn going_back_to_auto_never_needs_a_status_read() {
+        let (mut dev, writes, _, status_dead) = mock_platinum();
+        dev.set_fan(Some("fan_1"), FanTarget::Fixed(70)).unwrap();
+        dev.set_fan(Some("pump"), FanTarget::Fixed(90)).unwrap();
+        commands(&writes);
+
+        status_dead.store(true, Ordering::SeqCst);
+        // New manual speeds are refused without a status read...
+        assert!(dev.set_fan(Some("fan_0"), FanTarget::Fixed(50)).is_err());
+        assert_eq!(commands(&writes), [CMD_GET_STATUS]);
+        assert_eq!(dev.fan_manual_pct[0], None);
+        // ...but one channel, then all of them, go back to Auto without one.
+        dev.set_fan(Some("fan_1"), FanTarget::Auto).unwrap();
+        assert_eq!(commands(&writes), [CMD_SET_PUMP_FAN]);
+        assert_eq!(dev.fan_manual_pct[1], None);
+        assert_eq!(dev.pump_manual_pct, Some(90));
+        dev.set_fan(None, FanTarget::Auto).unwrap();
+        assert_eq!(commands(&writes), [CMD_SET_PUMP_FAN]);
+        assert!(!dev.overridden());
+    }
+
+    /// Real-hardware check: status read, manual fan configuration, firmware restored.
+    #[test]
+    #[ignore = "nécessite un AIO Corsair Platinum / Pro XT / Elite réel"]
+    fn hardware_platinum_round_trip() {
+        let mut devs = CorsairPlatinumDevice::discover_all();
+        let dev = devs.first_mut().expect("aucun AIO Platinum détecté");
+        dev.set_fan(Some("fan_0"), FanTarget::Fixed(60)).unwrap();
+        dev.restore_firmware_control().unwrap();
+        assert!(!dev.overridden());
     }
 }

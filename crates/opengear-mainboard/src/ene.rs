@@ -193,16 +193,18 @@ fn write_reg(bus: &(impl SmbusBus + ?Sized), addr: u8, reg: u16, val: u8) -> Res
     bus.write_byte_data(addr, 0x01, val)
 }
 
-/// Read-only ENE fingerprint check (retries transient read misses per byte).
+/// Read-only ENE fingerprint check. Only a failed read (`None`, bus busy) is retried: a byte
+/// that reads back with the wrong value means "not an ENE controller" and fails at once.
 pub fn fingerprint_ok(bus: &(impl SmbusBus + ?Sized), addr: u8) -> bool {
     (0u8..16).all(|i| {
         for attempt in 0..3 {
-            if bus.read_byte_data(addr, 0xA0 + i) == Some(i) {
-                return true;
-            }
-            if attempt < 2 {
-                #[cfg(not(test))]
-                std::thread::sleep(std::time::Duration::from_millis(1));
+            match bus.read_byte_data(addr, 0xA0 + i) {
+                Some(v) => return v == i,
+                None if attempt < 2 => {
+                    #[cfg(not(test))]
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                None => {}
             }
         }
         false
@@ -832,6 +834,35 @@ pub(crate) mod tests {
         };
         assert!(fingerprint_ok(&bus, 0x70));
         assert!(*bus.dropped_once.borrow());
+    }
+
+    #[test]
+    fn fingerprint_ok_does_not_retry_a_wrong_byte() {
+        struct WrongBus {
+            reads: RefCell<usize>,
+        }
+        impl SmbusBus for WrongBus {
+            fn read_byte_data(&self, _addr7: u8, cmd: u8) -> Option<u8> {
+                *self.reads.borrow_mut() += 1;
+                // Byte 0xA3 answers garbage: a different chip, not a transient miss.
+                Some(if cmd == 0xA3 { 0x5A } else { cmd - 0xA0 })
+            }
+            fn write_byte_data(&self, _: u8, _: u8, _: u8) -> Result<()> {
+                Ok(())
+            }
+            fn write_word_data(&self, _: u8, _: u8, _: u16) -> Result<()> {
+                Ok(())
+            }
+        }
+        let bus = WrongBus {
+            reads: RefCell::new(0),
+        };
+        assert!(!fingerprint_ok(&bus, 0x70));
+        assert_eq!(
+            *bus.reads.borrow(),
+            4,
+            "0xA0..=0xA3 read once each, no retry"
+        );
     }
 
     #[test]

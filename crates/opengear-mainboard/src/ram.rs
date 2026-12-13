@@ -702,6 +702,18 @@ impl Lighting for RamRgbDevice {
     }
 }
 
+/// Whether a port scan probably missed ENE sticks because of transient SMBus contention.
+/// `installed` is the stick count reported by `Win32_PhysicalMemory` (0 when unknown): rescan
+/// while fewer ENE controllers than installed sticks answered. Unknown count: rescan a lone hit
+/// (RGB kits come in pairs). Nothing found on a port: it has no ENE stick, don't slow it down.
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows PawnIO backend scans SMBus ports
+fn should_rescan_port(found: usize, installed: usize) -> bool {
+    match installed {
+        0 => found == 1,
+        n => found > 0 && found < n,
+    }
+}
+
 /// Merge ENE modules discovered across multiple SMBus ports without duplicating mirrored
 /// addresses (keeping the first port that saw each `address_7bit`).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -736,6 +748,7 @@ mod pawnio_backend {
             return RamProbe::default();
         };
         let mut available = false;
+        let installed = read_physical_dimms().len();
         for controller in [SmbusController::Piix4, SmbusController::I801] {
             let bus = match PawnIoSmbus::open(controller) {
                 Ok(b) => b,
@@ -763,8 +776,10 @@ mod pawnio_backend {
                 ene::remap_from_0x77(&bus);
                 let mut modules = ene::scan(&bus, ene::ENE_RAM_ADDRESSES, port, controller.tag());
                 // If an ENE stick was missed due to transient SMBus contention on boot/resume,
-                // retry the remaining addresses once after a brief settle window.
-                if modules.len() == 1 {
+                // retry the remaining addresses once after a brief settle window. The SMBus
+                // mutex stays held on purpose: releasing it would let another program change
+                // the selected port and add the very contention we are waiting out.
+                if should_rescan_port(modules.len(), installed) {
                     std::thread::sleep(std::time::Duration::from_millis(40));
                     let remaining: Vec<u8> = ene::ENE_RAM_ADDRESSES
                         .iter()
@@ -1161,6 +1176,21 @@ mod tests {
         let w_old = bus_old.writes.borrow().clone();
         let w_new = shared.0.lock().unwrap().writes.borrow().clone();
         assert_eq!(w_old, w_new);
+    }
+
+    #[test]
+    fn rescan_only_when_ene_sticks_are_probably_missing() {
+        // Known stick count: rescan while some installed sticks did not answer.
+        assert!(should_rescan_port(1, 2));
+        assert!(should_rescan_port(3, 4));
+        assert!(!should_rescan_port(2, 2));
+        assert!(!should_rescan_port(4, 4));
+        // A port without any ENE stick is not rescanned.
+        assert!(!should_rescan_port(0, 4));
+        // Unknown count (WMI failed): only a lone hit is suspicious.
+        assert!(should_rescan_port(1, 0));
+        assert!(!should_rescan_port(2, 0));
+        assert!(!should_rescan_port(0, 0));
     }
 
     #[test]

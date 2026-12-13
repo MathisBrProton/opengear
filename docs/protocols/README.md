@@ -44,6 +44,11 @@ par un chemin en lecture seule et respecter les garde-fous d'écriture d'AGENTS.
 | [steelseries.md](steelseries.md) | SteelSeries : souris Aerox/Rival/Sensei, claviers Apex (G1–G3, M750, OG, Apex 3), casques Siberia/Arctis, tapis QCK ; codes de touche Apex |
 | [hyperx.md](hyperx.md) | HyperX : claviers Alloy/Origins, souris Pulsefire, tapis, micros QuadCast ; tables d'emplacements des claviers |
 | [logitech.md](logitech.md) | Logitech G : HID++ 2.0, récepteurs Lightspeed, batterie unifiée & autonomie (`powermodel`), souris (`0x2110..0x8061`), claviers (`0x40A2..0x8081`), audio (`0x8300..0x8310`) et Centurion (`0x0108`/`0x06xx`) |
+| [logitech_ghub.md](logitech_ghub.md) | Logitech G HUB : fonctions casques/souris complémentaires et **provenance** de chaque fait (spécification publique, analyse binaire, inconnue) |
+| [logitech_onboard_macros.md](logitech_onboard_macros.md) | Logitech : pointeur de bouton vers une macro embarquée et bytecode des macros `0x8100` (provenance tierce, à re-dériver) |
+| [logitech_gpro_sidetone.md](logitech_gpro_sidetone.md) | Logitech G PRO X (`046D:0AAA`) : rapport brut de retour micro (provenance tierce, à re-dériver) |
+| [corsair_bragi.md](corsair_bragi.md) | Corsair Bragi (iCUE 5) : format des trames, PropertyId utilisés, tables de refroidissement des hubs |
+| [corsair_cooling.md](corsair_cooling.md) | Corsair refroidissement : hubs Bragi, Platinum/Pro XT/Elite, Asetek Pro, alimentations HXi/RMi (pilote expérimental `corsair_cooling`) |
 
 Fiches à venir (autres lots) : voir la colonne « OpenGear » du catalogue.
 

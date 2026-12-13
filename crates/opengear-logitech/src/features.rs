@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 
 pub const LOGITECH_VID: u16 = 0x046D;
 
-// Core HID++ 2.0 & Centurion Feature IDs (verified from G HUB lghub_agent.exe & hardware traces)
+// HID++ 2.0 & Centurion feature IDs. Origin of each one (public Logitech spec, G HUB binary
+// analysis, third-party projects): see docs/protocols/logitech_ghub.md, section Provenance.
 pub const FEAT_ROOT: u16 = 0x0000;
 pub const FEAT_FEATURE_SET: u16 = 0x0001;
 pub const FEAT_DEVICE_FW_VERSION: u16 = 0x0003;
@@ -25,9 +26,11 @@ pub const FEAT_POINTER_AXES_ORIENTATION: u16 = 0x2006;
 pub const FEAT_SMART_SHIFT: u16 = 0x2110;
 pub const FEAT_SMART_SHIFT_ENHANCED: u16 = 0x2111;
 pub const FEAT_HIRES_WHEEL: u16 = 0x2121;
+/// Standard (low-res) wheel divert only (bit 0 = HID++ notifications): no ratchet/free-spin.
 pub const FEAT_RATCHET_WHEEL: u16 = 0x2130;
 pub const FEAT_ADJUSTABLE_DPI: u16 = 0x2201;
 pub const FEAT_EXTENDED_ADJUSTABLE_DPI: u16 = 0x2202;
+/// Public spec name: PointerMotionScaling.
 pub const FEAT_POINTER_SPEED: u16 = 0x2205;
 pub const FEAT_ANGLE_SNAPPING: u16 = 0x2230;
 pub const FEAT_SURFACE_TUNING: u16 = 0x2240;
@@ -55,7 +58,7 @@ pub const FEAT_SIDETONE: u16 = 0x8300;
 pub const FEAT_BASS_TONE: u16 = 0x8305;
 pub const FEAT_EQUALIZER: u16 = 0x8310;
 pub const FEAT_HEADSET_OUT: u16 = 0x8320;
-// Centurion audio / power features (verified from G HUB 43.8.4 lghub_agent.exe)
+// Centurion audio / power features: from G HUB binary analysis, no public spec (unconfirmed).
 pub const FEAT_CENTURION_AUTO_SLEEP: u16 = 0x0108;
 pub const FEAT_CENTURION_LED_BRIGHTNESS: u16 = 0x0110;
 pub const FEAT_CENTURION_BT_GAMING_MODE: u16 = 0x030A;

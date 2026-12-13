@@ -1,4 +1,8 @@
 [toolchain]
-channel = "1.99.1-x86_64-pc-windows-gnu"
+# Plain version: a host-qualified channel ("1.99.1-x86_64-pc-windows-gnu") is rejected by recent
+# rustup and breaks Dependabot (Linux). Developers need a GNU default host (`rustup set
+# default-host x86_64-pc-windows-gnu`): only GNU-host toolchains ship the rust-mingw import
+# libraries rust-lld links against. CI pins the GNU toolchain with RUSTUP_TOOLCHAIN.
+channel = "1.99.1"
 # Build target used by .cargo/config.toml (static, self-contained rust-lld link).
 targets = ["x86_64-pc-windows-gnullvm"]

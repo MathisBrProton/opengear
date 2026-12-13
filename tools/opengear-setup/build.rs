@@ -34,23 +34,22 @@ fn compress(src: &Path, dst: &Path) {
 /// zlib-compressed into `OUT_DIR/pawnio_modules.tar_simple`, empty if no `pawnio_modules` dir.
 fn bundle_pawnio_modules(src_dir: &Path, dst: &Path) {
     let mut blob = Vec::new();
-    if src_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(src_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if let Ok(data) = fs::read(&path) {
-                    let nb = name.as_bytes();
-                    blob.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-                    blob.extend_from_slice(nb);
-                    blob.extend_from_slice(&(data.len() as u64).to_le_bytes());
-                    blob.extend_from_slice(&data);
-                }
+    // read_dir fails when the folder is absent: the archive is then empty.
+    if let Ok(entries) = fs::read_dir(src_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Ok(data) = fs::read(&path) {
+                let nb = name.as_bytes();
+                blob.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                blob.extend_from_slice(nb);
+                blob.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                blob.extend_from_slice(&data);
             }
         }
     }

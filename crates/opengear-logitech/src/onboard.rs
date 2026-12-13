@@ -55,7 +55,7 @@ pub enum MouseButtonAction {
 pub use opengear_core::onboard::OnboardMacroStep;
 
 /// Encode a single portable macro step into HID++ 2.0 `0x8100` macro bytecode
-/// (verified from libratbag `hidpp20.h`).
+/// (layout and provenance: docs/protocols/logitech_onboard_macros.md).
 pub(crate) fn encode_macro_step(step: OnboardMacroStep, buf: &mut Vec<u8>) {
     match step {
         OnboardMacroStep::KeyPress(hid_usage) => {
@@ -620,6 +620,7 @@ impl OnboardProfile {
         t: &HidppTransport,
         desc: &OnboardMemoryDesc,
         all_enabled_flags: &[bool],
+        backup_key: &str,
     ) -> Result<(), HidppError> {
         validate_supported_profile_format(desc)?;
         let sz = desc.sector_size as usize;
@@ -657,8 +658,8 @@ impl OnboardProfile {
         // 3. Backups (durable, unique names) of what is on the mouse right now
         let current = Self::read_sector(t, target, desc.sector_size)?;
         let current_valid = Self::verify_crc(&current);
-        let backup_path = save_sector_backup(target, &current, "profil")?;
-        save_sector_backup(0x0000, &dir_raw, "repertoire")?;
+        let backup_path = save_sector_backup(backup_key, target, &current, "profil")?;
+        save_sector_backup(backup_key, 0x0000, &dir_raw, "repertoire")?;
 
         // Base content: the bytes this profile was loaded from (may be a ROM copy), else the
         // current target if it holds a valid profile. Never build a profile from blank flash.
@@ -791,6 +792,7 @@ impl OnboardProfile {
         macro_sector: u16,
         steps: &[OnboardMacroStep],
         replace_existing: bool,
+        backup_key: &str,
     ) -> Result<(MouseButtonAction, Vec<u8>), HidppError> {
         validate_supported_macro_format(desc)?;
         let sz = desc.sector_size as usize;
@@ -804,7 +806,7 @@ impl OnboardProfile {
         for &st in steps {
             encode_macro_step(st, &mut bytecode);
         }
-        bytecode.push(0xFF); // HIDPP20_MACRO_END
+        bytecode.push(0xFF); // end of macro
 
         if bytecode.len() > sz.saturating_sub(2) {
             return Err(HidppError::Protocol(
@@ -822,7 +824,7 @@ impl OnboardProfile {
                     "secteur macro 0x{macro_sector:04X} déjà occupé — écriture refusée"
                 )));
             }
-            save_sector_backup(macro_sector, &current, "macro")?;
+            save_sector_backup(backup_key, macro_sector, &current, "macro")?;
         }
 
         let mut sector_buf = vec![0xFFu8; sz];
@@ -1097,10 +1099,11 @@ pub struct SectorBackup {
     pub size: u64,
 }
 
-/// Every sector backup OpenGear has written, newest first.
-pub fn list_sector_backups() -> Vec<SectorBackup> {
+/// Sector backups of one device (see `LogitechMouse::backup_key`) plus legacy backups written
+/// before per-device folders, newest first.
+pub fn list_sector_backups(device_key: &str) -> Vec<SectorBackup> {
     SECTOR_BACKUPS
-        .list()
+        .list_for_device(device_key)
         .into_iter()
         .map(|b| SectorBackup {
             file: b.file,
@@ -1114,13 +1117,14 @@ pub fn list_sector_backups() -> Vec<SectorBackup> {
 
 /// Resolve a backup file name (as listed by [`list_sector_backups`]) to its path, refusing
 /// anything that is not a plain, well-formed backup name inside the backup folder.
-pub fn backup_path_for(file_name: &str) -> Option<std::path::PathBuf> {
-    SECTOR_BACKUPS.path_for(file_name)
+pub fn backup_path_for(device_key: &str, file_name: &str) -> Option<std::path::PathBuf> {
+    SECTOR_BACKUPS.path_for_device(device_key, file_name)
 }
 
-/// Durable backup folder: `%APPDATA%\OpenGear\backups\logitech` (temp dir as a last resort).
-pub fn backup_dir() -> std::path::PathBuf {
-    SECTOR_BACKUPS.dir()
+/// Durable backup folder of one device: `%APPDATA%\OpenGear\backups\logitech\<key>` (temp
+/// dir as a last resort).
+pub fn backup_dir(device_key: &str) -> std::path::PathBuf {
+    SECTOR_BACKUPS.device_dir(device_key)
 }
 
 /// Sector number encoded in a backup file name inside the Logitech store.
@@ -1131,12 +1135,15 @@ pub fn parse_backup_sector(file_name: &str) -> Option<u16> {
 /// Save a sector's current bytes before overwriting it. Never overwrites an older backup.
 /// Fails (and so aborts the flash) if the backup cannot be written.
 pub(crate) fn save_sector_backup(
+    device_key: &str,
     sector: u16,
     bytes: &[u8],
     tag: &str,
 ) -> Result<std::path::PathBuf, HidppError> {
+    // Sector numbers are the same on every mouse: keep (and prune) backups per device so one
+    // mouse's writes never push another mouse's original out.
     SECTOR_BACKUPS
-        .save(sector, tag, bytes, Some(20))
+        .save_for_device(device_key, sector, tag, bytes, Some(20))
         .map_err(|e| HidppError::Flash(format!("sauvegarde impossible ({tag}) : {e}")))
 }
 
@@ -1422,5 +1429,35 @@ mod tests {
         );
         // Nothing free
         assert!(pick_macro_sector(6, 16, &[], None, |_| Ok(false)).is_err());
+    }
+
+    #[test]
+    fn macro_bytecode_matches_fact_sheet() {
+        let mut buf = Vec::new();
+        for step in [
+            OnboardMacroStep::KeyPress(0x04),
+            OnboardMacroStep::DelayMs(50),
+            OnboardMacroStep::KeyRelease(0x04),
+            OnboardMacroStep::MousePress(4),
+            OnboardMacroStep::MouseRelease(4),
+            OnboardMacroStep::DelayMs(60_000),
+        ] {
+            encode_macro_step(step, &mut buf);
+        }
+        assert_eq!(
+            buf,
+            [
+                0x20, 0x04, 0x40, 0x00, 0x32, 0x21, 0x04, 0x22, 0x00, 0x08, 0x23, 0x00, 0x08, 0x40,
+                0x75, 0x30
+            ]
+        );
+        assert_eq!(
+            MouseButtonAction::OnboardMacro {
+                sector: 0x07,
+                offset: 0
+            }
+            .encode(),
+            [0x00, 0x07, 0x00, 0x00]
+        );
     }
 }

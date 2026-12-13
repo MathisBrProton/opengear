@@ -290,18 +290,6 @@ mod win_audio {
         Ok(())
     }
 
-    struct TaskMemGuard(*mut windows::Win32::Media::Audio::WAVEFORMATEX);
-
-    impl Drop for TaskMemGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    windows::Win32::System::Com::CoTaskMemFree(Some(self.0 as *const _));
-                }
-            }
-        }
-    }
-
     struct WorkerResetGuard;
     impl Drop for WorkerResetGuard {
         fn drop(&mut self) {
@@ -355,10 +343,6 @@ mod win_audio {
 
     fn run_loopback_worker() {
         use std::sync::atomic::Ordering;
-        use windows::Win32::Media::Audio::{
-            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-            IAudioCaptureClient, IAudioClient, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
-        };
         use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
         let _reset = WorkerResetGuard;
@@ -380,52 +364,12 @@ mod win_audio {
         let Ok(dev) = get_default_endpoint(eRender) else {
             return;
         };
-        let Ok(client): windows::core::Result<IAudioClient> =
-            (unsafe { dev.Activate(CLSCTX_ALL, None) })
-        else {
-            return;
-        };
-        let Ok(mix_ptr) = (unsafe { client.GetMixFormat() }) else {
-            return;
-        };
-        let _mix_guard = TaskMemGuard(mix_ptr);
-        if mix_ptr.is_null() {
-            return;
-        }
-        let fmt: WAVEFORMATEX = unsafe { *mix_ptr };
-        let channels = (fmt.nChannels as usize).max(1);
-        let sample_rate = fmt.nSamplesPerSec.max(8_000);
-        let bits = fmt.wBitsPerSample;
-        let is_float = if fmt.wFormatTag == 3 {
-            true
-        } else if fmt.wFormatTag == 0xFFFE {
-            let ext: WAVEFORMATEXTENSIBLE = unsafe { *(mix_ptr as *const WAVEFORMATEXTENSIBLE) };
-            ext.SubFormat.data1 == 3
-        } else {
-            false
-        };
-
         // 25 ms loopback ring buffer in 100-ns units
-        if unsafe {
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                250_000,
-                0,
-                mix_ptr,
-                None,
-            )
-        }
-        .is_err()
-        {
-            return;
-        }
-        let Ok(capture): windows::core::Result<IAudioCaptureClient> =
-            (unsafe { client.GetService() })
-        else {
+        let Ok(stream) = opengear_platform::wasapi::open_loopback(&dev, 250_000) else {
             return;
         };
-        if unsafe { client.Start() }.is_err() {
+        let sample_rate = stream.sample_rate.max(8_000);
+        if unsafe { stream.client.Start() }.is_err() {
             return;
         }
 
@@ -441,57 +385,13 @@ mod win_audio {
             }
 
             let mut updated = false;
-            loop {
-                let Ok(packet_frames) = (unsafe { capture.GetNextPacketSize() }) else {
-                    break;
-                };
-                if packet_frames == 0 {
-                    break;
-                }
-                let mut data_ptr: *mut u8 = std::ptr::null_mut();
-                let mut frames_read: u32 = 0;
-                let mut flags: u32 = 0;
-                if unsafe {
-                    capture.GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
-                }
-                .is_err()
-                {
-                    break;
-                }
-
-                let n_frames = frames_read as usize;
-                let silent =
-                    (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
-                if n_frames > 0 {
-                    updated = true;
-                    if silent {
-                        for _ in 0..n_frames {
-                            ring.pop_front();
-                            ring.push_back(0.0);
-                        }
-                    } else if is_float && bits == 32 {
-                        let floats = unsafe {
-                            std::slice::from_raw_parts(data_ptr as *const f32, n_frames * channels)
-                        };
-                        for ch in floats.chunks_exact(channels) {
-                            let mono = ch.iter().copied().sum::<f32>() / (channels as f32);
-                            ring.pop_front();
-                            ring.push_back(mono.clamp(-1.0, 1.0));
-                        }
-                    } else if !is_float && bits == 16 {
-                        let pcm = unsafe {
-                            std::slice::from_raw_parts(data_ptr as *const i16, n_frames * channels)
-                        };
-                        for ch in pcm.chunks_exact(channels) {
-                            let mono = ch.iter().map(|&s| s as f32 / 32768.0).sum::<f32>()
-                                / (channels as f32);
-                            ring.pop_front();
-                            ring.push_back(mono.clamp(-1.0, 1.0));
-                        }
-                    }
-                }
-                let _ = unsafe { capture.ReleaseBuffer(frames_read) };
-            }
+            stream.drain(|data, frames| {
+                updated |= frames > 0;
+                stream.for_each_mono(data, frames, |sample| {
+                    ring.pop_front();
+                    ring.push_back(sample);
+                });
+            });
 
             if updated {
                 let slice: Vec<f32> = ring.iter().copied().collect();
@@ -525,7 +425,7 @@ mod win_audio {
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
 
-        let _ = unsafe { client.Stop() };
+        let _ = unsafe { stream.client.Stop() };
     }
 }
 

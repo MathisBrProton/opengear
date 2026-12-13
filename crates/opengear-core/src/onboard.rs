@@ -118,7 +118,33 @@ pub trait OnboardMemory {
     }
 }
 
+/// Folder name of one device inside a [`BackupStore`]: keeps `[A-Za-z0-9_-]`, maps every other
+/// character to `_`, at most 64 characters and never empty, so a serial number or HID path can
+/// never point outside the store.
+pub fn backup_device_key(raw: &str) -> String {
+    let key: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if key.trim_matches('_').is_empty() {
+        "inconnu".to_string()
+    } else {
+        key
+    }
+}
+
 /// Shared on-disk store (`%APPDATA%\OpenGear\backups\<subdir>`) for pre-flash hardware backups.
+///
+/// Backup ids (flash sectors, file ids) are shared by every device of a brand, so backups are
+/// kept per device in `<subdir>\<device key>` ([`BackupStore::save_for_device`]); files written
+/// by older versions directly in `<subdir>` stay listable and restorable as legacy backups.
 #[derive(Debug, Clone, Copy)]
 pub struct BackupStore {
     pub subdir: &'static str,
@@ -160,12 +186,31 @@ impl BackupStore {
         Some((id, tag.to_string(), ms))
     }
 
+    /// Folder holding the backups of one device (see [`backup_device_key`]).
+    pub fn device_dir(self, device_key: &str) -> PathBuf {
+        self.dir().join(backup_device_key(device_key))
+    }
+
+    /// Legacy backups written directly in the store folder (before per-device folders).
     pub fn list(self) -> Vec<OnboardBackupEntry> {
-        let Ok(rd) = std::fs::read_dir(self.dir()) else {
+        let mut out = self.list_in(&self.dir());
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
+        out
+    }
+
+    /// Backups of one device plus the legacy ones (device unknown), newest first.
+    pub fn list_for_device(self, device_key: &str) -> Vec<OnboardBackupEntry> {
+        let mut out = self.list_in(&self.device_dir(device_key));
+        out.extend(self.list_in(&self.dir()));
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
+        out
+    }
+
+    fn list_in(self, dir: &Path) -> Vec<OnboardBackupEntry> {
+        let Ok(rd) = std::fs::read_dir(dir) else {
             return Vec::new();
         };
-        let mut out: Vec<OnboardBackupEntry> = rd
-            .flatten()
+        rd.flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().to_string();
                 let (id, tag, ms) = self.parse_name(&name)?;
@@ -178,19 +223,47 @@ impl BackupStore {
                     created_ms: ms,
                 })
             })
-            .collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
-        out
+            .collect()
     }
 
-    /// Resolve `file_name` inside this store's directory, rejecting any path traversal.
+    fn valid_file_name(self, file_name: &str) -> bool {
+        !file_name.contains(['/', '\\', ':'])
+            && !file_name.contains("..")
+            && self.parse_name(file_name).is_some()
+    }
+
+    /// Resolve a legacy `file_name` inside this store's directory, rejecting any path traversal.
     pub fn path_for(self, file_name: &str) -> Option<PathBuf> {
-        if file_name.contains(['/', '\\', ':']) || file_name.contains("..") {
+        if !self.valid_file_name(file_name) {
             return None;
         }
-        self.parse_name(file_name)?;
         let path = self.dir().join(file_name);
         path.is_file().then_some(path)
+    }
+
+    /// Resolve a backup listed by [`BackupStore::list_for_device`]: the device folder first, then
+    /// the legacy store folder. Path traversal is rejected.
+    pub fn path_for_device(self, device_key: &str, file_name: &str) -> Option<PathBuf> {
+        if !self.valid_file_name(file_name) {
+            return None;
+        }
+        let own = self.device_dir(device_key).join(file_name);
+        if own.is_file() {
+            return Some(own);
+        }
+        self.path_for(file_name)
+    }
+
+    /// Save a backup in the device's own folder; pruning only looks at that folder.
+    pub fn save_for_device(
+        self,
+        device_key: &str,
+        id: u16,
+        tag: &str,
+        bytes: &[u8],
+        keep_per_id: Option<usize>,
+    ) -> std::io::Result<PathBuf> {
+        self.save_to(&self.device_dir(device_key), id, tag, bytes, keep_per_id)
     }
 
     pub fn save_to(
@@ -230,6 +303,9 @@ impl BackupStore {
         self.save_to(&self.dir(), id, tag, bytes, keep_per_id)
     }
 
+    /// Keep at most `keep` backups of `id` in `dir`: the oldest one (the original content, taken
+    /// before OpenGear first wrote this slot) and the newest one (just written) are never deleted,
+    /// even with `keep < 2`; only the oldest intermediate ones are.
     fn prune(self, dir: &Path, id: u16, keep: usize) {
         let Ok(rd) = std::fs::read_dir(dir) else {
             return;
@@ -242,11 +318,14 @@ impl BackupStore {
                 (entry_id == id).then_some((ms, e.path()))
             })
             .collect();
+        let keep = keep.max(2);
         if matching.len() <= keep {
             return;
         }
-        matching.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (_, old_path) in matching.into_iter().skip(keep) {
+        matching.sort();
+        // [original, intermediates…, newest keep-1]: drop the oldest intermediates.
+        let excess = matching.len() - keep;
+        for (_, old_path) in matching.into_iter().skip(1).take(excess) {
             let _ = std::fs::remove_file(old_path);
         }
     }
@@ -283,8 +362,81 @@ mod tests {
         let p3 = TEST_STORE
             .save_to(&dir, 0x0001, "tag", b"c", Some(2))
             .unwrap();
-        assert!(!p1.exists(), "oldest backup pruned past keep=2");
-        assert!(p2.exists() && p3.exists());
+        assert!(p1.exists(), "the original backup is never pruned");
+        assert!(
+            !p2.exists(),
+            "oldest intermediate backup pruned past keep=2"
+        );
+        assert!(p3.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_one_never_deletes_the_backup_just_written() {
+        let dir =
+            std::env::temp_dir().join(format!("opengear_backup_keep1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = TEST_STORE
+            .save_to(&dir, 0x0002, "tag", b"a", Some(1))
+            .unwrap();
+        for b in [b"b", b"c", b"d"] {
+            let last = TEST_STORE.save_to(&dir, 0x0002, "tag", b, Some(1)).unwrap();
+            assert!(
+                last.exists(),
+                "la sauvegarde qui vient d'être écrite est conservée"
+            );
+        }
+        assert!(first.exists(), "l'originale est conservée");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_key_is_sanitized_against_traversal() {
+        assert_eq!(
+            backup_device_key("corsair:corsair_1B1C_1B73_sub0_ABC"),
+            "corsair_corsair_1B1C_1B73_sub0_ABC"
+        );
+        assert_eq!(backup_device_key("..\\..\\Windows"), "______Windows");
+        assert_eq!(backup_device_key("../"), "inconnu");
+        assert_eq!(backup_device_key(""), "inconnu");
+        assert_eq!(backup_device_key(&"x".repeat(200)).len(), 64);
+        let dir = TEST_STORE.device_dir("../../etc");
+        assert_eq!(dir.parent(), Some(TEST_STORE.dir().as_path()));
+        assert!(
+            TEST_STORE
+                .path_for_device("A", "../sec0003_profil_1.bin")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn backups_are_kept_and_pruned_per_device() {
+        let base = std::env::temp_dir().join(format!("opengear_backup_dev_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir_a, dir_b) = (base.join("mouse_A"), base.join("mouse_B"));
+        let a_original = TEST_STORE
+            .save_to(&dir_a, 0x0003, "profil", b"A0", Some(3))
+            .unwrap();
+        let b_original = TEST_STORE
+            .save_to(&dir_b, 0x0003, "profil", b"B0", Some(3))
+            .unwrap();
+        // Mouse B rewrites the same sector many times: only B's intermediates are pruned.
+        for i in 0..10u8 {
+            TEST_STORE
+                .save_to(&dir_b, 0x0003, "profil", &[i], Some(3))
+                .unwrap();
+        }
+        assert!(
+            a_original.exists(),
+            "l'originale de la souris A est intacte"
+        );
+        assert!(
+            b_original.exists(),
+            "l'originale de la souris B est conservée"
+        );
+        assert_eq!(std::fs::read_dir(&dir_b).unwrap().count(), 3);
+        assert_eq!(std::fs::read_dir(&dir_a).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -132,8 +132,13 @@ fn spawn_elevated(_exe: &Path, _args: &str, _work_dir: &Path) -> bool {
 }
 
 fn current_user_account() -> Option<String> {
-    let user = std::env::var("USERNAME").ok().filter(|s| !s.trim().is_empty())?;
-    match std::env::var("USERDOMAIN").ok().filter(|s| !s.trim().is_empty()) {
+    let user = std::env::var("USERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())?;
+    match std::env::var("USERDOMAIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
         Some(dom) => Some(format!("{dom}\\{user}")),
         None => Some(user),
     }

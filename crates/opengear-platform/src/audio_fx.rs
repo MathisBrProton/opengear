@@ -11,22 +11,39 @@ use anyhow::{Result, bail};
 /// 128-bit Windows GUID decomposed as `(data1, data2, data3, data4)`.
 pub type GuidParts = (u32, u16, u16, [u8; 8]);
 
+/// `FxProperties` value names that hold effect CLSIDs: `{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},N`
+/// with N = 1/2/3 (legacy pre-mix, post-mix, UI), 5/6/7 (stream, mode, endpoint effect) or
+/// 13/14/15 (Windows 11 composite stream/mode/endpoint lists).
+pub(crate) fn is_fx_clsid_property(name: &str) -> bool {
+    const FX_FMTID: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},";
+    let lower = name.trim().to_ascii_lowercase();
+    lower
+        .strip_prefix(FX_FMTID)
+        .and_then(|pid| pid.parse::<u32>().ok())
+        .is_some_and(|pid| matches!(pid, 1..=3 | 5..=7 | 13..=15))
+}
+
+/// Whether the `FxProperties` value `name` = `value` registers the APO `apo_clsid_braced`.
+pub(crate) fn fx_value_references(name: &str, value: &str, apo_clsid_braced: &str) -> bool {
+    is_fx_clsid_property(name)
+        && value
+            .to_ascii_lowercase()
+            .contains(&apo_clsid_braced.to_ascii_lowercase())
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::GuidParts;
+    use super::{GuidParts, fx_value_references, is_fx_clsid_property};
+    use crate::registry::{self, to_wide};
     use anyhow::{Result, bail};
     use std::ffi::c_void;
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoInitializeEx};
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_DWORD, REG_MULTI_SZ, REG_SZ,
-        REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
+        HKEY_LOCAL_MACHINE, REG_BINARY, REG_DWORD, REG_MULTI_SZ, REG_SZ, REG_VALUE_TYPE,
     };
     use windows::core::{GUID, HRESULT, PCWSTR};
-
-    const MMDEVICES_CAPTURE: &str =
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
 
     /// `CLSID_CPolicyConfigClient` (`{870af99c-171d-4f9e-af0d-e63df40c2bc9}`).
     const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
@@ -66,10 +83,6 @@ mod imp {
         ) -> HRESULT,
     }
 
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
     fn fmt_guid_braced(g: GuidParts) -> String {
         let (d1, d2, d3, d4) = g;
         format!(
@@ -95,164 +108,41 @@ mod imp {
 
     /// Find the first Windows Capture MMDevice endpoint whose `FxProperties` references `apo_clsid_braced`.
     pub fn find_capture_endpoint_with_apo(apo_clsid_braced: &str) -> Option<String> {
-        let needle = apo_clsid_braced.to_ascii_lowercase();
-        let root_w = to_wide(MMDEVICES_CAPTURE);
-        let mut h_root = HKEY::default();
-        let ok = unsafe {
-            RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                PCWSTR(root_w.as_ptr()),
-                Some(0),
-                KEY_READ,
-                &mut h_root,
-            )
-        };
-        if ok.is_err() {
-            return None;
-        }
-
-        let mut found = None;
-        let mut idx = 0u32;
-        let mut name_buf = [0u16; 128];
-        loop {
-            let mut name_len = name_buf.len() as u32;
-            let res = unsafe {
-                RegEnumKeyExW(
-                    h_root,
-                    idx,
-                    Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
-                    &mut name_len,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            };
-            if res.is_err() {
-                break;
-            }
-            idx += 1;
-            let ep_guid = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-            let fx_path = to_wide(&format!(r"{MMDEVICES_CAPTURE}\{ep_guid}\FxProperties"));
-            let mut h_fx = HKEY::default();
-            if unsafe {
-                RegOpenKeyExW(
-                    HKEY_LOCAL_MACHINE,
-                    PCWSTR(fx_path.as_ptr()),
-                    Some(0),
-                    KEY_READ,
-                    &mut h_fx,
-                )
-            }
-            .is_err()
-            {
-                continue;
-            }
-
-            let mut v_idx = 0u32;
-            let mut vname = [0u16; 128];
-            let mut vdata = [0u8; 512];
-            let mut matched = false;
-            loop {
-                let mut vname_len = vname.len() as u32;
-                let mut vtype = 0u32;
-                let mut vdata_len = vdata.len() as u32;
-                let er = unsafe {
-                    RegEnumValueW(
-                        h_fx,
-                        v_idx,
-                        Some(windows::core::PWSTR(vname.as_mut_ptr())),
-                        &mut vname_len,
-                        None,
-                        Some(&mut vtype),
-                        Some(vdata.as_mut_ptr()),
-                        Some(&mut vdata_len),
-                    )
-                };
-                if er.is_err() {
-                    break;
-                }
-                v_idx += 1;
-                if REG_VALUE_TYPE(vtype) == REG_SZ || REG_VALUE_TYPE(vtype) == REG_MULTI_SZ {
-                    let u16s: Vec<u16> = vdata[..vdata_len as usize]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect();
-                    let s = String::from_utf16_lossy(&u16s).to_ascii_lowercase();
-                    if s.contains(&needle) {
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            unsafe {
-                let _ = RegCloseKey(h_fx);
-            }
-            if matched {
-                found = Some(format!("{{0.0.1.00000000}}.{ep_guid}"));
-                break;
-            }
-        }
-        unsafe {
-            let _ = RegCloseKey(h_root);
-        }
-        found
+        registry::subkeys(HKEY_LOCAL_MACHINE, registry::MMDEVICES_CAPTURE)
+            .into_iter()
+            .find(|ep_guid| {
+                let fx_key = registry::capture_fx_key(ep_guid);
+                registry::value_names(HKEY_LOCAL_MACHINE, &fx_key)
+                    .iter()
+                    // Only effect CLSID slots: OpenGear's `OpenGearBackup_*` values (and any
+                    // other string) may name an APO that is not loaded on this endpoint.
+                    .filter(|name| is_fx_clsid_property(name))
+                    .filter_map(|name| {
+                        let (vtype, data) = registry::read_raw(HKEY_LOCAL_MACHINE, &fx_key, name)?;
+                        (vtype == REG_SZ || vtype == REG_MULTI_SZ).then_some((name, data))
+                    })
+                    .any(|(name, data)| {
+                        let u16s: Vec<u16> = data
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        fx_value_references(
+                            name,
+                            &String::from_utf16_lossy(&u16s),
+                            apo_clsid_braced,
+                        )
+                    })
+            })
+            .map(|ep_guid| format!("{{0.0.1.00000000}}.{ep_guid}"))
     }
 
     fn read_fx_raw_bytes(endpoint_id: &str, guid: GuidParts, pid: u32) -> Option<(u32, Vec<u8>)> {
-        let ep_guid = endpoint_guid_from_id(endpoint_id);
-        let fx_path = to_wide(&format!(r"{MMDEVICES_CAPTURE}\{ep_guid}\FxProperties"));
-        let mut h_fx = HKEY::default();
-        if unsafe {
-            RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                PCWSTR(fx_path.as_ptr()),
-                Some(0),
-                KEY_READ,
-                &mut h_fx,
-            )
-        }
-        .is_err()
-        {
-            return None;
-        }
+        let fx_key = registry::capture_fx_key(endpoint_guid_from_id(endpoint_id));
+        // Registry value names are case-insensitive.
         let key_name = format!("{},{}", fmt_guid_braced(guid), pid);
-        let mut v_idx = 0u32;
-        let mut vname = [0u16; 128];
-        let mut vdata = [0u8; 256];
-        let mut out = None;
-        loop {
-            let mut vname_len = vname.len() as u32;
-            let mut vtype = 0u32;
-            let mut vdata_len = vdata.len() as u32;
-            let er = unsafe {
-                RegEnumValueW(
-                    h_fx,
-                    v_idx,
-                    Some(windows::core::PWSTR(vname.as_mut_ptr())),
-                    &mut vname_len,
-                    None,
-                    Some(&mut vtype),
-                    Some(vdata.as_mut_ptr()),
-                    Some(&mut vdata_len),
-                )
-            };
-            if er.is_err() {
-                break;
-            }
-            v_idx += 1;
-            let name = String::from_utf16_lossy(&vname[..vname_len as usize]).to_ascii_lowercase();
-            if name == key_name {
-                out = Some((vtype, vdata[..vdata_len as usize].to_vec()));
-                break;
-            }
-        }
-        unsafe {
-            let _ = RegCloseKey(h_fx);
-        }
-        out
+        registry::read_raw(HKEY_LOCAL_MACHINE, &fx_key, &key_name).map(|(t, data)| (t.0, data))
     }
 
     /// Read a `VT_I4` (`i32`) property from an endpoint's `FxProperties` store (read-only, no admin required).
@@ -381,4 +271,48 @@ pub fn write_fx_i32(_endpoint_id: &str, _guid: GuidParts, _pid: u32, _value: i32
 #[cfg(not(windows))]
 pub fn write_fx_f32(_endpoint_id: &str, _guid: GuidParts, _pid: u32, _value: f32) -> Result<()> {
     bail!("Effets audio APO Windows uniquement")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const APO: &str = "{12345678-AAAA-BBBB-CCCC-1234567890AB}";
+
+    #[test]
+    fn only_effect_clsid_slots_count_as_hosting_an_apo() {
+        let cases = [
+            ("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},1", APO, true),
+            ("{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5", APO, true),
+            (
+                "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},7",
+                &APO.to_ascii_lowercase(),
+                true,
+            ),
+            ("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14", APO, true),
+            // OpenGear's own backups of the slots it replaced: not a loaded APO.
+            ("OpenGearBackup_LFX", APO, false),
+            ("OpenGearBackup_SFX", APO, false),
+            ("OpenGearBackup_EFX", APO, false),
+            ("OpenGearBackup_EFX_Modes", APO, false),
+            // Other properties of the same set, or another set, or another APO.
+            ("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},0", APO, false),
+            ("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},4", APO, false),
+            ("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},30", APO, false),
+            ("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},", APO, false),
+            ("{d3993a3f-99c2-4402-b5ec-a92a0367664b},5", APO, false),
+            (
+                "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},7",
+                "{11111111-2222-3333-4444-555555555555}",
+                false,
+            ),
+        ];
+        for (name, value, expected) in cases {
+            assert_eq!(
+                fx_value_references(name, value, APO),
+                expected,
+                "{name} = {value}"
+            );
+        }
+    }
 }

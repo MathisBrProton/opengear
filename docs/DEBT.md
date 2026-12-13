@@ -47,21 +47,47 @@ Pour les règles d'architecture et de sécurité obligatoires, voir [AGENTS.md](
   restent à tester sur matériel physique ; restent également hors périmètre les écrans LCD (Elite LCD /
   iCUE LINK LCD / Nexus), les très anciens claviers/souris NXP-2000 pré-Bragi et l'écriture de macros
   dans la flash HWP.
-  - Platinum/Pro XT/Elite, Asetek et PSU HXi/RMi sont isolés dans le pilote **expérimental**
-    `corsair_cooling` (opt-in). L'encodage du mode « courbe firmware » Platinum n'est pas documenté :
-    un ventilateur hors pilotage manuel (et toute restauration) passe à 100 % fixe, à remplacer par la
-    vraie courbe une fois validée sur matériel.
-  - Le pilotage ventilateurs des hubs Bragi (Commander CORE/DUO, iCUE LINK) reste dans le pilote
-    `corsair` non expérimental, car le même appareil porte l'éclairage déjà supporté. À isoler
-    (option d'activation au niveau de la capacité `Cooling`) tant qu'il n'est pas validé sur matériel.
-- **Studio Voix (APO)** : le détachement restaure les valeurs `FxProperties` écrasées (CLSID,
-  modes, `DisableSysFx`, association), mais pas le propriétaire `TrustedInstaller` ni la DACL
-  d'origine de la clé (prise de possession par les Administrateurs, comme Equalizer APO).
-  L'attache remplace l'EFX du constructeur (beamforming des micros-réseau de portables) et écrit
-  l'APO en EFX **et** LFX : risque de double instanciation à vérifier sur matériel. Restent aussi :
-  latence RNNoise non déclarée par `GetLatency`, remise à zéro de l'état DSP aux bascules, FTZ/DAZ.
+  - Tout le refroidissement Corsair est dans le pilote **expérimental** `corsair_cooling` (opt-in) :
+    hubs Bragi (Commander CORE/DUO, iCUE LINK : appareil distinct `corsair_cooling_bragi_…`,
+    l'éclairage du hub reste dans `corsair`), Platinum/Pro XT/Elite, Asetek et PSU HXi/RMi. L'encodage
+    du mode « courbe firmware » Platinum n'est pas documenté : un ventilateur hors pilotage manuel (et
+    toute restauration) passe à 100 % fixe, à remplacer par la vraie courbe une fois validée sur matériel.
+  - À confirmer sur matériel (tests `#[ignore]` `hardware_*_round_trip`, voir
+    [corsair_cooling.md](protocols/corsair_cooling.md)) : en-têtes réels des tables Bragi, prise en
+    charge du tampon 1 par les hubs, liste complète des types de connexion (un type inconnu reçoit le
+    plancher pompe 45 %), effet du mode éclairage matériel sur les consignes, relecture du registre
+    PAGE des alimentations, écho d'opcode des écritures Asetek. Les PropertyId Bragi
+    ([corsair_bragi.md](protocols/corsair_bragi.md)) viennent de l'énumération iCUE 5, sans trace USB.
+- **Studio Voix (APO)** — corrigé, reste à valider sur matériel / dans `audiodg.exe` :
+  - l'attache n'écrit qu'**un** emplacement (EFX, sinon SFX, sinon MFX ; LFX seul sur un point de
+    terminaison « ancien style ») et refuse plutôt que de remplacer un APO constructeur ; le
+    détachement restaure valeurs, propriétaire et DACL d'origine. Non vérifié : chargement réel de la
+    DLL en SFX/MFX, restauration du propriétaire `TrustedInstaller` (test `#[ignore]`, admin). Un
+    micro laissé par une ancienne version d'OpenGear n'a plus ses droits d'origine à restaurer ;
+  - la chaîne DSP vit dans la DLL (`tools/opengear-audio-apo/src/dsp.rs`) : latence constante de
+    20 ms déclarée par `GetLatency` (48 kHz, y compris DSP coupé, pour ne jamais faire sauter le
+    son), remise à zéro et fondu de 10 ms aux bascules, FTZ/DAZ, vrai limiteur à -1 dBFS, de-esser
+    à bandes séparées. Non vérifié : prise en compte réelle de la latence par Windows, rendu sonore ;
+  - l'écoute micro est pilotée par événements avec compensation de dérive ; latence et rendu réels
+    à mesurer avec un micro et un casque.
+  - RNNoise est une copie corrigée de `nnnoiseless` 0.5.2 (`tools/opengear-audio-apo/vendor/`,
+    licence BSD conservée) dont les plans FFT sont construits hors du thread audio : à
+    resynchroniser à la main si l'amont évolue (un test compare la sortie à la version amont).
 - **RAM ENE** : mode direct par LED RAM ENE (seul le registre uniforme `REG_DIRECT = 0` est utilisé
   sans fiche ENE détaillée) reste à compléter.
+- **Logitech** : corrections faites à partir des spécifications HID++ publiques (molette `0x2121`,
+  rétroéclairage `0x1982`, égaliseur `0x8310` en persistance RAM + EEPROM). Restent sans source
+  publique et à confirmer par capture : ANC `0x0605` (utilisé seulement s'il figure dans la table de
+  fonctions, mode relu après écriture), disposition des bandes de l'égaliseur Centurion `0x0636`
+  (repli sur les anciennes bornes ±12 dB si l'info est illisible), rétroéclairage clavier `0x1983`.
+  Deux fiches viennent à l'origine de sources tierces (bytecode des macros `0x8100`, retour micro du
+  G PRO X) et doivent être re-dérivées : voir la section Provenance de
+  [logitech_ghub.md](protocols/logitech_ghub.md). Une souris déjà détournée par l'ancien bug de la
+  molette `0x2121` le reste jusqu'à sa remise sous tension.
+- **Sauvegardes flash** : rangées par appareil (`<magasin>\<clé appareil>\`), la plus ancienne
+  (l'origine) et la plus récente ne sont jamais supprimées ; les anciennes sauvegardes à la racine
+  restent listées et restaurables. Logitech identifie l'appareil par VID/PID, index récepteur et
+  modèle (pas de numéro de série lu) : deux souris identiques au même index partagent un dossier.
 - **Pilote Razer (`opengear-razer`, expérimental, non testé sur matériel)** : protocole générique
   90 octets uniquement (177 appareils). Non pris en charge : casques Kraken, contrôleur ARGB, AIO
   Hanbo, modèles « custom », appareils relayés par un récepteur sans fil, maintien d'éclairage des

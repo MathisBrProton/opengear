@@ -17,8 +17,8 @@ pub use device::{
     CorsairMouseCaps,
 };
 pub use hwp::{
-    CorsairFlashBackup, HwpLightingKind, HwpLightingLayer, HwpProfileInfo, corsair_backup_path_for,
-    list_corsair_backups, restore_corsair_backup,
+    CorsairFlashBackup, HwpLightingKind, HwpLightingLayer, HwpProfileInfo, corsair_backup_key,
+    corsair_backup_path_for, list_corsair_backups, restore_corsair_backup,
 };
 pub use k70_tkl::{CorsairKeyboard, CorsairKeyboardInfo, LightingEndpoint};
 pub use keymap::{

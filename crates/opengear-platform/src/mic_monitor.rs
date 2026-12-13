@@ -5,26 +5,37 @@
 //! endpoint using
 //! `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY` so any
 //! sample-rate or channel mismatch (e.g. 96 kHz mono mic -> 48 kHz stereo headset) is
-//! transparently converted by Windows WASAPI with zero pitch shift or stutter.
+//! transparently converted by Windows WASAPI.
+//!
+//! Both streams are event-driven with 20 ms buffers. The microphone and the headset run on
+//! different clocks, so a [`DriftController`] keeps the playback queue at a fixed target by
+//! dropping or repeating single frames spread through each packet: latency never builds up.
 
 #[cfg(windows)]
 mod imp {
-    use anyhow::{Result, bail};
+    use super::{DriftController, push_adjusted};
+    use crate::wasapi::{self, CaptureStream, Event};
+    use anyhow::{Context, Result, bail};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
     use windows::Win32::Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
-        IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient,
+        IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
+        eRender,
     };
     use windows::Win32::System::Com::{
-        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-        CoUninitialize,
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     };
-    use windows::core::{GUID, HSTRING};
+    use windows::core::HSTRING;
+
+    /// Live monitor buffers: 20 ms (100 ns units). Small so the loopback stays near-live; the
+    /// drift controller, not buffer slack, absorbs clock drift.
+    const MONITOR_BUFFER_HNS: i64 = 200_000;
+    /// Calibration only measures, latency is irrelevant: 100 ms of slack, polled.
+    const CALIBRATION_BUFFER_HNS: i64 = 1_000_000;
 
     pub struct MicMonitor {
         stop: Arc<AtomicBool>,
@@ -78,7 +89,7 @@ mod imp {
 
     /// The microphone OpenGear's APO is attached to (the one calibration must measure and the
     /// live test must play back), else the Windows default microphone.
-    unsafe fn capture_device(enumerator: &IMMDeviceEnumerator) -> Result<IMMDevice> {
+    fn capture_device(enumerator: &IMMDeviceEnumerator) -> Result<IMMDevice> {
         if let Some(guid) = crate::voice_apo::attached_endpoint_guid() {
             // Capture endpoint ids are `{0.0.1.00000000}.{endpoint-guid}`.
             let id = HSTRING::from(format!("{{0.0.1.00000000}}.{guid}"));
@@ -92,178 +103,134 @@ mod imp {
         Ok(unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)? })
     }
 
-    const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
-    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
-        GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
-
-    /// 32-bit IEEE float samples (plain or `WAVE_FORMAT_EXTENSIBLE`): a 32-bit integer mix
-    /// format must not be read as floats.
-    unsafe fn is_float32(fmt: *const WAVEFORMATEX) -> bool {
-        let f = unsafe { &*fmt };
-        if f.wBitsPerSample != 32 {
-            return false;
-        }
-        match f.wFormatTag {
-            WAVE_FORMAT_IEEE_FLOAT => true,
-            WAVE_FORMAT_EXTENSIBLE if f.cbSize >= 22 => {
-                let ext = unsafe { &*(fmt as *const WAVEFORMATEXTENSIBLE) };
-                let sub = unsafe { std::ptr::addr_of!(ext.SubFormat).read_unaligned() };
-                sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
-            }
-            _ => false,
-        }
+    /// Open (not start) the microphone calibration and the live test use.
+    fn open_mic(buffer_hns: i64, event_driven: bool) -> Result<CaptureStream> {
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+                .context("IMMDeviceEnumerator indisponible")?;
+        let dev = capture_device(&enumerator).context("Aucun microphone détecté")?;
+        wasapi::open_capture(&dev, buffer_hns, event_driven)
+            .context("Initialisation capture micro WASAPI échouée")
     }
 
     fn run_loop(stop: Arc<AtomicBool>, ready: std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let res = run_wasapi(&stop, &ready);
-            if let Err(ref e) = res {
-                let _ = ready.send(Err(anyhow::anyhow!("{e}")));
-            }
-            CoUninitialize();
-            res
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let res = run_wasapi(&stop, &ready);
+        if let Err(ref e) = res {
+            // Lost when `ready` already got `Ok` (the receiver is gone by then).
+            let _ = ready.send(Err(anyhow::anyhow!("{e:#}")));
         }
+        unsafe { CoUninitialize() };
+        res
     }
 
-    unsafe fn run_wasapi(
-        stop: &AtomicBool,
-        ready: &std::sync::mpsc::Sender<Result<()>>,
-    ) -> Result<()> {
+    /// Render client in the capture format (WASAPI converts rate and channels), event-driven
+    /// when the endpoint accepts it.
+    fn open_render(cap: &CaptureStream) -> Result<(IAudioClient, Option<Event>)> {
         let enumerator: IMMDeviceEnumerator =
-            match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
-                Ok(e) => e,
-                Err(e) => {
-                    let msg = format!("IMMDeviceEnumerator indisponible : {e}");
-                    let _ = ready.send(Err(anyhow::anyhow!(msg.clone())));
-                    bail!(msg);
-                }
-            };
-
-        let cap_dev = match unsafe { capture_device(&enumerator) } {
-            Ok(d) => d,
-            Err(e) => {
-                let msg = format!("Aucun microphone détecté : {e}");
-                let _ = ready.send(Err(anyhow::anyhow!(msg.clone())));
-                bail!(msg);
-            }
-        };
-        let ren_dev = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
-            Ok(d) => d,
-            Err(e) => {
-                let msg = format!("Aucune sortie casque/haut-parleur par défaut : {e}");
-                let _ = ready.send(Err(anyhow::anyhow!(msg.clone())));
-                bail!(msg);
-            }
-        };
-
-        let cap_client: IAudioClient = unsafe { cap_dev.Activate(CLSCTX_ALL, None)? };
-        let ren_client: IAudioClient = unsafe { ren_dev.Activate(CLSCTX_ALL, None)? };
-
-        let cap_fmt_ptr = unsafe { cap_client.GetMixFormat()? };
-        let frame_bytes = unsafe { (*cap_fmt_ptr).nBlockAlign as usize }.max(1);
-        let cap_rate = unsafe { (*cap_fmt_ptr).nSamplesPerSec };
-
-        // 100 ms shared buffer so minor OS scheduling jitter never causes underruns/glitches.
-        let buf_100ns = 1_000_000i64;
-        let init_cap = unsafe {
-            cap_client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, buf_100ns, 0, cap_fmt_ptr, None)
-        };
-        // Initialize render using the EXACT capture format + WASAPI high-quality auto-converter
-        // so sample-rate (e.g. 96 kHz -> 48 kHz) and channel count (mono -> stereo) match 100%.
-        let ren_flags =
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        let init_ren = unsafe {
-            ren_client.Initialize(
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+        let dev = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            .context("Aucune sortie casque/haut-parleur par défaut")?;
+        let convert = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        let client: IAudioClient = unsafe { dev.Activate(CLSCTX_ALL, None)? };
+        let evented = unsafe {
+            client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
-                ren_flags,
-                buf_100ns,
+                convert | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                MONITOR_BUFFER_HNS,
                 0,
-                cap_fmt_ptr,
+                cap.format_ptr(),
                 None,
             )
         };
+        if evented.is_ok() {
+            let ev = Event::new()?;
+            unsafe { client.SetEventHandle(ev.handle())? };
+            return Ok((client, Some(ev)));
+        }
+        // An endpoint that refuses event mode with format conversion: the capture event then
+        // paces the render writes too (a fresh client, the failed one cannot be reused).
+        let client: IAudioClient = unsafe { dev.Activate(CLSCTX_ALL, None)? };
         unsafe {
-            CoTaskMemFree(Some(cap_fmt_ptr as *const _));
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                convert,
+                MONITOR_BUFFER_HNS,
+                0,
+                cap.format_ptr(),
+                None,
+            )
         }
-        if let Err(e) = init_cap {
-            let msg = format!("Initialisation capture micro WASAPI échouée : {e}");
-            let _ = ready.send(Err(anyhow::anyhow!(msg.clone())));
-            bail!(msg);
-        }
-        if let Err(e) = init_ren {
-            let msg = format!("Initialisation sortie audio WASAPI échouée : {e}");
-            let _ = ready.send(Err(anyhow::anyhow!(msg.clone())));
-            bail!(msg);
-        }
+        .context("Initialisation sortie audio WASAPI échouée")?;
+        Ok((client, None))
+    }
 
-        let cap_svc: IAudioCaptureClient = unsafe { cap_client.GetService()? };
+    fn run_wasapi(stop: &AtomicBool, ready: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
+        let cap = open_mic(MONITOR_BUFFER_HNS, true)?;
+        let (ren_client, ren_event) = open_render(&cap)?;
         let ren_svc: IAudioRenderClient = unsafe { ren_client.GetService()? };
         let ren_buf_frames = unsafe { ren_client.GetBufferSize()? };
+        let frame_bytes = cap.block_align;
 
-        // Pre-fill 20 ms of silence into the render buffer so playback never underruns on start.
-        let prefill_frames = ((cap_rate / 50).max(1)).min(ren_buf_frames / 2);
-        if let Ok(out_ptr) = unsafe { ren_svc.GetBuffer(prefill_frames) } {
-            let _ = unsafe {
-                std::ptr::write_bytes(out_ptr, 0, (prefill_frames as usize) * frame_bytes);
-                ren_svc.ReleaseBuffer(prefill_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
-            };
+        // Target queue (FIFO + render buffer): 30 ms, a 10 ms engine period of jitter on each
+        // side of a 10 ms packet, capped by what the render buffer holds.
+        let target = (cap.sample_rate * 3 / 100).clamp(1, ren_buf_frames.max(1));
+        let mut drift = DriftController::new(target);
+
+        // Pre-fill silence up to the target so playback starts without an underrun.
+        if let Ok(out_ptr) = unsafe { ren_svc.GetBuffer(target) } {
+            unsafe {
+                std::ptr::write_bytes(out_ptr, 0, target as usize * frame_bytes);
+                let _ = ren_svc.ReleaseBuffer(target, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+            }
         }
 
         unsafe {
-            cap_client.Start()?;
+            cap.client.Start()?;
             ren_client.Start()?;
         }
         let _ = ready.send(Ok(()));
 
+        let events: Vec<&Event> = cap.event.iter().chain(ren_event.iter()).collect();
+        let mut fifo: Vec<u8> = Vec::new();
+        let mut block: Vec<u8> = Vec::new();
         while !stop.load(Ordering::Acquire) {
-            loop {
-                let pkt_len = unsafe { cap_svc.GetNextPacketSize().unwrap_or(0) };
-                if pkt_len == 0 {
-                    break;
-                }
-                let mut data_ptr = std::ptr::null_mut();
-                let mut num_frames = 0u32;
-                let mut flags = 0u32;
-                if unsafe {
-                    cap_svc.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
-                }
-                .is_err()
-                {
-                    break;
-                }
+            // Wakes once per engine period; the timeout only lets `stop` through.
+            wasapi::wait_any(&events, 200);
 
-                let silent =
-                    (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
-                let pad = unsafe { ren_client.GetCurrentPadding().unwrap_or(ren_buf_frames) };
-                let avail = ren_buf_frames.saturating_sub(pad);
-                let to_write = num_frames.min(avail);
-
-                if to_write > 0
-                    && let Ok(out_ptr) = unsafe { ren_svc.GetBuffer(to_write) }
-                {
-                    let byte_len = (to_write as usize) * frame_bytes;
-                    if silent {
-                        unsafe {
-                            std::ptr::write_bytes(out_ptr, 0, byte_len);
-                        }
-                        let _ = unsafe {
-                            ren_svc.ReleaseBuffer(to_write, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
-                        };
-                    } else {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(data_ptr, out_ptr, byte_len);
-                        }
-                        let _ = unsafe { ren_svc.ReleaseBuffer(to_write, 0) };
-                    }
+            let pad = unsafe { ren_client.GetCurrentPadding().unwrap_or(ren_buf_frames) };
+            cap.drain(|data, frames| {
+                let queued = (fifo.len() / frame_bytes) as u32 + pad;
+                let adjust = drift.adjust(queued, frames);
+                block.clear();
+                match data {
+                    Some(d) => block.extend_from_slice(d),
+                    None => block.resize(frames as usize * frame_bytes, 0),
                 }
-                let _ = unsafe { cap_svc.ReleaseBuffer(num_frames) };
+                // A resync can ask for more than this packet: the rest leaves the FIFO head.
+                let excess = (-adjust - i64::from(frames)).max(0) as usize;
+                let drop_bytes = (excess * frame_bytes).min(fifo.len());
+                fifo.drain(..drop_bytes);
+                push_adjusted(&block, frame_bytes, adjust, &mut fifo);
+            });
+
+            let pad = unsafe { ren_client.GetCurrentPadding().unwrap_or(ren_buf_frames) };
+            let n = ren_buf_frames
+                .saturating_sub(pad)
+                .min((fifo.len() / frame_bytes) as u32);
+            if n > 0
+                && let Ok(out_ptr) = unsafe { ren_svc.GetBuffer(n) }
+            {
+                let bytes = n as usize * frame_bytes;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(fifo.as_ptr(), out_ptr, bytes);
+                    let _ = ren_svc.ReleaseBuffer(n, 0);
+                }
+                fifo.drain(..bytes);
             }
-            thread::sleep(Duration::from_millis(2));
         }
 
-        let _ = unsafe { cap_client.Stop() };
+        let _ = unsafe { cap.client.Stop() };
         let _ = unsafe { ren_client.Stop() };
         Ok(())
     }
@@ -285,46 +252,44 @@ mod imp {
 
     /// Capture raw microphone audio for `duration_ms` and measure ambient noise floor + click peaks.
     pub fn measure_noise_step(duration_ms: u64) -> Result<NoiseSample> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let res = run_noise_step(duration_ms);
-            CoUninitialize();
-            res
-        }
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let res = run_noise_step(duration_ms);
+        unsafe { CoUninitialize() };
+        res
     }
 
     /// Capture raw microphone audio for `duration_ms` during speech and compute optimal voice DSP params.
     pub fn measure_voice_step(noise_peak_db: f32, duration_ms: u64) -> Result<CalibrationSummary> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let res = run_voice_step(noise_peak_db, duration_ms);
-            CoUninitialize();
-            res
-        }
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let res = run_voice_step(noise_peak_db, duration_ms);
+        unsafe { CoUninitialize() };
+        res
     }
 
-    unsafe fn run_noise_step(duration_ms: u64) -> Result<NoiseSample> {
-        let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-        let cap_dev = unsafe { capture_device(&enumerator)? };
-        let cap_client: IAudioClient = unsafe { cap_dev.Activate(CLSCTX_ALL, None)? };
-        let fmt_ptr = unsafe { cap_client.GetMixFormat()? };
-        let ch = unsafe { (*fmt_ptr).nChannels as usize }.max(1);
-        let float32 = unsafe { is_float32(fmt_ptr) };
-        let init = unsafe {
-            cap_client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, fmt_ptr, None)
-        };
-        unsafe {
-            CoTaskMemFree(Some(fmt_ptr as *const _));
-        }
-        init?;
-        if !float32 {
+    /// Calibration capture in 32-bit float, started.
+    fn start_calibration_capture() -> Result<CaptureStream> {
+        let cap = open_mic(CALIBRATION_BUFFER_HNS, false)?;
+        if !cap.float32 {
             bail!("Format micro 32-bit float requis pour la calibration");
         }
-        let cap_svc: IAudioCaptureClient = unsafe { cap_client.GetService()? };
-        unsafe {
-            cap_client.Start()?;
+        unsafe { cap.client.Start()? };
+        Ok(cap)
+    }
+
+    /// Peak and RMS of the first channel of a packet.
+    fn first_channel_levels(data: &[u8], channels: usize, frames: u32) -> (f32, f32) {
+        let mut sum_sq = 0.0f32;
+        let mut peak = 0.0f32;
+        for s in wasapi::f32_samples(data).step_by(channels) {
+            sum_sq += s * s;
+            peak = peak.max(s.abs());
         }
+        (peak, (sum_sq / frames as f32).sqrt())
+    }
+
+    fn run_noise_step(duration_ms: u64) -> Result<NoiseSample> {
+        let cap = start_calibration_capture()?;
+        let ch = cap.channels;
         let start = std::time::Instant::now();
         let dur = Duration::from_millis(duration_ms.clamp(500, 10_000));
         let warmup = Duration::from_millis(350);
@@ -332,39 +297,19 @@ mod imp {
         let mut rms_vals: Vec<f32> = Vec::with_capacity(400);
         while start.elapsed() < dur {
             let past_warmup = start.elapsed() >= warmup;
-            loop {
-                let pkt = unsafe { cap_svc.GetNextPacketSize().unwrap_or(0) };
-                if pkt == 0 {
-                    break;
-                }
-                let mut ptr = std::ptr::null_mut();
-                let mut frames = 0u32;
-                let mut flags = 0u32;
-                if unsafe { cap_svc.GetBuffer(&mut ptr, &mut frames, &mut flags, None, None) }
-                    .is_err()
+            cap.drain(|data, frames| {
+                if let Some(data) = data
+                    && past_warmup
+                    && frames > 0
                 {
-                    break;
-                }
-                let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || ptr.is_null();
-                if past_warmup && !silent && frames > 0 {
-                    let samples = unsafe {
-                        std::slice::from_raw_parts(ptr as *const f32, (frames as usize) * ch)
-                    };
-                    let mut sum_sq = 0.0f32;
-                    let mut peak = 0.0f32;
-                    for f in 0..(frames as usize) {
-                        let s = samples[f * ch];
-                        sum_sq += s * s;
-                        peak = peak.max(s.abs());
-                    }
+                    let (peak, rms) = first_channel_levels(data, ch, frames);
                     peaks.push(peak);
-                    rms_vals.push((sum_sq / frames as f32).sqrt());
+                    rms_vals.push(rms);
                 }
-                let _ = unsafe { cap_svc.ReleaseBuffer(frames) };
-            }
+            });
             thread::sleep(Duration::from_millis(5));
         }
-        let _ = unsafe { cap_client.Stop() };
+        let _ = unsafe { cap.client.Stop() };
         let to_db = |v: f32| 20.0 * v.max(1e-6).log10();
         peaks.sort_by(|a, b| a.total_cmp(b));
         rms_vals.sort_by(|a, b| a.total_cmp(b));
@@ -376,29 +321,10 @@ mod imp {
         })
     }
 
-    unsafe fn run_voice_step(noise_peak_db: f32, duration_ms: u64) -> Result<CalibrationSummary> {
-        let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-        let cap_dev = unsafe { capture_device(&enumerator)? };
-        let cap_client: IAudioClient = unsafe { cap_dev.Activate(CLSCTX_ALL, None)? };
-        let fmt_ptr = unsafe { cap_client.GetMixFormat()? };
-        let ch = unsafe { (*fmt_ptr).nChannels as usize }.max(1);
-        let sr = unsafe { (*fmt_ptr).nSamplesPerSec as f32 }.max(8_000.0);
-        let float32 = unsafe { is_float32(fmt_ptr) };
-        let init = unsafe {
-            cap_client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, fmt_ptr, None)
-        };
-        unsafe {
-            CoTaskMemFree(Some(fmt_ptr as *const _));
-        }
-        init?;
-        if !float32 {
-            bail!("Format micro 32-bit float requis pour la calibration");
-        }
-        let cap_svc: IAudioCaptureClient = unsafe { cap_client.GetService()? };
-        unsafe {
-            cap_client.Start()?;
-        }
+    fn run_voice_step(noise_peak_db: f32, duration_ms: u64) -> Result<CalibrationSummary> {
+        let cap = start_calibration_capture()?;
+        let ch = cap.channels;
+        let sr = (cap.sample_rate as f32).max(8_000.0);
         let start = std::time::Instant::now();
         let dur = Duration::from_millis(duration_ms.clamp(500, 10_000));
         let warmup = Duration::from_millis(400);
@@ -420,57 +346,34 @@ mod imp {
 
         while start.elapsed() < dur {
             let past_warmup = start.elapsed() >= warmup;
-            loop {
-                let pkt = unsafe { cap_svc.GetNextPacketSize().unwrap_or(0) };
-                if pkt == 0 {
-                    break;
+            cap.drain(|data, frames| {
+                let Some(data) = data.filter(|_| past_warmup && frames > 0) else {
+                    return;
+                };
+                let (peak, rms) = first_channel_levels(data, ch, frames);
+                if rms < active_thresh {
+                    return;
                 }
-                let mut ptr = std::ptr::null_mut();
-                let mut frames = 0u32;
-                let mut flags = 0u32;
-                if unsafe { cap_svc.GetBuffer(&mut ptr, &mut frames, &mut flags, None, None) }
-                    .is_err()
-                {
-                    break;
+                active_frames += 1;
+                all_rms.push(rms);
+                all_peaks.push(peak);
+                for s in wasapi::f32_samples(data).step_by(ch) {
+                    lp1 += a_low * (s - lp1);
+                    lp2 += a_high * (s - lp2);
+                    lp3 += a_sib * (s - lp3);
+                    let low = lp1;
+                    let mid = lp2 - lp1;
+                    let high = s - lp2;
+                    let sib = s - lp3;
+                    low_e += f64::from(low * low);
+                    mid_e += f64::from(mid * mid);
+                    high_e += f64::from(high * high);
+                    sib_e += f64::from(sib * sib);
                 }
-                let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || ptr.is_null();
-                if past_warmup && !silent && frames > 0 {
-                    let samples = unsafe {
-                        std::slice::from_raw_parts(ptr as *const f32, (frames as usize) * ch)
-                    };
-                    let mut sum_sq = 0.0f32;
-                    let mut peak = 0.0f32;
-                    for f in 0..(frames as usize) {
-                        let s = samples[f * ch];
-                        sum_sq += s * s;
-                        peak = peak.max(s.abs());
-                    }
-                    let rms = (sum_sq / frames as f32).sqrt();
-                    if rms >= active_thresh {
-                        active_frames += 1;
-                        all_rms.push(rms);
-                        all_peaks.push(peak);
-                        for f in 0..(frames as usize) {
-                            let s = samples[f * ch];
-                            lp1 += a_low * (s - lp1);
-                            lp2 += a_high * (s - lp2);
-                            lp3 += a_sib * (s - lp3);
-                            let low = lp1;
-                            let mid = lp2 - lp1;
-                            let high = s - lp2;
-                            let sib = s - lp3;
-                            low_e += f64::from(low * low);
-                            mid_e += f64::from(mid * mid);
-                            high_e += f64::from(high * high);
-                            sib_e += f64::from(sib * sib);
-                        }
-                    }
-                }
-                let _ = unsafe { cap_svc.ReleaseBuffer(frames) };
-            }
+            });
             thread::sleep(Duration::from_millis(5));
         }
-        let _ = unsafe { cap_client.Stop() };
+        let _ = unsafe { cap.client.Stop() };
 
         if active_frames < 8 {
             bail!(
@@ -640,9 +543,184 @@ pub(crate) fn calibrated_params(m: &VoiceMeasure) -> crate::voice_dsp::VoiceDspP
     .sanitized()
 }
 
+/// Keeps the live monitor's playback queue (frames waiting in the FIFO + render buffer) at a
+/// target level while the microphone and headset clocks drift apart (typically ±0.01–0.5 %).
+///
+/// The queue is smoothed, and its relative error to the target sets a correction ratio
+/// (proportional, capped at [`DriftController::MAX_RATIO`]), turned into whole frames to drop
+/// (queue too long) or repeat (too short). At a constant drift `d` the queue settles at
+/// `target × (1 ± d / GAIN)`. A queue beyond [`DriftController::max_queue`] (start-up burst,
+/// device stall) is cut back to the target at once: latency never accumulates.
+#[derive(Debug, Clone)]
+pub(crate) struct DriftController {
+    target: f64,
+    avg: f64,
+    carry: f64,
+}
+
+impl DriftController {
+    /// Smoothing factor of the queue measurement, per packet (~10 packets time constant).
+    const SMOOTHING: f64 = 0.1;
+    /// Correction ratio per unit of relative queue error.
+    const GAIN: f64 = 0.1;
+    /// Never correct by more than one frame in 100 (twice the worst expected drift).
+    const MAX_RATIO: f64 = 0.01;
+
+    pub fn new(target_frames: u32) -> Self {
+        let target = f64::from(target_frames.max(1));
+        Self {
+            target,
+            avg: target,
+            carry: 0.0,
+        }
+    }
+
+    /// Hard limit on the queue: three times the target.
+    pub fn max_queue(&self) -> u32 {
+        (self.target * 3.0) as u32
+    }
+
+    /// `queued`: frames waiting for playback when a packet of `packet_frames` arrives. Returns
+    /// how many frames to add to that packet (> 0: repeat) or remove (< 0: drop; beyond the
+    /// packet size only on a resync).
+    pub fn adjust(&mut self, queued: u32, packet_frames: u32) -> i64 {
+        let q = f64::from(queued);
+        if queued > self.max_queue() {
+            self.avg = self.target;
+            self.carry = 0.0;
+            return -((q - self.target).round() as i64);
+        }
+        self.avg += Self::SMOOTHING * (q - self.avg);
+        let err = (self.avg - self.target) / self.target;
+        let ratio = (Self::GAIN * err).clamp(-Self::MAX_RATIO, Self::MAX_RATIO);
+        self.carry += ratio * f64::from(packet_frames);
+        let whole = self.carry.trunc();
+        self.carry -= whole;
+        -(whole as i64)
+    }
+}
+
+/// Append the whole frames of `packet` to `out`, dropping (`adjust` < 0) or repeating
+/// (`adjust` > 0) `|adjust|` single frames (at most the packet size) spread evenly through it,
+/// so each correction is one inaudible sample step rather than a gap.
+pub(crate) fn push_adjusted(packet: &[u8], frame_bytes: usize, adjust: i64, out: &mut Vec<u8>) {
+    let frame_bytes = frame_bytes.max(1);
+    let frames = packet.len() / frame_bytes;
+    let n = (adjust.unsigned_abs() as usize).min(frames);
+    let mut next = 0usize;
+    for (f, frame) in packet.chunks_exact(frame_bytes).enumerate() {
+        // Frame indices (2i + 1) * frames / (2n) are distinct because frames / n >= 1.
+        if next < n && f == (2 * next + 1) * frames / (2 * n) {
+            next += 1;
+            if adjust < 0 {
+                continue;
+            }
+            out.extend_from_slice(frame);
+        }
+        out.extend_from_slice(frame);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Simulate `secs` of a 48 kHz monitor whose microphone clock runs `offset` faster
+    /// (positive) or slower than the headset: 10 ms capture packets, 10 ms render reads.
+    /// Returns (min, max) queue seen at packet arrival after a 20 s settling time, and
+    /// the number of render underruns and resyncs over the whole run.
+    fn simulate(offset: f64, secs: u64) -> (u32, u32, u32, u32) {
+        const RATE: f64 = 48_000.0;
+        const PACKET: u32 = 480;
+        let target = 1_440u32; // 30 ms
+        let mut ctl = DriftController::new(target);
+        let mut queued = i64::from(target);
+        let mut cap_acc = 0.0f64;
+        let (mut lo, mut hi, mut underruns, mut resyncs) = (u32::MAX, 0u32, 0u32, 0u32);
+        // 0.1 ms steps; render reads 480 frames every 10 ms, offset by 5 ms.
+        for step in 0..secs * 10_000 {
+            cap_acc += RATE * (1.0 + offset) / 10_000.0;
+            if cap_acc >= f64::from(PACKET) {
+                cap_acc -= f64::from(PACKET);
+                let q = queued as u32;
+                if step > 200_000 {
+                    lo = lo.min(q);
+                    hi = hi.max(q);
+                }
+                let adj = ctl.adjust(q, PACKET);
+                if adj < -i64::from(PACKET) {
+                    resyncs += 1;
+                }
+                queued = (queued + i64::from(PACKET) + adj).max(0);
+            }
+            if step % 100 == 50 {
+                if queued < i64::from(PACKET) {
+                    underruns += 1;
+                }
+                queued = (queued - i64::from(PACKET)).max(0);
+            }
+        }
+        (lo, hi, underruns, resyncs)
+    }
+
+    #[test]
+    fn drift_of_half_a_percent_keeps_the_queue_bounded() {
+        for offset in [0.005, -0.005, 0.0005, 0.0] {
+            let (lo, hi, underruns, resyncs) = simulate(offset, 600);
+            assert_eq!(underruns, 0, "offset {offset}: underruns");
+            assert_eq!(resyncs, 0, "offset {offset}: resyncs");
+            // Within ±25 % of the 30 ms target, minus/plus one 10 ms packet of sawtooth.
+            assert!(lo >= 1_440 * 3 / 4 - 480, "offset {offset}: min {lo}");
+            assert!(hi <= 1_440 * 5 / 4 + 480, "offset {offset}: max {hi}");
+        }
+    }
+
+    #[test]
+    fn drift_correction_never_exceeds_one_percent() {
+        let mut ctl = DriftController::new(1_440);
+        let mut total = 0i64;
+        for _ in 0..100 {
+            // Queue stuck 60 % above target (below the resync limit).
+            total += ctl.adjust(2_300, 480);
+        }
+        assert!(total < 0, "must drop frames");
+        assert!(total.abs() <= 480, "{total} frames over 48 000");
+    }
+
+    #[test]
+    fn runaway_queue_is_cut_back_to_target_at_once() {
+        let mut ctl = DriftController::new(1_440);
+        assert_eq!(ctl.adjust(10_000, 480), -(10_000 - 1_440));
+        // Back to normal right after.
+        assert_eq!(ctl.adjust(1_440, 480), 0);
+    }
+
+    #[test]
+    fn frames_are_dropped_or_repeated_whole_and_spread() {
+        // 10 frames of 2 bytes: frame i = [i, i].
+        let packet: Vec<u8> = (0..10u8).flat_map(|i| [i, i]).collect();
+        let mut out = Vec::new();
+        push_adjusted(&packet, 2, 0, &mut out);
+        assert_eq!(out, packet);
+
+        out.clear();
+        push_adjusted(&packet, 2, -2, &mut out);
+        let frames: Vec<u8> = out.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
+        assert_eq!(frames, [0, 1, 3, 4, 5, 6, 8, 9]);
+
+        out.clear();
+        push_adjusted(&packet, 2, 2, &mut out);
+        let frames: Vec<u8> = out.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
+        assert_eq!(frames, [0, 1, 2, 2, 3, 4, 5, 6, 7, 7, 8, 9]);
+
+        // Asking for more than the packet drops it entirely (resync), never panics.
+        out.clear();
+        push_adjusted(&packet, 2, -50, &mut out);
+        assert!(out.is_empty());
+        out.clear();
+        push_adjusted(&packet, 2, 50, &mut out);
+        assert_eq!(out.len(), packet.len() * 2);
+    }
 
     fn measure(noise_peak_db: f32, voice_rms_db: f32) -> VoiceMeasure {
         VoiceMeasure {

@@ -9,7 +9,12 @@ name = "opengear_audio_apo"
 crate-type = ["cdylib"]
 
 [dependencies]
-nnnoiseless = "0.5"
+# Patched copy: allocation-free on the audio thread (see vendor/nnnoiseless/Cargo.toml).
+nnnoiseless = { path = "vendor/nnnoiseless" }
+
+[dev-dependencies]
+# Unpatched upstream, only to prove the vendored patch produces the same output.
+nnnoiseless-upstream = { package = "nnnoiseless", version = "=0.5.2", default-features = false }
 
 [profile.release]
 opt-level = 3
@@ -18,3 +23,4 @@ codegen-units = 1
 strip = true
 
 [workspace]
+exclude = ["vendor"]
