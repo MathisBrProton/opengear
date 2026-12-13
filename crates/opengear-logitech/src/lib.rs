@@ -6,6 +6,8 @@ pub mod keyboard;
 pub mod model;
 pub mod mouse;
 pub mod onboard;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
 
 pub use features::{FeatureEntry, feature_name};
 pub use headset::{EQ_PRESETS, EqPreset, EqualizerInfo, LogitechHeadset, LogitechHeadsetInfo};

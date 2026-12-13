@@ -11,3 +11,11 @@ serde.workspace = true
 tracing.workspace = true
 opengear-core.workspace = true
 opengear-platform.workspace = true
+
+[features]
+# Simulated SMBus / ENE RAM bench for the lab (`opengear_mainboard::sim`); test builds only.
+sim = ["opengear-core/sim"]
+
+[dev-dependencies]
+# The sim module is also compiled for this crate's own tests.
+opengear-core = { workspace = true, features = ["sim"] }

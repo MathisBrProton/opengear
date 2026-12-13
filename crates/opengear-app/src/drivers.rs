@@ -55,3 +55,37 @@ pub fn ram_rgb() -> RamRgb {
         Box::new(OpenRgbRamBackend),
     ])
 }
+
+/// Simulated hardware benches for the lab (`src/lab`, test-only): the vendor crates' `sim`
+/// modules are reached through here like the real drivers.
+#[cfg(test)]
+pub(crate) mod sim {
+    use opengear_core::driver::Driver;
+    use opengear_core::sim::SimWorld;
+    pub(crate) use opengear_corsair::sim::SimCorsairSpec;
+    pub(crate) use opengear_logitech::sim::SimMouseSpec;
+
+    /// Both Corsair drivers (`corsair_cooling`, `corsair`) on simulated cooling hardware.
+    pub(crate) fn corsair_bench(specs: &[SimCorsairSpec]) -> (Vec<Box<dyn Driver>>, SimWorld) {
+        opengear_corsair::sim::sim_bench(specs)
+    }
+
+    /// The RAM RGB driver over a simulated SMBus (ENE sticks, SPD, a foreign chip).
+    pub(crate) fn ram_bench(
+        spec: &opengear_mainboard::sim::SimSmbusSpec,
+    ) -> (
+        Vec<Box<dyn Driver>>,
+        std::sync::Arc<opengear_mainboard::sim::SimSmbus>,
+    ) {
+        let (backend, bus) = opengear_mainboard::sim::sim_ram_bench(spec);
+        let driver =
+            opengear_mainboard::RamRgbDriver::new(opengear_mainboard::RamRgb::new(vec![backend]));
+        (vec![Box::new(driver)], bus)
+    }
+
+    /// The Logitech driver on one simulated wired HID++ 2.0 mouse with onboard memory.
+    pub(crate) fn logitech_mouse_bench(spec: SimMouseSpec) -> (Vec<Box<dyn Driver>>, SimWorld) {
+        let (driver, world) = opengear_logitech::sim::sim_mouse_bench(spec);
+        (vec![driver], world)
+    }
+}

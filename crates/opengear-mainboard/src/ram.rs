@@ -591,6 +591,16 @@ impl Lighting for RamRgbDevice {
             })
             .collect();
         match self.ram.apply_direct(&direct_req) {
+            // A skipped stick (fingerprint lost, port busy) did not get the frame: report it and
+            // keep nothing cached, so the next frame (identical or not) is sent again.
+            Ok(Some(n)) if n < direct_req.len() => {
+                let err = anyhow::anyhow!(
+                    "Trame RAM RGB incomplète : {n}/{} barrette(s) mise(s) à jour",
+                    direct_req.len()
+                );
+                warn!(?err, "Échec trame Direct per-LED RAM RGB");
+                return Err(err);
+            }
             Ok(Some(_)) => {
                 for (idx, slice) in slices {
                     if let Some(prev) = self.last_frames.get_mut(idx) {
@@ -702,55 +712,68 @@ impl Lighting for RamRgbDevice {
     }
 }
 
-/// Whether a port scan probably missed ENE sticks because of transient SMBus contention.
-/// `installed` is the stick count reported by `Win32_PhysicalMemory` (0 when unknown): rescan
-/// while fewer ENE controllers than installed sticks answered. Unknown count: rescan a lone hit
-/// (RGB kits come in pairs). Nothing found on a port: it has no ENE stick, don't slow it down.
-#[cfg_attr(not(windows), allow(dead_code))] // only the Windows PawnIO backend scans SMBus ports
-fn should_rescan_port(found: usize, installed: usize) -> bool {
-    match installed {
-        0 => found == 1,
-        n => found > 0 && found < n,
-    }
-}
-
-/// Merge ENE modules discovered across multiple SMBus ports without duplicating mirrored
-/// addresses (keeping the first port that saw each `address_7bit`).
-#[cfg_attr(not(windows), allow(dead_code))]
-fn merge_port_modules(out: &mut Vec<EneRamModule>, port_modules: Vec<EneRamModule>) {
-    for m in port_modules {
-        if !out
-            .iter()
-            .any(|existing| existing.address_7bit == m.address_7bit)
-        {
-            out.push(m);
-        }
-    }
-}
-
 /// ENE modules on the motherboard SMBus through PawnIO (AMD PIIX4 / Intel I801).
 pub struct PawnIoRamBackend;
 
-#[cfg(windows)]
-mod pawnio_backend {
+/// The ENE scan / apply logic of the SMBus RAM backend, over any `SmbusHost`.
+/// Compiled where something drives it: PawnIO (Windows) and the lab.
+#[cfg(any(windows, test, feature = "sim"))]
+pub(crate) mod smbus_backend {
     use super::*;
     use crate::ene;
-    use crate::smbus::{PawnIoSmbus, SmbusController, lock_smbus};
+    use crate::smbus::SmbusController;
     use anyhow::Context;
 
-    pub(super) fn probe() -> RamProbe {
-        if pawnio_availability() != PawnIoAvailability::Ready {
-            debug!("PawnIO indisponible pour la sonde RAM SMBus");
-            return RamProbe::default();
+    /// What the SMBus RAM backend needs from the machine: the cross-application SMBus mutex, the
+    /// installed stick count and the host controllers with their ports. Production is
+    /// `pawnio_backend::PawnIoHost`; the lab (`crate::sim`) plugs a simulated bus in here so the
+    /// scan / apply logic below runs unchanged against it.
+    pub(crate) trait SmbusHost {
+        type Bus: crate::smbus::SmbusBus;
+        type Lock;
+        /// Hold the SMBus mutex; `None` when another program keeps it.
+        fn lock(&self) -> Option<Self::Lock>;
+        /// Installed sticks (`Win32_PhysicalMemory`), 0 when unknown.
+        fn installed_dimms(&self) -> usize;
+        fn open(&self, controller: SmbusController) -> Result<Self::Bus>;
+        /// Ports to scan on this controller.
+        fn ports(&self, bus: &Self::Bus) -> Vec<u16>;
+        fn select_port(&self, bus: &Self::Bus, port: u16) -> Result<()>;
+    }
+
+    /// Whether a port scan probably missed ENE sticks because of transient SMBus contention.
+    /// `installed` is the stick count reported by `Win32_PhysicalMemory` (0 when unknown): rescan
+    /// while fewer ENE controllers than installed sticks answered. Unknown count: rescan a lone hit
+    /// (RGB kits come in pairs). Nothing found on a port: it has no ENE stick, don't slow it down.
+    pub(super) fn should_rescan_port(found: usize, installed: usize) -> bool {
+        match installed {
+            0 => found == 1,
+            n => found > 0 && found < n,
         }
-        let Some(_lock) = lock_smbus() else {
+    }
+
+    /// Merge ENE modules discovered across multiple SMBus ports without duplicating mirrored
+    /// addresses (keeping the first port that saw each `address_7bit`).
+    pub(super) fn merge_port_modules(out: &mut Vec<EneRamModule>, port_modules: Vec<EneRamModule>) {
+        for m in port_modules {
+            if !out
+                .iter()
+                .any(|existing| existing.address_7bit == m.address_7bit)
+            {
+                out.push(m);
+            }
+        }
+    }
+
+    pub(crate) fn probe<H: SmbusHost>(host: &H) -> RamProbe {
+        let Some(_lock) = host.lock() else {
             warn!("Mutex SMBus occupé : impossible de sonder la RAM via PawnIO");
             return RamProbe::default();
         };
         let mut available = false;
-        let installed = read_physical_dimms().len();
+        let installed = host.installed_dimms();
         for controller in [SmbusController::Piix4, SmbusController::I801] {
-            let bus = match PawnIoSmbus::open(controller) {
+            let bus = match host.open(controller) {
                 Ok(b) => b,
                 Err(err) => {
                     debug!(
@@ -763,8 +786,8 @@ mod pawnio_backend {
             };
             available = true;
             let mut found = Vec::new();
-            for &port in bus.ports() {
-                if let Err(err) = bus.select_port(port) {
+            for port in host.ports(&bus) {
+                if let Err(err) = host.select_port(&bus, port) {
                     debug!(
                         controller = controller.label(),
                         port,
@@ -813,12 +836,15 @@ mod pawnio_backend {
     }
 
     /// Run `f` on each module's controller/port, under the SMBus lock.
-    fn for_each_module<T>(
+    fn for_each_module<H: SmbusHost, T>(
+        host: &H,
         modules: &[T],
         module_of: impl Fn(&T) -> &EneRamModule,
-        mut f: impl FnMut(&PawnIoSmbus, &T) -> Result<bool>,
+        mut f: impl FnMut(&H::Bus, &T) -> Result<bool>,
     ) -> Result<(usize, Vec<String>, Vec<SmbusController>)> {
-        let _lock = lock_smbus().context("Bus SMBus occupé par un autre logiciel")?;
+        let _lock = host
+            .lock()
+            .context("Bus SMBus occupé par un autre logiciel")?;
         let mut applied = 0;
         let mut skipped = Vec::new();
         let mut used = Vec::new();
@@ -830,11 +856,11 @@ mod pawnio_backend {
             if mine.is_empty() {
                 continue;
             }
-            let bus = PawnIoSmbus::open(controller)?;
+            let bus = host.open(controller)?;
             used.push(controller);
             for t in mine {
                 let m = module_of(t);
-                if bus.select_port(m.bus_arg).is_err() {
+                if host.select_port(&bus, m.bus_arg).is_err() {
                     skipped.push(format!(
                         "0x{:02X} (port {} inaccessible)",
                         m.address_7bit, m.bus_arg
@@ -851,8 +877,14 @@ mod pawnio_backend {
         Ok((applied, skipped, used))
     }
 
-    pub(super) fn apply(modules: &[&EneRamModule], effect: &RamEffect) -> Result<String> {
-        let _lock = lock_smbus().context("Bus SMBus occupé par un autre logiciel")?;
+    pub(crate) fn apply<H: SmbusHost>(
+        host: &H,
+        modules: &[&EneRamModule],
+        effect: &RamEffect,
+    ) -> Result<String> {
+        let _lock = host
+            .lock()
+            .context("Bus SMBus occupé par un autre logiciel")?;
         let mut applied = 0usize;
         let mut used = Vec::new();
         for controller in [SmbusController::Piix4, SmbusController::I801] {
@@ -864,7 +896,7 @@ mod pawnio_backend {
             if mine.is_empty() {
                 continue;
             }
-            let bus = PawnIoSmbus::open(controller)?;
+            let bus = host.open(controller)?;
             used.push(controller);
             let mut ports: Vec<u16> = mine.iter().map(|m| m.bus_arg).collect();
             ports.sort_unstable();
@@ -872,7 +904,7 @@ mod pawnio_backend {
             for port in ports {
                 let on_port: Vec<&EneRamModule> =
                     mine.iter().copied().filter(|m| m.bus_arg == port).collect();
-                if let Err(err) = bus.select_port(port) {
+                if let Err(err) = host.select_port(&bus, port) {
                     warn!(
                         controller = controller.label(),
                         port,
@@ -903,8 +935,12 @@ mod pawnio_backend {
         ))
     }
 
-    pub(super) fn set_modes(modes: &[(&EneRamModule, u8)]) -> Result<usize> {
+    pub(crate) fn set_modes<H: SmbusHost>(
+        host: &H,
+        modes: &[(&EneRamModule, u8)],
+    ) -> Result<usize> {
         let (applied, _, _) = for_each_module(
+            host,
             modes,
             |t| t.0,
             |bus, (m, mode)| ene::set_mode(bus, m, *mode),
@@ -912,13 +948,61 @@ mod pawnio_backend {
         Ok(applied)
     }
 
-    pub(super) fn apply_direct(frames: &[(&EneRamModule, &[Rgb], bool)]) -> Result<usize> {
+    pub(crate) fn apply_direct<H: SmbusHost>(
+        host: &H,
+        frames: &[(&EneRamModule, &[Rgb], bool)],
+    ) -> Result<usize> {
         let (applied, _, _) = for_each_module(
+            host,
             frames,
             |t| t.0,
             |bus, (m, cols, enter)| ene::apply_direct(bus, m, cols, *enter),
         )?;
         Ok(applied)
+    }
+}
+
+#[cfg(windows)]
+mod pawnio_backend {
+    use super::smbus_backend::{self, SmbusHost};
+    use super::*;
+    use crate::smbus::{PawnIoSmbus, SmbusController, lock_smbus};
+    use opengear_platform::named_mutex::NamedMutexGuard;
+
+    /// The real machine: PawnIO SMBus modules and the cross-application mutex.
+    pub(super) struct PawnIoHost;
+
+    impl SmbusHost for PawnIoHost {
+        type Bus = PawnIoSmbus;
+        type Lock = NamedMutexGuard;
+
+        fn lock(&self) -> Option<NamedMutexGuard> {
+            lock_smbus()
+        }
+
+        fn installed_dimms(&self) -> usize {
+            read_physical_dimms().len()
+        }
+
+        fn open(&self, controller: SmbusController) -> Result<PawnIoSmbus> {
+            PawnIoSmbus::open(controller)
+        }
+
+        fn ports(&self, bus: &PawnIoSmbus) -> Vec<u16> {
+            bus.ports().to_vec()
+        }
+
+        fn select_port(&self, bus: &PawnIoSmbus, port: u16) -> Result<()> {
+            bus.select_port(port)
+        }
+    }
+
+    pub(super) fn probe() -> RamProbe {
+        if pawnio_availability() != PawnIoAvailability::Ready {
+            debug!("PawnIO indisponible pour la sonde RAM SMBus");
+            return RamProbe::default();
+        }
+        smbus_backend::probe(&PawnIoHost)
     }
 }
 
@@ -947,7 +1031,7 @@ impl RamRgbBackend for PawnIoRamBackend {
     fn apply(&self, modules: &[&EneRamModule], effect: &RamEffect) -> Result<String> {
         #[cfg(windows)]
         {
-            pawnio_backend::apply(modules, effect)
+            smbus_backend::apply(&pawnio_backend::PawnIoHost, modules, effect)
         }
         #[cfg(not(windows))]
         {
@@ -959,7 +1043,7 @@ impl RamRgbBackend for PawnIoRamBackend {
     fn set_modes(&self, modules: &[(&EneRamModule, u8)]) -> Result<usize> {
         #[cfg(windows)]
         {
-            pawnio_backend::set_modes(modules)
+            smbus_backend::set_modes(&pawnio_backend::PawnIoHost, modules)
         }
         #[cfg(not(windows))]
         {
@@ -971,7 +1055,10 @@ impl RamRgbBackend for PawnIoRamBackend {
     fn apply_direct(&self, frames: &[(&EneRamModule, &[Rgb], bool)]) -> Result<Option<usize>> {
         #[cfg(windows)]
         {
-            Ok(Some(pawnio_backend::apply_direct(frames)?))
+            Ok(Some(smbus_backend::apply_direct(
+                &pawnio_backend::PawnIoHost,
+                frames,
+            )?))
         }
         #[cfg(not(windows))]
         {
@@ -983,6 +1070,7 @@ impl RamRgbBackend for PawnIoRamBackend {
 
 #[cfg(test)]
 mod tests {
+    use super::smbus_backend::{merge_port_modules, should_rescan_port};
     use super::*;
     use opengear_core::Rgb;
     use std::sync::Mutex;

@@ -4,6 +4,8 @@ mod app_log;
 mod audio_ext;
 mod drivers;
 mod fan_watchdog;
+#[cfg(test)]
+mod lab;
 mod local_assets;
 mod selftest;
 mod system_events;

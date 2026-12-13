@@ -153,6 +153,10 @@ pub struct BackupStore {
 
 impl BackupStore {
     pub fn dir(self) -> PathBuf {
+        #[cfg(feature = "sim")]
+        if let Some(root) = crate::sim::data_root_override() {
+            return root.join("backups").join(self.subdir);
+        }
         std::env::var_os("APPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)

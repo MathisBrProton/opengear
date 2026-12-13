@@ -93,12 +93,23 @@ fn rediscover_and_restore(ids: &[String]) -> Vec<CoolingRestore> {
         return Vec::new();
     }
     let config = AppConfig::load(&AppConfig::default_config_path()).unwrap_or_default();
-    let drivers = crate::drivers::device_drivers();
-    let mut devices: Vec<Box<dyn Device>> =
-        drivers_for_ids(&drivers, &config.experimental_drivers, ids)
-            .into_iter()
-            .flat_map(|d| d.discover())
-            .collect();
+    rediscover_and_restore_with(
+        &crate::drivers::device_drivers(),
+        &config.experimental_drivers,
+        ids,
+    )
+}
+
+/// [`rediscover_and_restore`] over explicit drivers (the lab passes simulated ones).
+pub(crate) fn rediscover_and_restore_with(
+    drivers: &[Box<dyn Driver>],
+    enabled_experimental: &std::collections::BTreeSet<String>,
+    ids: &[String],
+) -> Vec<CoolingRestore> {
+    let mut devices: Vec<Box<dyn Device>> = drivers_for_ids(drivers, enabled_experimental, ids)
+        .into_iter()
+        .flat_map(|d| d.discover())
+        .collect();
     restore_cooling_devices(&mut devices, ids)
 }
 
@@ -112,15 +123,23 @@ pub fn marker_path() -> PathBuf {
 }
 
 pub fn read_marker() -> Option<FanOverrideMarker> {
-    let raw = std::fs::read_to_string(marker_path()).ok()?;
+    read_marker_at(&marker_path())
+}
+
+pub(crate) fn read_marker_at(path: &std::path::Path) -> Option<FanOverrideMarker> {
+    let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
 /// Write (or delete, when there is nothing to restore) the marker atomically.
 pub fn write_marker(marker: &FanOverrideMarker) {
-    let path = marker_path();
+    write_marker_at(&marker_path(), marker);
+}
+
+/// [`write_marker`] at an explicit path (the engine owns its marker path; the lab uses a temp one).
+pub(crate) fn write_marker_at(path: &std::path::Path, marker: &FanOverrideMarker) {
     if marker.is_empty() {
-        clear_marker();
+        clear_marker_at(path);
         return;
     }
     if let Some(parent) = path.parent() {
@@ -136,7 +155,7 @@ pub fn write_marker(marker: &FanOverrideMarker) {
     }
     let mut last_err = None;
     for attempt in 0..3 {
-        match std::fs::rename(&tmp, &path) {
+        match std::fs::rename(&tmp, path) {
             Ok(()) => return,
             Err(e) => {
                 last_err = Some(e);
@@ -153,7 +172,11 @@ pub fn write_marker(marker: &FanOverrideMarker) {
 }
 
 pub fn clear_marker() {
-    let _ = std::fs::remove_file(marker_path());
+    clear_marker_at(&marker_path());
+}
+
+pub(crate) fn clear_marker_at(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
 }
 
 /// Give fan control back to the BIOS as described by the marker. Returns `(logs, remaining)`

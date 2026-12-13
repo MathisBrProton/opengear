@@ -155,7 +155,7 @@ pub struct BragiTransport {
 }
 
 impl BragiTransport {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "sim"))]
     pub(crate) fn from_io(
         dev: Box<dyn HidIo>,
         subdevice_id: u8,

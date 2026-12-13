@@ -41,9 +41,43 @@ pub fn lock_smbus() -> Option<opengear_platform::named_mutex::NamedMutexGuard> {
     NamedMutexGuard::acquire(SMBUS_MUTEX, 1500)
 }
 
+/// SMBus host controller driven by a PawnIO module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmbusController {
+    /// AMD FCH (AM4 / AM5): several ports behind one controller.
+    Piix4,
+    /// Intel ICH / PCH.
+    I801,
+}
+
+impl SmbusController {
+    /// Tag stored on modules found behind this controller.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Piix4 => "pawnio_piix4",
+            Self::I801 => "pawnio_i801",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "pawnio_piix4" => Some(Self::Piix4),
+            "pawnio_i801" => Some(Self::I801),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Piix4 => "AMD PIIX4",
+            Self::I801 => "Intel I801",
+        }
+    }
+}
+
 #[cfg(windows)]
 mod pawnio_bus {
-    use super::SmbusBus;
+    use super::{SmbusBus, SmbusController};
     use anyhow::Result;
     use opengear_platform::pawnio::PawnIoSession;
 
@@ -53,44 +87,10 @@ mod pawnio_bus {
     const I2C_SMBUS_BYTE_DATA: i64 = 2;
     const I2C_SMBUS_WORD_DATA: i64 = 3;
 
-    /// SMBus host controller driven by a PawnIO module.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum SmbusController {
-        /// AMD FCH (AM4 / AM5): several ports behind one controller.
-        Piix4,
-        /// Intel ICH / PCH.
-        I801,
-    }
-
-    impl SmbusController {
-        fn module(self) -> &'static str {
-            match self {
-                Self::Piix4 => "SmbusPIIX4.bin",
-                Self::I801 => "SmbusI801.bin",
-            }
-        }
-
-        /// Tag stored on modules found behind this controller.
-        pub fn tag(self) -> &'static str {
-            match self {
-                Self::Piix4 => "pawnio_piix4",
-                Self::I801 => "pawnio_i801",
-            }
-        }
-
-        pub fn from_tag(tag: &str) -> Option<Self> {
-            match tag {
-                "pawnio_piix4" => Some(Self::Piix4),
-                "pawnio_i801" => Some(Self::I801),
-                _ => None,
-            }
-        }
-
-        pub fn label(self) -> &'static str {
-            match self {
-                Self::Piix4 => "AMD PIIX4",
-                Self::I801 => "Intel I801",
-            }
+    fn module_file(controller: SmbusController) -> &'static str {
+        match controller {
+            SmbusController::Piix4 => "SmbusPIIX4.bin",
+            SmbusController::I801 => "SmbusI801.bin",
         }
     }
 
@@ -104,7 +104,7 @@ mod pawnio_bus {
 
     impl PawnIoSmbus {
         pub fn open(controller: SmbusController) -> Result<Self> {
-            let sess = PawnIoSession::load_file(controller.module())?;
+            let sess = PawnIoSession::load_file(module_file(controller))?;
             let prev_port = (controller == SmbusController::Piix4).then(|| {
                 sess.execute("ioctl_piix4_port_sel", &[-1], 1)
                     .ok()
@@ -215,7 +215,7 @@ mod pawnio_bus {
 }
 
 #[cfg(windows)]
-pub use pawnio_bus::{PawnIoSmbus, SmbusController};
+pub use pawnio_bus::PawnIoSmbus;
 
 /// Read-only presence scan of every SMBus port reachable through PawnIO, skipping the sensitive
 /// ranges. Each line is human-readable diagnostic text.

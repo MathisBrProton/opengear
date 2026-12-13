@@ -41,7 +41,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tao::event_loop::EventLoopProxy;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Clone)]
 pub(crate) struct CurveDeviceState {
@@ -94,6 +94,9 @@ pub(crate) struct BackendEngine {
     pub undo_stack: Vec<(String, AppConfig)>,
     pub visible_apps_cache: Option<(Instant, Vec<String>)>,
     pub watchdog_spawned: bool,
+    /// Crash marker file (`None` = no marker at all: headless audits must never touch the
+    /// user's real `%APPDATA%\OpenGear\fan_override.json`; the lab points it at a temp file).
+    pub fan_marker_path: Option<PathBuf>,
     pub suspended: bool,
     pub resume_reconnect_at: Option<Instant>,
     /// Post-boot / post-resume settle window during which sleeping wireless peripherals
@@ -111,6 +114,13 @@ pub(crate) struct BackendEngine {
     pub cooling_keepalive: HashMap<String, Instant>,
     /// Overridden cooling devices last written to the crash marker.
     pub cooling_marker_ids: Vec<String>,
+    /// Entries a previous session left in the crash marker and that could not be restored yet
+    /// (device unplugged, BIOS restore needing admin rights). Kept in every marker this session
+    /// writes until restored, so a new session never forgets them.
+    pub stale_marker: fan_watchdog::FanOverrideMarker,
+    /// Stale devices whose restore already failed while present: retried only once they come
+    /// back (unplug / re-plug), not on every poll.
+    pub stale_failed: HashSet<String>,
     pub last_ac_online: Option<bool>,
     /// `(device, setting, previous value)` changed by the battery saver, restored on AC.
     pub ac_saved_settings: Vec<(String, String, Value)>,
@@ -322,6 +332,7 @@ impl BackendEngine {
             undo_stack: Vec::new(),
             visible_apps_cache: None,
             watchdog_spawned: false,
+            fan_marker_path: Some(fan_watchdog::marker_path()),
             suspended: false,
             resume_reconnect_at: None,
             wireless_wake_window_until: Some(Instant::now() + Duration::from_secs(55)),
@@ -334,6 +345,8 @@ impl BackendEngine {
             laptop_battery,
             cooling_keepalive: HashMap::new(),
             cooling_marker_ids: Vec::new(),
+            stale_marker: fan_watchdog::FanOverrideMarker::default(),
+            stale_failed: HashSet::new(),
             last_ac_online,
             ac_saved_settings: Vec::new(),
             headless: false,
@@ -342,9 +355,7 @@ impl BackendEngine {
             software_fan_trackers: BTreeMap::new(),
             fan_calibration: None,
         };
-        // A device may already be overridden (e.g. Max Fan left on): arm the crash safety net.
-        eng.sync_cooling_marker();
-        eng.apply_profile_fan_rules();
+        eng.arm_cooling_on_start();
         eng.manual_profile_name = eng.config.active_profile.clone();
         eng.sync_input_rules();
         let p0 = eng.config.active_profile_mut().clone();
@@ -401,6 +412,7 @@ impl BackendEngine {
             undo_stack: Vec::new(),
             visible_apps_cache: None,
             watchdog_spawned: false,
+            fan_marker_path: None,
             suspended: false,
             resume_reconnect_at: None,
             wireless_wake_window_until: None,
@@ -413,6 +425,8 @@ impl BackendEngine {
             laptop_battery: LaptopBatteryInfo::default(),
             cooling_keepalive: HashMap::new(),
             cooling_marker_ids: Vec::new(),
+            stale_marker: fan_watchdog::FanOverrideMarker::default(),
+            stale_failed: HashSet::new(),
             last_ac_online: None,
             ac_saved_settings: Vec::new(),
             headless: true,
@@ -527,24 +541,117 @@ impl BackendEngine {
     }
 
     pub(crate) fn sync_fan_marker(&mut self) {
-        if self.headless {
+        let Some(path) = self.fan_marker_path.clone() else {
+            return;
+        };
+        let cooling_devices = self.overridden_cooling_ids();
+        let marker = self.with_stale_entries(fan_watchdog::FanOverrideMarker {
+            pid: std::process::id(),
+            wmi_restore: self
+                .curve_restore_configs()
+                .into_iter()
+                .map(|(_, cfg)| cfg)
+                .collect(),
+            superio_restore: opengear_mainboard::saved_superio_states(),
+            cooling_devices,
+        });
+        self.cooling_marker_ids = marker.cooling_devices.clone();
+        fan_watchdog::write_marker_at(&path, &marker);
+        if !marker.is_empty() && !self.headless && !self.watchdog_spawned {
+            self.watchdog_spawned = fan_watchdog::spawn_watchdog().is_ok();
+        }
+    }
+
+    /// Add what a previous session could not restore to `marker`. For the same fan header or
+    /// SuperIO channel the stale entry wins: it holds the original BIOS state, while this
+    /// session read the state the crashed session left behind.
+    fn with_stale_entries(
+        &self,
+        mut marker: fan_watchdog::FanOverrideMarker,
+    ) -> fan_watchdog::FanOverrideMarker {
+        let stale = &self.stale_marker;
+        for id in &stale.cooling_devices {
+            if !marker.cooling_devices.contains(id) {
+                marker.cooling_devices.push(id.clone());
+            }
+        }
+        for cfg in &stale.wmi_restore {
+            marker.wmi_restore.retain(|c| c.header != cfg.header);
+            marker.wmi_restore.push(cfg.clone());
+        }
+        for st in &stale.superio_restore {
+            marker.superio_restore.retain(|c| c.index != st.index);
+            marker.superio_restore.push(*st);
+        }
+        marker
+    }
+
+    /// Startup order of the cooling safety net (shared with the lab): take over what a previous
+    /// session left in the marker BEFORE anything rewrites it, then arm the marker for devices
+    /// already overridden (e.g. Max Fan left on), then apply the profile's fan rules.
+    pub(crate) fn arm_cooling_on_start(&mut self) {
+        self.adopt_stale_marker();
+        self.sync_cooling_marker();
+        self.apply_profile_fan_rules();
+    }
+
+    /// Take over the entries a previous session left in the crash marker (after the startup
+    /// recovery restored what it could) and give back what is reachable now.
+    pub(crate) fn adopt_stale_marker(&mut self) {
+        let Some(path) = self.fan_marker_path.clone() else {
+            return;
+        };
+        let Some(marker) = fan_watchdog::read_marker_at(&path) else {
+            return;
+        };
+        warn!(
+            "Restauration ventilateurs en attente d'une session précédente : {} appareil(s), {} \
+             ventilateur(s) BIOS",
+            marker.cooling_devices.len(),
+            marker.wmi_restore.len() + marker.superio_restore.len()
+        );
+        self.stale_marker = marker;
+        self.restore_stale_cooling();
+        self.sync_fan_marker();
+    }
+
+    /// Give back to the firmware the devices a previous session left overridden, as soon as
+    /// they are present (re-plugged, woken up). A device this session drives itself now is
+    /// covered by its own override instead.
+    pub(crate) fn restore_stale_cooling(&mut self) {
+        if self.stale_marker.cooling_devices.is_empty() {
             return;
         }
-        let wmi_restore: Vec<FanChannelConfig> = self
-            .curve_restore_configs()
-            .into_iter()
-            .map(|(_, cfg)| cfg)
-            .collect();
-        let marker = fan_watchdog::FanOverrideMarker {
-            pid: std::process::id(),
-            wmi_restore,
-            superio_restore: opengear_mainboard::saved_superio_states(),
-            cooling_devices: self.overridden_cooling_ids(),
-        };
-        self.cooling_marker_ids = marker.cooling_devices.clone();
-        fan_watchdog::write_marker(&marker);
-        if !marker.is_empty() && !self.watchdog_spawned {
-            self.watchdog_spawned = fan_watchdog::spawn_watchdog().is_ok();
+        let ids = std::mem::take(&mut self.stale_marker.cooling_devices);
+        for id in ids {
+            let Some(cooling) = self
+                .driver_devices
+                .iter_mut()
+                .find(|d| d.info().id == id)
+                .and_then(|d| d.cooling())
+            else {
+                // Absent: retry as soon as it is back.
+                self.stale_failed.remove(&id);
+                self.stale_marker.cooling_devices.push(id);
+                continue;
+            };
+            if cooling.overridden() {
+                // This session drives it now: its own override covers it.
+                self.stale_failed.remove(&id);
+                continue;
+            }
+            if self.stale_failed.contains(&id) {
+                self.stale_marker.cooling_devices.push(id);
+                continue;
+            }
+            match cooling.restore_firmware_control() {
+                Ok(()) => info!("Ventilateurs de {id} (session précédente) rendus au firmware"),
+                Err(e) => {
+                    warn!("Ventilateurs de {id} (session précédente) non rendus : {e}");
+                    self.stale_failed.insert(id.clone());
+                    self.stale_marker.cooling_devices.push(id);
+                }
+            }
         }
     }
 
@@ -561,13 +668,21 @@ impl BackendEngine {
 
     /// Rewrite the crash marker when the set of overridden cooling devices changed.
     pub(crate) fn sync_cooling_marker(&mut self) {
-        if self.overridden_cooling_ids() != self.cooling_marker_ids {
+        let before = self.stale_marker.cooling_devices.len();
+        self.restore_stale_cooling();
+        let mut ids = self.overridden_cooling_ids();
+        for id in &self.stale_marker.cooling_devices {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        if ids != self.cooling_marker_ids || before != self.stale_marker.cooling_devices.len() {
             self.sync_fan_marker();
         }
     }
 
     /// Refresh live fan speeds and send due keep-alives (generic over every `Cooling`).
-    fn poll_cooling(&mut self, refresh: bool) {
+    pub(crate) fn poll_cooling(&mut self, refresh: bool) {
         for dev in &mut self.driver_devices {
             let id = dev.info().id;
             let Some(c) = dev.cooling() else {
@@ -895,16 +1010,16 @@ impl BackendEngine {
             }
         }
         let remaining_superio = opengear_mainboard::saved_superio_states();
-        if remaining_wmi.is_empty() && remaining_superio.is_empty() && remaining_cooling.is_empty()
-        {
-            fan_watchdog::clear_marker();
-        } else {
-            fan_watchdog::write_marker(&fan_watchdog::FanOverrideMarker {
-                pid: std::process::id(),
-                wmi_restore: remaining_wmi,
-                superio_restore: remaining_superio,
-                cooling_devices: remaining_cooling,
-            });
+        self.restore_stale_cooling();
+        let remaining = self.with_stale_entries(fan_watchdog::FanOverrideMarker {
+            pid: std::process::id(),
+            wmi_restore: remaining_wmi,
+            superio_restore: remaining_superio,
+            cooling_devices: remaining_cooling,
+        });
+        if let Some(path) = &self.fan_marker_path {
+            // An empty marker deletes the file.
+            fan_watchdog::write_marker_at(path, &remaining);
         }
     }
 

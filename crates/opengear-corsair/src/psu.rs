@@ -253,11 +253,12 @@ impl CorsairPsuDevice {
         Ok(())
     }
 
-    /// `FAN_MODE = manual`, `FAN_COMMAND_1 = pct`, then `FAN_COMMAND_1` read back (a standard
-    /// PMBus read; the PSU answers with the duty it holds).
+    /// `FAN_COMMAND_1 = pct`, `FAN_MODE = manual`, then `FAN_COMMAND_1` read back (a standard
+    /// PMBus read; the PSU answers with the duty it holds). The duty goes first: manual mode
+    /// runs at whatever `FAN_COMMAND_1` holds, which may be a stale or power-on value (0 %).
     fn write_manual_duty(&self, pct: u8) -> Result<()> {
-        self.pmbus_exchange(OP_WRITE, PMBUS_FAN_MODE, &[0x01])?;
         self.pmbus_exchange(OP_WRITE, PMBUS_FAN_COMMAND_1, &[pct])?;
+        self.pmbus_exchange(OP_WRITE, PMBUS_FAN_MODE, &[0x01])?;
         let back = self.pmbus_exchange(OP_READ, PMBUS_FAN_COMMAND_1, &[])?[2];
         if back != pct {
             bail!(

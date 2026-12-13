@@ -12,5 +12,9 @@ toml.workspace = true
 hidapi.workspace = true
 tracing.workspace = true
 
+[features]
+# Simulated hardware for the lab (`opengear_core::sim`); test builds only.
+sim = []
+
 [dev-dependencies]
 serde_json.workspace = true

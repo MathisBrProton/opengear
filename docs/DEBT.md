@@ -88,6 +88,26 @@ Pour les règles d'architecture et de sécurité obligatoires, voir [AGENTS.md](
   (l'origine) et la plus récente ne sont jamais supprimées ; les anciennes sauvegardes à la racine
   restent listées et restaurables. Logitech identifie l'appareil par VID/PID, index récepteur et
   modèle (pas de numéro de série lu) : deux souris identiques au même index partagent un dossier.
+- **Labo sur matériel simulé ([LAB.md](LAB.md))** : les corrections qu'il a provoquées reposent sur
+  des hypothèses de firmware à confirmer sur le vrai matériel :
+  - Corsair : la consigne `FAN_COMMAND_1` d'une alimentation est retenue avant le passage en mode
+    manuel ; les tables Bragi `0x18`/`0x30` ne prennent effet qu'à `0x15` ; décalage du régime du
+    3ᵉ ventilateur des Platinum (télémétrie seulement) non vérifié ;
+  - RAM ENE : `APPLY_NOW` envoyé deux fois, relecture des registres (bien plus de transferts, plus
+    lent via ASUS WMI), V1 limité à 5 LED, séparation des barrettes essayée sur les 8 slots ;
+  - Logitech : `setCurrentProfile` prend une adresse de secteur ; un refus `0x02` d'un réglage DPI
+    en mode embarqué est maintenant une erreur (plus de bascule en mode hôte) ; une réponse perdue
+    au début d'écriture est suivie d'une fin d'écriture avant le retour arrière.
+  - Laissés en l'état après relecture (choix conservateurs, à revoir avec le matériel) : un hub
+    Bragi qui refuserait `0x15` ferait échouer tout réglage (sûr, mais bloquant) ; `apply_all` RAM
+    s'arrête à la première barrette en échec (chaque barrette reste cohérente, pas l'ensemble) ;
+    une barrette toujours sautée en mode par LED renvoie une erreur à chaque trame ; l'arrondi DPI
+    n'utilise que le dernier pas annoncé par le capteur ; une fin d'écriture envoyée après un délai
+    dépassé pourrait clore la session d'un autre outil ; les entrées BIOS (WMI/SuperIO) en attente
+    d'une session précédente ne sont retentées qu'au lancement suivant ou par le chien de garde.
+  - Non simulés : SuperIO (il faudrait une interface au niveau des ioctl LpcIO), WMI ASUS, autres
+    marques. `driver_owns_id("corsair", "corsair_cooling_…")` est vrai : le chien de garde sonde
+    aussi le pilote `corsair` pour ces ids, sans effet nuisible.
 - **Pilote Razer (`opengear-razer`, expérimental, non testé sur matériel)** : protocole générique
   90 octets uniquement (177 appareils). Non pris en charge : casques Kraken, contrôleur ARGB, AIO
   Hanbo, modèles « custom », appareils relayés par un récepteur sans fil, maintien d'éclairage des

@@ -10,6 +10,8 @@ pub mod model;
 pub mod platinum;
 pub mod proto;
 pub mod psu;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
 pub mod transport;
 
 pub use device::{

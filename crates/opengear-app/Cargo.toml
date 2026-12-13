@@ -33,3 +33,10 @@ opengear-hyperx.workspace = true
 opengear-nzxt.workspace = true
 opengear-logitech.workspace = true
 opengear-input.workspace = true
+
+# The lab (`src/lab`, test-only) runs the real engine on simulated hardware.
+[dev-dependencies]
+opengear-core = { workspace = true, features = ["sim"] }
+opengear-corsair = { workspace = true, features = ["sim"] }
+opengear-mainboard = { workspace = true, features = ["sim"] }
+opengear-logitech = { workspace = true, features = ["sim"] }

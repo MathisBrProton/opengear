@@ -402,7 +402,7 @@ impl LogitechMouse {
             &self.backup_key(),
         )?;
         self.info.onboard_profiles[profile_idx].buttons[button_idx] = action;
-        let flashed = self.flash_onboard_profile(profile_idx);
+        let flashed = self.write_profile_to_flash(profile_idx);
         if flashed.is_err() {
             self.info.onboard_profiles[profile_idx].buttons[button_idx] = old_action;
         }
@@ -410,7 +410,10 @@ impl LogitechMouse {
         // macro (or blank) back instead of leaving the new one behind it.
         crate::onboard::rollback_on_error(flashed, || {
             crate::onboard::restore_previous_sector(&self.transport, &desc, macro_sector, &previous)
-        })
+        })?;
+        // Both sectors are written and verified: an activation failure is reported, never
+        // rolled back (the profile now references the macro).
+        self.activate_flashed_profile(profile_idx)
     }
 
     /// Folder key of this mouse's flash backups (`VID_PID_<device index>_<model name>`,
@@ -442,7 +445,8 @@ impl LogitechMouse {
         let bytes = std::fs::read(path).map_err(|e| {
             HidppError::Flash(format!("lecture de {} impossible : {e}", path.display()))
         })?;
-        OnboardProfile::restore_sector_backup(&self.transport, &desc, sector, &bytes)?;
+        let backup_key = self.backup_key();
+        OnboardProfile::restore_sector_backup(&self.transport, &desc, sector, &bytes, &backup_key)?;
         self.reload_onboard_profiles()
     }
 
@@ -603,15 +607,17 @@ impl LogitechMouse {
         Ok(true)
     }
 
-    /// Executes a volatile RAM write and, when the mouse rejects it while in `Onboard` mode,
-    /// switches `0x8100` volatile mode to `Host` (never writes flash) and retries once.
-    fn run_host_unlocked<F>(&mut self, mut op: F) -> Result<(), HidppError>
+    /// Executes a volatile RAM write and, when the mouse rejects it with one of the
+    /// `onboard_refusals` error codes while in `Onboard` mode, switches `0x8100` volatile mode to
+    /// `Host` (never writes flash) and retries once. Any other error is returned as is.
+    fn run_host_unlocked<F>(&mut self, onboard_refusals: &[u8], mut op: F) -> Result<(), HidppError>
     where
         F: FnMut(&HidppTransport) -> Result<(), HidppError>,
     {
         match op(&self.transport) {
-            Err(HidppError::Protocol(0x02 | 0x05 | 0x09, _))
-                if self.switch_to_host_mode_if_onboard().unwrap_or(false) =>
+            Err(HidppError::Protocol(code, _))
+                if onboard_refusals.contains(&code)
+                    && self.switch_to_host_mode_if_onboard().unwrap_or(false) =>
             {
                 op(&self.transport)
             }
@@ -629,10 +635,17 @@ impl LogitechMouse {
             return Err(HidppError::UnsupportedFeature(FEAT_ADJUSTABLE_DPI));
         };
 
-        let clamped_x = dpi_x.clamp(info.min_dpi, info.max_dpi);
-        let clamped_y = dpi_y.unwrap_or(clamped_x).clamp(info.min_dpi, info.max_dpi);
+        let clamped_x = snap_dpi(dpi_x, info.min_dpi, info.max_dpi, info.step_dpi);
+        let clamped_y = snap_dpi(
+            dpi_y.unwrap_or(clamped_x),
+            info.min_dpi,
+            info.max_dpi,
+            info.step_dpi,
+        );
 
-        self.run_host_unlocked(|t| {
+        // The value is on the sensor's grid: an Invalid Argument (0x02) is a real refusal and is
+        // returned, it never switches the mouse to host mode.
+        self.run_host_unlocked(DPI_ONBOARD_REFUSALS, |t| {
             if info.extended {
                 let x_b = clamped_x.to_be_bytes();
                 let mut params = vec![0x00, x_b[0], x_b[1]];
@@ -778,13 +791,17 @@ impl LogitechMouse {
         let Some(ref rr) = self.info.report_rate.clone() else {
             return Err(HidppError::UnsupportedFeature(FEAT_REPORT_RATE));
         };
-        let mut res = self.run_host_unlocked(|t| Self::write_report_rate_raw(t, rr.extended, hz));
+        let mut res = self.run_host_unlocked(RATE_ONBOARD_REFUSALS, |t| {
+            Self::write_report_rate_raw(t, rr.extended, hz)
+        });
         if let Err(HidppError::Protocol(0x02 | 0x05 | 0x09, _)) = res
             && rr.extended
             && hz <= 1000
             && self.transport.get_feature_index(FEAT_REPORT_RATE).is_some()
         {
-            res = self.run_host_unlocked(|t| Self::write_report_rate_raw(t, false, hz));
+            res = self.run_host_unlocked(RATE_ONBOARD_REFUSALS, |t| {
+                Self::write_report_rate_raw(t, false, hz)
+            });
         }
         res?;
         if let Some(r) = self.info.report_rate.as_mut() {
@@ -844,14 +861,52 @@ impl LogitechMouse {
         Ok(())
     }
 
-    pub fn set_active_profile(&mut self, profile_1based: u16) -> Result<(), HidppError> {
-        let b = profile_1based.to_be_bytes();
+    /// `0x8100` setCurrentProfile with a firmware profile address (a directory entry's sector,
+    /// or a ROM address `0x01xx`), as getCurrentProfile reports it. See
+    /// [`LogitechMouse::activate_profile_slot`] to select by slot.
+    pub fn set_active_profile(&mut self, address: u16) -> Result<(), HidppError> {
+        let b = address.to_be_bytes();
         self.transport
             .request_feature(FEAT_ONBOARD_PROFILES, 0x30, &[b[0], b[1]])?;
         if let Some(ob) = self.info.onboard.as_mut() {
-            ob.active_profile = profile_1based;
+            ob.active_profile = address;
         }
         Ok(())
+    }
+
+    /// Firmware address of the profile in `slot` (1-based): the sector the directory assigns
+    /// to it, or the ROM profile it fell back to; `slot` itself when profiles are not loaded.
+    pub fn profile_address(&self, slot: u16) -> u16 {
+        self.info
+            .onboard_profiles
+            .iter()
+            .find(|p| u16::from(p.slot_index) == slot)
+            .map_or(slot, |p| p.sector_addr)
+    }
+
+    /// Slot (1-based) of the profile the firmware reports as current (an address): the slot
+    /// loaded from that address (a slot that fell back to ROM `0x0101` matches it too). `None`
+    /// when the current profile is none of the slots, e.g. a ROM profile no slot shows, never
+    /// the raw address (`0x0101` is not "profil 257").
+    pub fn active_slot(&self) -> Option<u16> {
+        let ob = self.info.onboard.as_ref()?;
+        let addr = ob.active_profile;
+        if let Some(p) = self
+            .info
+            .onboard_profiles
+            .iter()
+            .find(|p| p.sector_addr == addr)
+        {
+            return Some(u16::from(p.slot_index));
+        }
+        // Profiles not loaded: same identity rule as `profile_address`.
+        (self.info.onboard_profiles.is_empty() && (1..=u16::from(ob.profile_count)).contains(&addr))
+            .then_some(addr)
+    }
+
+    /// Make the profile in `slot` (1-based) current, through its directory address.
+    pub fn activate_profile_slot(&mut self, slot: u16) -> Result<(), HidppError> {
+        self.set_active_profile(self.profile_address(slot))
     }
 
     pub fn set_active_dpi_stage(&mut self, stage_0based: u8) -> Result<(), HidppError> {
@@ -871,8 +926,15 @@ impl LogitechMouse {
         Ok(())
     }
 
-    /// Flash an edited onboard profile into the mouse flash memory with CRC-16 CCITT + read-back verify.
+    /// Flash an edited onboard profile into the mouse flash memory with CRC-16 CCITT + read-back
+    /// verify, then make it current so the firmware applies it.
     pub fn flash_onboard_profile(&mut self, profile_idx_0based: usize) -> Result<(), HidppError> {
+        self.write_profile_to_flash(profile_idx_0based)?;
+        self.activate_flashed_profile(profile_idx_0based)
+    }
+
+    /// Flash an edited onboard profile (backup, write, verify, rollback), without activating it.
+    fn write_profile_to_flash(&mut self, profile_idx_0based: usize) -> Result<(), HidppError> {
         let desc = self
             .info
             .onboard_desc
@@ -893,12 +955,20 @@ impl LogitechMouse {
             &desc,
             &enabled_flags,
             &backup_key,
-        )?;
-        // Re-select active profile (by sector address) so firmware reloads the newly flashed parameters immediately
-        let sector = self.info.onboard_profiles[profile_idx_0based].sector_addr;
-        let _ = self.set_active_profile(sector);
+        )
+    }
+
+    /// Re-select a just-flashed profile so the firmware reloads it. A failure is reported: the
+    /// flash itself is written and verified, only its activation is missing.
+    fn activate_flashed_profile(&mut self, profile_idx_0based: usize) -> Result<(), HidppError> {
+        let slot = u16::from(self.info.onboard_profiles[profile_idx_0based].slot_index);
+        let res = self.activate_profile_slot(slot);
         self.refresh_telemetry();
-        Ok(())
+        res.map_err(|e| {
+            HidppError::Flash(format!(
+                "profil #{slot} flashé et vérifié, mais son activation a échoué : {e}"
+            ))
+        })
     }
 
     fn read_angle_snapping_inner(t: &HidppTransport) -> Option<bool> {
@@ -1157,6 +1227,28 @@ impl LogitechMouse {
     }
 }
 
+/// Error codes a mouse in onboard mode uses to refuse a DPI write (Logitech internal error,
+/// unsupported). Invalid Argument is not one: the value itself is wrong.
+const DPI_ONBOARD_REFUSALS: &[u8] = &[0x05, 0x09];
+/// Same for report-rate writes: some mice answer Invalid Argument (0x02) in onboard mode.
+const RATE_ONBOARD_REFUSALS: &[u8] = &[0x02, 0x05, 0x09];
+
+/// `dpi` clamped to `min..=max` and rounded to the nearest value of the sensor grid
+/// `min + k * step` (never above `max`).
+pub(crate) fn snap_dpi(dpi: u16, min: u16, max: u16, step: u16) -> u16 {
+    let (min32, max32, step32) = (
+        u32::from(min),
+        u32::from(max.max(min)),
+        u32::from(step.max(1)),
+    );
+    let v = u32::from(dpi).clamp(min32, max32);
+    let mut r = min32 + (v - min32 + step32 / 2) / step32 * step32;
+    while r > max32 {
+        r -= step32;
+    }
+    r as u16
+}
+
 /// See [`LogitechMouse::backup_key`].
 pub(crate) fn backup_key_for(vid: u16, pid: u16, device_index: u8, name: &str) -> String {
     opengear_core::backup_device_key(&format!("{vid:04X}_{pid:04X}_{device_index:02X}_{name}"))
@@ -1372,6 +1464,77 @@ mod tests {
         mouse.set_report_rate_hz(500).unwrap();
         assert_eq!(mouse.info.onboard.as_ref().unwrap().mode, OnboardMode::Host);
         assert_eq!(mouse.info.report_rate.as_ref().unwrap().current_hz, 500);
+    }
+
+    #[test]
+    fn dpi_snaps_to_the_sensor_grid() {
+        assert_eq!(snap_dpi(1625, 100, 25_600, 50), 1650);
+        assert_eq!(snap_dpi(1624, 100, 25_600, 50), 1600);
+        assert_eq!(snap_dpi(30_000, 100, 25_600, 50), 25_600);
+        assert_eq!(snap_dpi(50, 100, 25_600, 50), 100);
+        assert_eq!(
+            snap_dpi(25_590, 100, 25_590, 50),
+            25_550,
+            "max off the grid"
+        );
+        assert_eq!(snap_dpi(777, 100, 25_600, 0), 777, "no step advertised");
+    }
+
+    #[test]
+    fn dpi_invalid_argument_is_returned_without_switching_to_host_mode() {
+        let mut t = HidppTransport::from_io(
+            Box::new(ScriptedHid::new(vec![
+                // 0x2201 fn 3 (sw 0xA -> 0x3A) refused: Invalid Argument
+                vec![0x11, 0xFF, 0xFF, 0x01, 0x3A, 0x02],
+                // What a host-mode fallback would get: setMode OK, then the retry OK.
+                resp(2, 0x1A, &[]),
+                resp(1, 0x3A, &[]),
+            ])),
+            0xFF,
+            true,
+        );
+        t.features = vec![
+            FeatureEntry {
+                index: 1,
+                id: FEAT_ADJUSTABLE_DPI,
+                flags: 0,
+                version: 0,
+                name: "AdjustableDpi".into(),
+            },
+            FeatureEntry {
+                index: 2,
+                id: FEAT_ONBOARD_PROFILES,
+                flags: 0,
+                version: 0,
+                name: "OnboardProfiles".into(),
+            },
+        ];
+        let mut mouse = LogitechMouse::from_test_transport(t, Vec::new());
+        mouse.info.dpi = Some(DpiSensorInfo {
+            extended: false,
+            dpi_x: 800,
+            dpi_y: 800,
+            default_dpi: 800,
+            min_dpi: 100,
+            max_dpi: 25_600,
+            step_dpi: 50,
+            supports_independent_xy: false,
+            supports_lod: false,
+            lod: None,
+        });
+        mouse.info.onboard = Some(OnboardProfilesSummary {
+            mode: OnboardMode::Onboard,
+            profile_count: 5,
+            button_count: 5,
+            active_profile: 1,
+            active_dpi_index: 0,
+        });
+        assert!(mouse.set_dpi(1600, None, None).is_err());
+        assert_eq!(
+            mouse.info.onboard.as_ref().unwrap().mode,
+            OnboardMode::Onboard
+        );
+        assert_eq!(mouse.info.dpi.as_ref().unwrap().dpi_x, 800);
     }
 
     #[test]

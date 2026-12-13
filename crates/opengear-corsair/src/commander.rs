@@ -551,6 +551,12 @@ impl Cooling for CorsairCommanderProDevice {
                     }
                 }
                 FanTarget::Fixed(pct) => {
+                    // Pessimistic: flag the override BEFORE sending. An unacknowledged write may
+                    // still have reached the hub, and only a confirmed curve restore clears the
+                    // flag, so `Drop` and the watchdog marker hand the channel back.
+                    if let Some(f) = self.fans.iter_mut().find(|f| f.index == idx) {
+                        f.manual_pct = Some(pct);
+                    }
                     let r = self.cmd(CTL_SET_FAN_FPWM, idx as u8, pct, 0)?;
                     if r[0] != 0 {
                         bail!(
@@ -558,9 +564,6 @@ impl Cooling for CorsairCommanderProDevice {
                             idx + 1,
                             r[0]
                         );
-                    }
-                    if let Some(f) = self.fans.iter_mut().find(|f| f.index == idx) {
-                        f.manual_pct = Some(pct);
                     }
                 }
             }

@@ -6,7 +6,7 @@
 //! (`0xA0..0xAF == 0x00..0x0F`) matches and the module is not a Micron part (`0x1030 == "Micron"`).
 
 use crate::smbus::SmbusBus;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use opengear_core::Rgb;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -165,6 +165,11 @@ const COLORS_DIRECT_V2: u16 = 0x8100;
 const COLORS_V2: u16 = 0x8160;
 const APPLY_NOW: u8 = 0x01;
 const APPLY_SAVE: u8 = 0xAA;
+/// LEDs the V1 colour blocks can hold: effect colours (`0x8010`) end at the control registers
+/// (`0x8020`), direct colours (`0x8000`) at the effect block. One more LED would overwrite them.
+const V1_MAX_LEDS: u8 = ((REG_DIRECT - COLORS_V1) / 3) as u8;
+/// LEDs the V2 colour blocks can hold.
+const V2_MAX_LEDS: u8 = 16;
 /// Firmware of first-generation controllers, which keep their effect colours at `0x8010`.
 const V1_FIRMWARES: &[&str] = &[
     "LED-0116",
@@ -191,6 +196,21 @@ fn read_reg(bus: &(impl SmbusBus + ?Sized), addr: u8, reg: u16) -> Option<u8> {
 fn write_reg(bus: &(impl SmbusBus + ?Sized), addr: u8, reg: u16, val: u8) -> Result<()> {
     bus.write_word_data(addr, 0x00, reg.swap_bytes())?;
     bus.write_byte_data(addr, 0x01, val)
+}
+
+fn write_regs(bus: &(impl SmbusBus + ?Sized), addr: u8, regs: &[(u16, u8)]) -> Result<()> {
+    regs.iter()
+        .try_for_each(|&(reg, val)| write_reg(bus, addr, reg, val))
+}
+
+/// LEDs actually driven on `module`, never more than its colour blocks hold.
+fn driven_leds(module: &EneRamModule) -> u16 {
+    let max = if module.is_v2 {
+        V2_MAX_LEDS
+    } else {
+        V1_MAX_LEDS
+    };
+    module.led_count.clamp(1, max) as u16
 }
 
 /// Read-only ENE fingerprint check. Only a failed read (`None`, bus busy) is retried: a byte
@@ -307,14 +327,22 @@ pub fn read_module(
         );
         return None;
     }
+    let is_v2 = !V1_FIRMWARES.contains(&firmware.as_str());
+    // An unreadable or out-of-range count must not make a V1 module look longer than its
+    // register blocks: the extra LEDs would be written over the control registers.
+    let (max_leds, default_leds) = if is_v2 {
+        (20, 8)
+    } else {
+        (V1_MAX_LEDS, V1_MAX_LEDS)
+    };
     let led_count = read_reg(bus, addr, REG_LED_COUNT)
-        .filter(|n| (1..=20).contains(n))
-        .unwrap_or(8);
+        .filter(|n| (1..=max_leds).contains(n))
+        .unwrap_or(default_leds);
     let current_mode = read_reg(bus, addr, REG_MODE).unwrap_or(1);
     Some(EneRamModule {
         address_7bit: addr,
         bus_arg,
-        is_v2: !V1_FIRMWARES.contains(&firmware.as_str()),
+        is_v2,
         firmware,
         led_count,
         current_mode,
@@ -351,7 +379,8 @@ fn address_free(bus: &(impl SmbusBus + ?Sized), addr: u8) -> bool {
 }
 
 /// Unconfigured controllers all answer on `0x77`: move each one to a free address of
-/// [`ENE_RAM_ADDRESSES`] so they can be driven individually.
+/// [`ENE_RAM_ADDRESSES`] so they can be driven individually. Every slot is tried until `0x77`
+/// stops answering the ENE fingerprint.
 pub fn remap_from_0x77(bus: &(impl SmbusBus + ?Sized)) {
     let mut next = 0usize;
     for slot in 0u8..8 {
@@ -369,11 +398,10 @@ pub fn remap_from_0x77(bus: &(impl SmbusBus + ?Sized)) {
             warn!(slot, "Aucune adresse ENE libre pour remapper 0x77");
             break;
         };
-        next += 1;
-        info!(
+        debug!(
             slot,
             target = format_args!("0x{target:02X}"),
-            "Remappage d'un contrôleur ENE depuis 0x77"
+            "Essai de remappage d'un contrôleur ENE depuis 0x77"
         );
         // Without a confirmed slot select, the address write would move whichever DIMM was
         // selected before (possibly onto an address already taken): stop instead.
@@ -394,17 +422,65 @@ pub fn remap_from_0x77(bus: &(impl SmbusBus + ?Sized)) {
             );
             break;
         }
+        // The target is consumed even when the move is not confirmed: a controller slow to
+        // answer would look free and the next stick would land on the same address. 14
+        // candidates for at most 8 slots leave room for the empty ones.
+        next += 1;
         #[cfg(not(test))]
         std::thread::sleep(std::time::Duration::from_millis(10));
-        if !fingerprint_ok(bus, target) {
-            warn!(
+        // Nothing at the target: no stick in this slot (A2/B2 boards leave slot 0 empty).
+        if fingerprint_ok(bus, target) {
+            info!(
                 slot,
                 target = format_args!("0x{target:02X}"),
-                "Contrôleur ENE absent de l'adresse cible après remappage : remappage interrompu"
+                "Contrôleur ENE remappé depuis 0x77"
             );
-            break;
+        } else {
+            debug!(
+                slot,
+                target = format_args!("0x{target:02X}"),
+                "Aucun contrôleur ENE déplacé pour ce slot"
+            );
         }
     }
+}
+
+/// Effect registers for `effect`, in write order.
+fn effect_registers(module: &EneRamModule, effect: &RamEffect) -> Vec<(u16, u8)> {
+    let colors = if module.is_v2 { COLORS_V2 } else { COLORS_V1 };
+    let mut regs = vec![(REG_DIRECT, 0)];
+    for i in 0..driven_leds(module) {
+        let base = colors + i * 3;
+        // ENE stores colours as R, B, G.
+        regs.extend([
+            (base, effect.color.r),
+            (base + 1, effect.color.b),
+            (base + 2, effect.color.g),
+        ]);
+    }
+    regs.extend([
+        (REG_MODE, effect.mode as u8),
+        (REG_SPEED, effect.speed.min(4)),
+        (REG_DIRECTION, u8::from(effect.reverse)),
+    ]);
+    regs
+}
+
+/// Write `regs` and latch them, both possibly failing.
+fn write_and_apply(bus: &(impl SmbusBus + ?Sized), addr: u8, regs: &[(u16, u8)]) -> Result<()> {
+    write_regs(bus, addr, regs)?;
+    apply_now(bus, addr)
+}
+
+/// First register of `regs` that does not read back with its value.
+fn readback_mismatch(
+    bus: &(impl SmbusBus + ?Sized),
+    addr: u8,
+    regs: &[(u16, u8)],
+) -> Option<(u16, u8)> {
+    regs.iter()
+        .copied()
+        .find(|&(reg, val)| read_reg(bus, addr, reg) != Some(val))
 }
 
 fn write_effect_registers(
@@ -422,20 +498,50 @@ fn write_effect_registers(
         );
         return Ok(false);
     }
-    let colors = if module.is_v2 { COLORS_V2 } else { COLORS_V1 };
-    write_reg(bus, addr, REG_DIRECT, 0)?;
-    for i in 0..module.led_count.clamp(1, 16) as u16 {
-        let base = colors + i * 3;
-        // ENE stores colours as R, B, G.
-        write_reg(bus, addr, base, effect.color.r)?;
-        write_reg(bus, addr, base + 1, effect.color.b)?;
-        write_reg(bus, addr, base + 2, effect.color.g)?;
+    let regs = effect_registers(module, effect);
+    // Read before write: the complete effect the controller holds now, put back if this one
+    // cannot be written whole, so the next APPLY (another effect, release) never shows a mix.
+    // One failed register is read once more before giving up (nothing written then).
+    let previous: Vec<(u16, u8)> = regs
+        .iter()
+        .map(|&(reg, _)| {
+            read_reg(bus, addr, reg)
+                .or_else(|| read_reg(bus, addr, reg))
+                .map(|val| (reg, val))
+        })
+        .collect::<Option<_>>()
+        .with_context(|| format!("Lecture préalable des registres ENE 0x{addr:02X} impossible"))?;
+    // Read back only after APPLY: some controllers return the latched values until then. SMBus
+    // has no checksum, a flipped bit is only seen this way; the block is rewritten once.
+    let mut result = Ok(true);
+    for attempt in 0..2 {
+        // A transfer error is reported at once; only a wrong read-back is retried.
+        if let Err(err) = write_and_apply(bus, addr, &regs) {
+            result = Err(err);
+            break;
+        }
+        let Some((reg, want)) = readback_mismatch(bus, addr, &regs) else {
+            return Ok(true);
+        };
+        warn!(
+            addr = format_args!("0x{addr:02X}"),
+            reg = format_args!("0x{reg:04X}"),
+            want,
+            attempt,
+            "Relecture ENE différente de l'écriture"
+        );
+        result = Err(anyhow::anyhow!(
+            "Relecture du registre ENE 0x{reg:04X} de 0x{addr:02X} incorrecte"
+        ));
     }
-    write_reg(bus, addr, REG_MODE, effect.mode as u8)?;
-    write_reg(bus, addr, REG_SPEED, effect.speed.min(4))?;
-    write_reg(bus, addr, REG_DIRECTION, u8::from(effect.reverse))?;
-    write_reg(bus, addr, REG_APPLY, APPLY_NOW)?;
-    Ok(true)
+    if let Err(restore) = write_and_apply(bus, addr, &previous) {
+        warn!(
+            addr = format_args!("0x{addr:02X}"),
+            ?restore,
+            "Restauration de l'effet ENE précédent impossible"
+        );
+    }
+    result
 }
 
 /// Apply `effect` to one module. Returns `Ok(false)` (nothing written) when the controller no
@@ -503,6 +609,14 @@ pub fn apply_all(
     Ok(updated_addrs.len())
 }
 
+/// Latch the staged registers (`APPLY_NOW`), sent twice. The SMBus has no PEC and the latched
+/// state cannot be read back, so a single corrupted transfer would otherwise leave a stick on its
+/// old effect while the write looked fine; latching the same registers again is harmless.
+fn apply_now(bus: &(impl SmbusBus + ?Sized), addr: u8) -> Result<()> {
+    write_reg(bus, addr, REG_APPLY, APPLY_NOW)?;
+    write_reg(bus, addr, REG_APPLY, APPLY_NOW)
+}
+
 /// Switch one module to a raw ENE mode (used to turn the lights off and restore them).
 /// Returns `Ok(false)` when the controller does not pass the safety checks.
 pub fn set_mode(bus: &(impl SmbusBus + ?Sized), module: &EneRamModule, mode: u8) -> Result<bool> {
@@ -516,7 +630,7 @@ pub fn set_mode(bus: &(impl SmbusBus + ?Sized), module: &EneRamModule, mode: u8)
     }
     write_reg(bus, addr, REG_DIRECT, 0)?;
     write_reg(bus, addr, REG_MODE, mode)?;
-    write_reg(bus, addr, REG_APPLY, APPLY_NOW)?;
+    apply_now(bus, addr)?;
     Ok(true)
 }
 
@@ -541,14 +655,14 @@ pub fn apply_direct(
     }
     if enter_direct {
         write_reg(bus, addr, REG_DIRECT, 1)?;
-        write_reg(bus, addr, REG_APPLY, APPLY_NOW)?;
+        apply_now(bus, addr)?;
     }
     let base_reg = if module.is_v2 {
         COLORS_DIRECT_V2
     } else {
         COLORS_DIRECT_V1
     };
-    let count = module.led_count.clamp(1, 16) as usize;
+    let count = driven_leds(module) as usize;
     let fallback = colors.last().copied().unwrap_or(Rgb::BLACK);
     for idx in 0..count {
         let c = colors.get(idx).copied().unwrap_or(fallback);
@@ -673,6 +787,8 @@ pub(crate) mod tests {
             (0x72, 0x8021, EneRamMode::Breathing as u8),
             (0x72, 0x8022, 4),
             (0x72, 0x8023, 1),
+            // APPLY_NOW is sent twice (no PEC, latched state unreadable), then APPLY_SAVE.
+            (0x72, 0x80A0, 0x01),
             (0x72, 0x80A0, 0x01),
             (0x72, 0x80A0, 0xAA),
         ];
@@ -682,7 +798,12 @@ pub(crate) mod tests {
         assert!(set_mode(&bus, &m, 0).unwrap());
         assert_eq!(
             *bus.writes.borrow(),
-            vec![(0x72, 0x8020, 0), (0x72, 0x8021, 0), (0x72, 0x80A0, 0x01)]
+            vec![
+                (0x72, 0x8020, 0),
+                (0x72, 0x8021, 0),
+                (0x72, 0x80A0, 0x01),
+                (0x72, 0x80A0, 0x01)
+            ]
         );
     }
 
@@ -769,7 +890,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn remap_stops_after_failed_slot_select_or_unverified_move() {
+    fn remap_stops_after_failed_slot_select_and_tries_every_slot() {
         // Slot select fails: the address register must never be written.
         let bus = FakeEneBus::with_module(0x77, "AUDA0-E6K5-0101", 8);
         let failing = MissBus {
@@ -796,16 +917,23 @@ pub(crate) mod tests {
             "only the slot select was tried"
         );
 
-        // Writes succeed but the controller never shows up at the target: one attempt only.
+        // Writes succeed but no controller ever shows up at the target (empty slots): every
+        // slot is tried once, each attempt consumes its target (a slow controller must not get
+        // a second stick on its address), 0x77 is never a target, and the loop ends after slot 7.
         let ok = MissBus {
             fail_writes: false,
             attempts: RefCell::new(Vec::new()),
         };
         remap_from_0x77(&Gate(&bus, &ok));
+        let targets = ENE_RAM_ADDRESSES.iter().filter(|&&a| a != 0x77);
+        let expected: Vec<u8> = (0u8..8)
+            .zip(targets)
+            .flat_map(|(slot, &target)| [slot, target << 1])
+            .collect();
         assert_eq!(
             *ok.attempts.borrow(),
-            vec![0, ENE_RAM_ADDRESSES[0] << 1],
-            "remap must stop when the move is not verified"
+            expected,
+            "each attempt takes a new address, never 0x77, never past slot 7"
         );
     }
 

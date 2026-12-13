@@ -385,14 +385,36 @@ impl OnboardProfile {
         let crc_be = crc.to_be_bytes();
         data[sz - 2] = crc_be[0];
         data[sz - 1] = crc_be[1];
+        Self::write_sector_raw(t, sector, data)
+    }
 
+    /// Write `data` to a sector exactly as given (no CRC added): used to put back a previous
+    /// content byte for byte, including an erased (all 0xFF) sector.
+    pub(crate) fn write_sector_raw(
+        t: &HidppTransport,
+        sector: u16,
+        data: &[u8],
+    ) -> Result<(), HidppError> {
+        let sz = data.len();
+        if sz < 16 {
+            return Err(HidppError::Protocol(0x02, "Secteur trop petit"));
+        }
         let sec_be = sector.to_be_bytes();
         let cnt_be = (sz as u16).to_be_bytes();
-        t.request_feature(
+        if let Err(e) = t.request_feature(
             FEAT_ONBOARD_PROFILES,
             0x60,
             &[sec_be[0], sec_be[1], 0x00, 0x00, cnt_be[0], cnt_be[1]],
-        )?;
+        ) {
+            // The answer was lost, not refused: the mouse may have opened the session (and erased
+            // the sector) anyway. Close it so the caller's rollback is not answered Busy. A
+            // refusal (protocol error) opened nothing, and closing then could end another
+            // tool's session, so it is left alone.
+            if matches!(e, HidppError::Timeout) {
+                let _ = t.request_feature(FEAT_ONBOARD_PROFILES, 0x80, &[]);
+            }
+            return Err(e);
+        }
 
         for chunk in data.chunks(16) {
             let mut pkt = [0xFFu8; 16];
@@ -574,37 +596,56 @@ impl OnboardProfile {
         }
     }
 
-    /// Write the edited fields of this profile into `buf` (a full profile sector), leaving every
-    /// other byte (LED settings, vendor metadata…) untouched.
+    /// Write the fields of this profile that differ from what `buf` (the sector it was loaded
+    /// from) decodes to, leaving every other byte untouched: LED settings, vendor metadata,
+    /// unused DPI stages (`0`), bindings the decoder cannot round-trip…
     pub(crate) fn patch_into(&self, buf: &mut [u8]) {
-        let rr_ms = match self.report_rate_hz {
-            0..=180 => 8u8,
-            181..=350 => 4,
-            351..=750 => 2,
-            _ => 1,
-        };
-        buf[0] = rr_ms;
-        buf[1] = self.default_dpi_idx.min(4);
-        buf[2] = self.switched_dpi_idx.min(4);
-        for (i, &dpi) in self.dpi_stages.iter().enumerate() {
-            // Same bounds as parse_sector: a 44 000 DPI stage read from the mouse is kept as-is.
-            let le = dpi.clamp(MIN_DPI, MAX_DPI).to_le_bytes();
-            buf[3 + i * 2] = le[0];
-            buf[3 + i * 2 + 1] = le[1];
+        let n_btn = self.buttons.len().max(self.gshift_buttons.len()).min(16) as u8;
+        let base = Self::parse_sector(
+            self.slot_index,
+            self.sector_addr,
+            self.from_rom,
+            self.enabled,
+            true,
+            buf,
+            n_btn,
+        );
+        if self.report_rate_hz != base.report_rate_hz {
+            buf[0] = match self.report_rate_hz {
+                0..=180 => 8u8,
+                181..=350 => 4,
+                351..=750 => 2,
+                _ => 1,
+            };
         }
-        buf[17] = u8::from(self.angle_snapping);
-        for (i, &act) in self.buttons.iter().take(16).enumerate() {
-            let off = 32 + i * 4;
-            if off + 4 <= buf.len() {
-                buf[off..off + 4].copy_from_slice(&act.encode());
+        if self.default_dpi_idx != base.default_dpi_idx {
+            buf[1] = self.default_dpi_idx.min(4);
+        }
+        if self.switched_dpi_idx != base.switched_dpi_idx {
+            buf[2] = self.switched_dpi_idx.min(4);
+        }
+        for (i, (&dpi, &old)) in self.dpi_stages.iter().zip(&base.dpi_stages).enumerate() {
+            if dpi != old {
+                // Same bounds as parse_sector: a 44 000 DPI stage read from the mouse is kept.
+                let le = dpi.clamp(MIN_DPI, MAX_DPI).to_le_bytes();
+                buf[3 + i * 2] = le[0];
+                buf[3 + i * 2 + 1] = le[1];
             }
         }
-        for (i, &act) in self.gshift_buttons.iter().take(16).enumerate() {
-            let off = 96 + i * 4;
-            if off + 4 <= buf.len() {
-                buf[off..off + 4].copy_from_slice(&act.encode());
-            }
+        if self.angle_snapping != base.angle_snapping {
+            buf[17] = u8::from(self.angle_snapping);
         }
+        let patch_bindings =
+            |buf: &mut [u8], acts: &[MouseButtonAction], old: &[MouseButtonAction], at: usize| {
+                for (i, &act) in acts.iter().take(16).enumerate() {
+                    let off = at + i * 4;
+                    if old.get(i) != Some(&act) && off + 4 <= buf.len() {
+                        buf[off..off + 4].copy_from_slice(&act.encode());
+                    }
+                }
+            };
+        patch_bindings(buf, &self.buttons, &base.buttons, 32);
+        patch_bindings(buf, &self.gshift_buttons, &base.gshift_buttons, 96);
     }
 
     /// Flash this profile to the mouse, safely:
@@ -655,8 +696,10 @@ impl OnboardProfile {
         // 2. Target sector
         let target = choose_profile_sector(self.slot_index, &entries, desc)?;
 
-        // 3. Backups (durable, unique names) of what is on the mouse right now
-        let current = Self::read_sector(t, target, desc.sector_size)?;
+        // 3. Backups (durable, unique names) of what is on the mouse right now. The target must
+        //    read back as a valid profile or erased flash: anything else is refused before any
+        //    backup or write (a garbled read must not become the "previous content").
+        let current = read_sector_checked(t, target, desc.sector_size)?;
         let current_valid = Self::verify_crc(&current);
         let backup_path = save_sector_backup(backup_key, target, &current, "profil")?;
         save_sector_backup(backup_key, 0x0000, &dir_raw, "repertoire")?;
@@ -677,14 +720,11 @@ impl OnboardProfile {
 
         // 4. Write + byte-exact verification, with automatic rollback
         if let Err(e) = write_and_verify(t, target, &mut new_sector, desc.sector_size) {
-            let rollback = if current_valid {
-                let mut old = current.clone();
-                match write_and_verify(t, target, &mut old, desc.sector_size) {
-                    Ok(()) => "ancien contenu restauré".to_string(),
-                    Err(re) => format!("restauration automatique échouée : {re}"),
-                }
-            } else {
-                "secteur précédemment vide, rien à restaurer".to_string()
+            let rollback = match restore_previous_sector(t, desc, target, &current) {
+                Ok(()) if current_valid => "ancien contenu restauré".to_string(),
+                Ok(()) if is_blank(&current) => "secteur vide restauré".to_string(),
+                Ok(()) => "contenu précédent (non valide) restauré à l'identique".to_string(),
+                Err(re) => format!("restauration automatique échouée : {re}"),
             };
             return Err(HidppError::Flash(format!(
                 "écriture du profil #{} (secteur 0x{target:04X}) échouée : {e} — {rollback}. Sauvegarde : {}",
@@ -716,21 +756,16 @@ impl OnboardProfile {
             &other_valid,
         )? && let Err(e) = write_and_verify(t, 0x0000, &mut new_dir, desc.sector_size)
         {
-            let dir_rb = if dir_state == DirectoryState::Valid {
-                let mut old = dir_raw.clone();
-                match write_and_verify(t, 0x0000, &mut old, desc.sector_size) {
-                    Ok(()) => "répertoire d'origine restauré".to_string(),
-                    Err(re) => format!("restauration du répertoire échouée : {re}"),
-                }
-            } else {
-                "répertoire précédemment vide".to_string()
+            let dir_rb = match restore_previous_sector(t, desc, 0x0000, &dir_raw) {
+                Ok(()) => "répertoire d'origine restauré".to_string(),
+                Err(re) => format!("restauration du répertoire échouée : {re}"),
             };
-            if current_valid {
-                let mut old_prof = current.clone();
-                let _ = write_and_verify(t, target, &mut old_prof, desc.sector_size);
-            }
+            let prof_rb = match restore_previous_sector(t, desc, target, &current) {
+                Ok(()) => "profil d'origine restauré".to_string(),
+                Err(re) => format!("restauration du profil échouée : {re}"),
+            };
             return Err(HidppError::Flash(format!(
-                "mise à jour du répertoire échouée : {e} — {dir_rb}"
+                "mise à jour du répertoire échouée : {e} — {dir_rb}, {prof_rb}"
             )));
         }
 
@@ -750,13 +785,17 @@ impl OnboardProfile {
         Ok(())
     }
 
-    /// Write a sector previously saved by OpenGear back to the mouse (verified byte-for-byte).
-    /// Only user sectors (and the directory) are accepted, and the backup must carry a valid CRC.
+    /// Write a sector previously saved by OpenGear back to the mouse, like any other flash
+    /// write: the current content is backed up first (tag `remplace`), the backup is written
+    /// byte for byte (an erased sector stays erased) and verified, and the current content is
+    /// put back if that fails. Only user sectors (and the directory) are accepted, and the
+    /// backup must carry a valid CRC or be blank.
     pub fn restore_sector_backup(
         t: &HidppTransport,
         desc: &OnboardMemoryDesc,
         sector: u16,
         bytes: &[u8],
+        backup_key: &str,
     ) -> Result<(), HidppError> {
         if bytes.len() != desc.sector_size as usize {
             return Err(HidppError::Flash(format!(
@@ -775,12 +814,15 @@ impl OnboardProfile {
                 "sauvegarde invalide (CRC incorrect)".into(),
             ));
         }
-        let mut buf = bytes.to_vec();
-        if is_blank(&buf) {
-            Self::write_sector(t, sector, &mut buf)
-        } else {
-            write_and_verify(t, sector, &mut buf, desc.sector_size)
-        }
+        // The current content may be anything (a half-written sector is why one restores), but
+        // it must be what the flash really holds: a garbled transfer is never backed up nor
+        // written back by the rollback.
+        let current = read_sector_checked(t, sector, desc.sector_size)?;
+        save_sector_backup(backup_key, sector, &current, "remplace")?;
+        rollback_on_error(
+            write_raw_and_verify(t, sector, bytes, desc.sector_size),
+            || restore_previous_sector(t, desc, sector, &current),
+        )
     }
 
     /// Flash a macro, returning the button action and the sector's previous content (blank or
@@ -817,7 +859,7 @@ impl OnboardProfile {
 
         // The chosen sector must still be free (blank) or already hold one of OpenGear's own
         // macros being replaced: never overwrite unknown data (e.g. a G HUB macro).
-        let current = Self::read_sector(t, macro_sector, desc.sector_size)?;
+        let current = read_sector_checked(t, macro_sector, desc.sector_size)?;
         if !is_blank(&current) {
             if !replace_existing {
                 return Err(HidppError::Flash(format!(
@@ -846,20 +888,40 @@ impl OnboardProfile {
     }
 }
 
-/// Put back what a sector held before an OpenGear write: blank stays blank, anything else is
-/// rewritten and verified byte-for-byte.
+/// Put back what a sector held before an OpenGear write, byte for byte (no CRC added: an
+/// erased sector stays all 0xFF), and verify it by reading it back.
 pub(crate) fn restore_previous_sector(
     t: &HidppTransport,
     desc: &OnboardMemoryDesc,
     sector: u16,
     previous: &[u8],
 ) -> Result<(), HidppError> {
-    let mut buf = previous.to_vec();
-    if is_blank(&buf) {
-        OnboardProfile::write_sector(t, sector, &mut buf)
-    } else {
-        write_and_verify(t, sector, &mut buf, desc.sector_size)
+    write_raw_and_verify(t, sector, previous, desc.sector_size)
+}
+
+/// Read a sector that is about to be overwritten, so that its backup and any rollback use what
+/// the flash really holds. A CRC-valid or erased (all 0xFF) read is trusted at once. Anything
+/// else is read a second time: identical bytes mean the flash really holds them (a corrupted or
+/// half-written sector, which a flash must be able to repair); different bytes mean a garbled
+/// transfer, and the write is refused before anything is backed up or written.
+pub(crate) fn read_sector_checked(
+    t: &HidppTransport,
+    sector: u16,
+    sector_size: u16,
+) -> Result<Vec<u8>, HidppError> {
+    let usable = |raw: &[u8]| OnboardProfile::verify_crc(raw) || is_blank(raw);
+    let first = OnboardProfile::read_sector(t, sector, sector_size)?;
+    if usable(&first) {
+        return Ok(first);
     }
+    let second = OnboardProfile::read_sector(t, sector, sector_size)?;
+    if usable(&second) || second == first {
+        return Ok(second);
+    }
+    Err(HidppError::Flash(format!(
+        "lecture du secteur 0x{sector:04X} instable (deux lectures différentes) \
+         — aucune écriture effectuée"
+    )))
 }
 
 /// On error, run `rollback` and keep the original error; a failed rollback is reported too,
@@ -1065,6 +1127,23 @@ pub(crate) fn build_directory(
             Ok(Some(dir))
         }
     }
+}
+
+/// Write a sector exactly as given (no CRC added) and verify it byte-for-byte.
+pub(crate) fn write_raw_and_verify(
+    t: &HidppTransport,
+    sector: u16,
+    data: &[u8],
+    sector_size: u16,
+) -> Result<(), HidppError> {
+    OnboardProfile::write_sector_raw(t, sector, data)?;
+    let readback = OnboardProfile::read_sector(t, sector, sector_size)?;
+    if readback != data {
+        return Err(HidppError::Flash(format!(
+            "relecture du secteur 0x{sector:04X} différente des données écrites"
+        )));
+    }
+    Ok(())
 }
 
 /// Write a sector (CRC added in place) and verify it byte-for-byte by reading it back.

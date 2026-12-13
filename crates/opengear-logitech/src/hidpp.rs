@@ -235,7 +235,7 @@ pub struct HidppTransport {
 }
 
 impl HidppTransport {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "sim"))]
     pub(crate) fn from_io(dev: Box<dyn HidIo>, device_index: u8, use_long_only: bool) -> Self {
         Self {
             dev,
@@ -658,7 +658,7 @@ impl HidppTransport {
         self.request(idx, fn_id, params)
     }
 
-    fn enumerate_features(&mut self) -> Result<(), HidppError> {
+    pub(crate) fn enumerate_features(&mut self) -> Result<(), HidppError> {
         let fset = self.request(0x00, 0x00, &FEAT_FEATURE_SET.to_be_bytes())?;
         let fset_idx = fset.first().copied().unwrap_or(0);
         if fset_idx == 0 {

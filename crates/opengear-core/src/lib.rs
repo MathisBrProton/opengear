@@ -11,6 +11,8 @@ pub mod pointer;
 pub mod profile;
 pub mod scanner;
 pub mod serde_util;
+#[cfg(feature = "sim")]
+pub mod sim;
 
 pub use audio::{EqInfo, EqPresetInfo, Equalizer};
 pub use color::{BlendMode, EffectKind, Rgb, RgbEffectConfig, RgbLayer, blend_rgb};

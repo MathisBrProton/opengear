@@ -52,7 +52,9 @@ impl Driver for LogitechDriver {
 }
 
 impl LogitechDriver {
-    fn init_devices(transports: Vec<(u16, crate::hidpp::HidppTransport)>) -> Vec<Box<dyn Device>> {
+    pub(crate) fn init_devices(
+        transports: Vec<(u16, crate::hidpp::HidppTransport)>,
+    ) -> Vec<Box<dyn Device>> {
         let mut seen = std::collections::BTreeSet::new();
         let unique: Vec<(u16, crate::hidpp::HidppTransport)> = transports
             .into_iter()
@@ -1219,14 +1221,12 @@ impl PointerDevice for LogitechMouse {
             return None;
         }
         let active_stages = self
-            .info
-            .onboard
-            .as_ref()
-            .and_then(|ob| {
+            .active_slot()
+            .and_then(|slot| {
                 self.info
                     .onboard_profiles
                     .iter()
-                    .find(|p| u16::from(p.slot_index) == ob.active_profile)
+                    .find(|p| u16::from(p.slot_index) == slot)
                     .map(|p| p.dpi_stages.to_vec())
             })
             .unwrap_or_default();
@@ -1298,7 +1298,8 @@ impl OnboardMemory for LogitechMouse {
             mode_label: Some(o.mode.label().into()),
             profile_count: o.profile_count,
             button_count: o.button_count,
-            active_profile: o.active_profile,
+            // 0 = the current profile is none of the slots (the UI then marks none active).
+            active_profile: self.active_slot().unwrap_or(0),
             active_dpi_index: o.active_dpi_index,
             writable: true,
             macros_supported: true,
@@ -1306,12 +1307,7 @@ impl OnboardMemory for LogitechMouse {
     }
 
     fn onboard_profiles(&self) -> Vec<OnboardProfileSummary> {
-        let active_slot = self
-            .info
-            .onboard
-            .as_ref()
-            .map(|o| o.active_profile)
-            .unwrap_or(1);
+        let active_slot = self.active_slot();
         self.info
             .onboard_profiles
             .iter()
@@ -1322,7 +1318,7 @@ impl OnboardMemory for LogitechMouse {
                 } else {
                     p.name.clone()
                 },
-                active: u16::from(p.slot_index) == active_slot,
+                active: active_slot == Some(u16::from(p.slot_index)),
                 dpi_stages: p.dpi_stages.to_vec(),
                 default_dpi_idx: Some(p.default_dpi_idx),
                 report_rate_hz: Some(p.report_rate_hz),
@@ -1362,7 +1358,7 @@ impl OnboardMemory for LogitechMouse {
     }
 
     fn set_active_onboard_profile(&mut self, slot: u16) -> Result<()> {
-        LogitechMouse::set_active_profile(self, slot).map_err(anyhow::Error::from)?;
+        LogitechMouse::activate_profile_slot(self, slot).map_err(anyhow::Error::from)?;
         self.refresh_telemetry();
         Ok(())
     }
@@ -1390,8 +1386,12 @@ impl OnboardMemory for LogitechMouse {
             prof.default_dpi_idx = def.min(4);
         }
         if let Some(ref stages) = patch.dpi_stages {
+            // Only stages the user changed are clamped: an unchanged one (e.g. 44 000 DPI on a
+            // HERO 2 sensor) is written back as it is.
             for (i, &dpi) in stages.iter().take(5).enumerate() {
-                prof.dpi_stages[i] = dpi.clamp(100, 32000);
+                if dpi != prof.dpi_stages[i] {
+                    prof.dpi_stages[i] = dpi.clamp(100, 32000);
+                }
             }
         }
         if let Some(ref hexes) = patch.button_hexes {

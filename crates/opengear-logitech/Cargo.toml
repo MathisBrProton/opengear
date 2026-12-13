@@ -12,3 +12,10 @@ hidapi.workspace = true
 tracing.workspace = true
 opengear-core.workspace = true
 opengear-platform.workspace = true
+
+[features]
+# Simulated HID++ 2.0 mouse firmware for the lab (`opengear_logitech::sim`); never in release builds.
+sim = ["opengear-core/sim"]
+
+[dev-dependencies]
+opengear-core = { workspace = true, features = ["sim"] }

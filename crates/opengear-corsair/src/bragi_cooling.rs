@@ -366,20 +366,28 @@ impl BragiCoolingState {
         // to FIXED mode before its (clamped) PWM value is stored and confirmed.
         let written = write_table_verified(t, FILE_COOLERS_TARGET_ROTATION, &pwm, &fixed)
             .and_then(|()| write_table_verified(t, FILE_COOLERS_TARGET_MODE, &modes, &every_mode));
+        // The tables are only staged until `ApplySubsystemSettings`: a failed apply is a failed
+        // write (the hub may run the old or the new configuration).
+        let written = written.and_then(|()| {
+            t.send_command(CMD_APPLY_SUBSYSTEM_SETTINGS, &[])
+                .map(drop)
+                .context("Application des consignes ventilateurs hub Bragi")
+        });
         if let Err(e) = written {
             if let Err(restore) = self.restore_firmware_control(t) {
                 warn!("Retour firmware après échec d'écriture Bragi impossible : {restore:#}");
             }
             return Err(e);
         }
-        let _ = t.send_command(CMD_APPLY_SUBSYSTEM_SETTINGS, &[]);
         Ok(())
     }
 
     /// Give every channel of the mode table back to the hub's hardware curve. `overridden` is
-    /// only cleared once the write was confirmed, so a failure keeps the device in the
-    /// watchdog's restore marker.
+    /// set for the whole attempt and only cleared once the mode table was confirmed AND applied,
+    /// so a failure (even on a freshly discovered device) keeps the device in the watchdog's
+    /// restore marker.
     pub fn restore_firmware_control(&mut self, t: &mut BragiTransport) -> Result<()> {
+        self.overridden = true;
         for ch in &mut self.channels {
             ch.target_pct = None;
         }
@@ -391,8 +399,10 @@ impl BragiCoolingState {
         }
         let every_mode: Vec<usize> = (0..modes.count()).collect();
         let written = write_table_verified(t, FILE_COOLERS_TARGET_MODE, &modes, &every_mode);
-        let _ = t.send_command(CMD_APPLY_SUBSYSTEM_SETTINGS, &[]);
+        // Apply even after a failed write: whatever reached the hub goes towards the curve.
+        let applied = t.send_command(CMD_APPLY_SUBSYSTEM_SETTINGS, &[]);
         written.context("Restauration mode firmware hub Bragi")?;
+        applied.context("Application du mode firmware hub Bragi")?;
         self.overridden = false;
         Ok(())
     }
