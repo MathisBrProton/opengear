@@ -221,7 +221,11 @@ fn build_webview(
     proto_assets: Arc<LocalAssetCatalog>,
     ipc_tx: mpsc::Sender<BackendMsg>,
 ) -> Result<wry::WebView> {
-    WebViewBuilder::new()
+    // WebView2 defaults its user data folder to `<exe>.WebView2` beside the executable, which is
+    // read-only under Program Files: Edge then shows a modal "cannot read or write its data
+    // directory" error and the window never opens. Keep it in the per-user data folder instead.
+    let mut web_context = wry::WebContext::new(Some(webview_data_dir()));
+    WebViewBuilder::with_web_context(&mut web_context)
         .with_custom_protocol("opengear".into(), move |_webview_id, req| {
             let path = req.uri().path();
             if let Some(key) = path.strip_prefix("/local-asset/")
@@ -260,6 +264,11 @@ fn build_webview(
         .with_url("http://opengear.localhost/")
         .build(window)
         .map_err(|e| anyhow::anyhow!("Impossible d'initialiser WebView2 : {e}"))
+}
+
+/// WebView2 user data folder: `%LOCALAPPDATA%\OpenGear\WebView2`.
+fn webview_data_dir() -> std::path::PathBuf {
+    crate::app_log::local_data_dir().join("WebView2")
 }
 
 pub fn run_gui(cli_minimized: bool) -> Result<()> {
@@ -522,4 +531,25 @@ pub(crate) fn send_reply(
         Err(e) => err_reply(&e),
     };
     let _ = proxy.send_event(UserEvent::Reply(id, payload));
+}
+
+#[cfg(test)]
+mod webview_data_dir_tests {
+    use super::webview_data_dir;
+
+    /// Regression: the default `<exe>.WebView2` folder is read-only under Program Files and made
+    /// Edge block the UI with a modal error. The data folder must be per-user, never beside the exe.
+    #[test]
+    fn webview_data_lives_in_per_user_folder_not_beside_exe() {
+        let dir = webview_data_dir();
+        assert!(dir.ends_with(std::path::Path::new("OpenGear").join("WebView2")));
+        assert!(dir.starts_with(crate::app_log::local_data_dir()));
+        let exe_dir = std::env::current_exe().unwrap();
+        let exe_dir = exe_dir.parent().unwrap();
+        assert!(
+            !dir.starts_with(exe_dir),
+            "{} is beside the exe",
+            dir.display()
+        );
+    }
 }

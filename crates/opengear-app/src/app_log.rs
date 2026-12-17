@@ -12,13 +12,18 @@ const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 /// Rotated files kept: opengear.1.log .. opengear.<N>.log
 const KEEP_ROTATED: u32 = 2;
 
-pub fn log_dir() -> PathBuf {
+/// Per-user, always-writable data folder: `%LOCALAPPDATA%\OpenGear` (temp dir as a fallback).
+/// The install folder is read-only once installed in Program Files.
+pub fn local_data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("OpenGear")
-        .join("logs")
+}
+
+pub fn log_dir() -> PathBuf {
+    local_data_dir().join("logs")
 }
 
 pub fn log_path() -> PathBuf {
