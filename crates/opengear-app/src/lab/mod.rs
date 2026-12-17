@@ -28,9 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Per-run scratch folder under the system temp dir; process-wide data root for backups.
 fn scratch_dir(tag: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let root = opengear_core::sim::use_data_root(
-        std::env::temp_dir().join(format!("opengear_lab_{}", std::process::id())),
-    );
+    let root = opengear_core::sim::use_data_root("opengear_lab");
     let dir = root.join(format!("{tag}_{}", NEXT.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).expect("lab scratch dir");
     dir

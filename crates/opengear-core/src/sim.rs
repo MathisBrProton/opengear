@@ -231,10 +231,19 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
-/// Redirect the per-user data folder (`%APPDATA%\OpenGear`) of this process to `root`, so lab
-/// runs never touch the user's real backups. First call wins; returns the root in use.
-pub fn use_data_root(root: PathBuf) -> PathBuf {
-    DATA_ROOT.get_or_init(|| root).clone()
+/// Redirect the per-user data folder (`%APPDATA%\OpenGear`) of this process to a new folder
+/// `<prefix>_<pid>_<start time ns>` under the temp dir, so lab runs never touch the user's real
+/// backups. The start time matters: Windows reuses process ids, and backups left by an earlier
+/// run would be listed (and restored) as this device's. First call wins; returns the root in use.
+pub fn use_data_root(prefix: &str) -> PathBuf {
+    DATA_ROOT
+        .get_or_init(|| {
+            let ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            std::env::temp_dir().join(format!("{prefix}_{}_{ns}", std::process::id()))
+        })
+        .clone()
 }
 
 pub(crate) fn data_root_override() -> Option<PathBuf> {

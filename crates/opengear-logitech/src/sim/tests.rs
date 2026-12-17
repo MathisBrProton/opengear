@@ -19,9 +19,7 @@ const NEW_STAGES: [u16; 5] = [500, 1000, 2000, 4000, 8000];
 
 /// Backups of every lab test go to one temp folder per test process.
 fn lab_root() -> PathBuf {
-    use_data_root(
-        std::env::temp_dir().join(format!("opengear_lab_logitech_{}", std::process::id())),
-    )
+    use_data_root("opengear_lab_logitech")
 }
 
 fn bench(name: &str) -> (Arc<SimLogitechMouse>, SimLogitechDriver) {
