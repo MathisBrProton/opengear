@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo.svg">
+    <img src="docs/brand/logo-light.svg" width="96" alt="Logo OpenGear">
+  </picture>
+</p>
+
 # OpenGear
 
 **Un seul petit programme pour piloter tout ton matériel gaming** — éclairage RGB, souris,

@@ -1,4 +1,4 @@
-//! Native Windows System Tray, procedural OpenGear brand icon (window + tray + .ico),
+//! Native Windows System Tray, procedural OpenGear brand icon "Spectre" (window + tray + .ico),
 //! Windows autostart registry toggle, and 1-click Desktop / Start Menu shortcut creator.
 
 use anyhow::{Context, Result};
@@ -49,126 +49,125 @@ pub(crate) fn format_tray_tooltip(state: &TrayMenuState) -> String {
     tip
 }
 
-/// Generate a crisp anti-aliased RGBA OpenGear logo (obsidian squircle + glowing cyan/blue rim + lightning bolt).
+// Brand mark "Spectre" (docs/brand/BRAND.md): an open ring whose colour runs through the UI
+// palette, with a hub in the centre, on a dark rounded tile. Geometry is in 64-unit glyph space,
+// the same grid as docs/brand/*.svg.
+const RING_RADIUS: f32 = 20.0;
+const RING_HALF_WIDTH: f32 = 5.0;
+const HUB_RADIUS: f32 = 6.0;
+/// The arc starts at 80° (clockwise from 3 o'clock, y down) and sweeps 300°, leaving the opening
+/// at the lower right.
+const ARC_START_DEG: f32 = 80.0;
+const ARC_SWEEP_DEG: f32 = 300.0;
+/// Emerald, cyan, blue, violet, amber: start to end of the arc.
+const SPECTRUM: [[f32; 3]; 5] = [
+    rgb(0x2E, 0xE5, 0x9D),
+    rgb(0x00, 0xD4, 0xFF),
+    rgb(0x3B, 0x82, 0xF6),
+    rgb(0xAD, 0x80, 0xFF),
+    rgb(0xFF, 0xA5, 0x3D),
+];
+const HUB: [f32; 3] = rgb(0xEE, 0xF2, 0xFA);
+const TILE_TOP: [f32; 3] = rgb(0x1C, 0x24, 0x36);
+const TILE_BOTTOM: [f32; 3] = rgb(0x0B, 0x0E, 0x15);
+/// Sizes written into `opengear.ico` (16/24 for lists and the tray, 256 for large desktop icons).
+const ICO_SIZES: [u32; 6] = [16, 24, 32, 48, 64, 256];
+
+const fn rgb(r: u8, g: u8, b: u8) -> [f32; 3] {
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+/// Colour of the ring at `t` in 0..=1 along the arc.
+fn spectrum_at(t: f32) -> [f32; 3] {
+    let x = t.clamp(0.0, 1.0) * (SPECTRUM.len() - 1) as f32;
+    let i = (x.floor() as usize).min(SPECTRUM.len() - 2);
+    lerp3(SPECTRUM[i], SPECTRUM[i + 1], x - i as f32)
+}
+
+/// Glyph colour at (x, y), relative to the centre in glyph units; `None` where the tile shows.
+fn sample_glyph(x: f32, y: f32) -> Option<[f32; 3]> {
+    let r = x.hypot(y);
+    if r <= HUB_RADIUS {
+        return Some(HUB);
+    }
+    let theta = (y.atan2(x).to_degrees() - ARC_START_DEG).rem_euclid(360.0);
+    if theta <= ARC_SWEEP_DEG {
+        return ((r - RING_RADIUS).abs() <= RING_HALF_WIDTH)
+            .then(|| spectrum_at(theta / ARC_SWEEP_DEG));
+    }
+    // Round caps at both ends of the arc.
+    [(ARC_START_DEG, 0.0), (ARC_START_DEG + ARC_SWEEP_DEG, 1.0)]
+        .into_iter()
+        .find(|(deg, _)| {
+            let (s, c) = deg.to_radians().sin_cos();
+            (x - RING_RADIUS * c).hypot(y - RING_RADIUS * s) <= RING_HALF_WIDTH
+        })
+        .map(|(_, t)| spectrum_at(t))
+}
+
+/// Pixel colour at (u, v) in 0..1 tile space, or `None` outside the rounded tile.
+fn sample_icon(u: f32, v: f32, glyph_scale: f32) -> Option<[f32; 3]> {
+    // Rounded-square SDF: half-size 0.5, corner radius 15/64 (the app-icon tile).
+    let radius = 15.0 / 64.0;
+    let dx = (u - 0.5).abs() - (0.5 - radius);
+    let dy = (v - 0.5).abs() - (0.5 - radius);
+    let sdf = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+    if sdf > 0.0 {
+        return None;
+    }
+    let units = 64.0 / glyph_scale;
+    if let Some(c) = sample_glyph((u - 0.5) * units, (v - 0.5) * units) {
+        return Some(c);
+    }
+    let tile = lerp3(TILE_TOP, TILE_BOTTOM, v);
+    // Faint 1-unit rim so the tile stays visible on a dark taskbar.
+    Some(if sdf > -1.0 / 64.0 {
+        lerp3(tile, [1.0; 3], 0.08)
+    } else {
+        tile
+    })
+}
+
+/// Render the OpenGear icon (dark tile + spectrum ring) as straight-alpha RGBA, 4×4 supersampled.
 pub fn render_opengear_rgba(size: u32) -> Vec<u8> {
+    const SS: u32 = 4;
+    // Small icons get a larger glyph so the ring stays at least ~2 px thick.
+    let glyph_scale = if size <= 24 { 0.84 } else { 0.70 };
     let s = size as f32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
-
-    let bolt = [
-        (0.564f32, 0.175f32),
-        (0.285f32, 0.545f32),
-        (0.495f32, 0.545f32),
-        (0.425f32, 0.825f32),
-        (0.715f32, 0.455f32),
-        (0.505f32, 0.455f32),
-    ];
-
     for py in 0..size {
         for px in 0..size {
-            let mut r_acc = 0.0f32;
-            let mut g_acc = 0.0f32;
-            let mut b_acc = 0.0f32;
-            let mut a_acc = 0.0f32;
-
-            // 2x2 supersampling for razor-sharp edges at 16/32/64px
-            for sy in 0..2 {
-                for sx in 0..2 {
-                    let u = (px as f32 + (sx as f32 + 0.5) * 0.5) / s;
-                    let v = (py as f32 + (sy as f32 + 0.5) * 0.5) / s;
-
-                    let (r, g, b, a) = sample_logo_pixel(u, v, &bolt);
-                    r_acc += r * a;
-                    g_acc += g * a;
-                    b_acc += b * a;
-                    a_acc += a;
+            let mut acc = [0.0f32; 3];
+            let mut hits = 0u32;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let u = (px as f32 + (sx as f32 + 0.5) / SS as f32) / s;
+                    let v = (py as f32 + (sy as f32 + 0.5) / SS as f32) / s;
+                    if let Some(c) = sample_icon(u, v, glyph_scale) {
+                        acc.iter_mut().zip(c).for_each(|(a, c)| *a += c);
+                        hits += 1;
+                    }
                 }
             }
-
-            let idx = ((py * size + px) * 4) as usize;
-            let a = (a_acc * 0.25).clamp(0.0, 1.0);
-            if a > 0.001 {
-                rgba[idx] = ((r_acc / a_acc) * 255.0).clamp(0.0, 255.0) as u8;
-                rgba[idx + 1] = ((g_acc / a_acc) * 255.0).clamp(0.0, 255.0) as u8;
-                rgba[idx + 2] = ((b_acc / a_acc) * 255.0).clamp(0.0, 255.0) as u8;
-                rgba[idx + 3] = (a * 255.0).clamp(0.0, 255.0) as u8;
+            if hits == 0 {
+                continue;
             }
+            let idx = ((py * size + px) * 4) as usize;
+            for (k, a) in acc.iter().enumerate() {
+                rgba[idx + k] = (a / hits as f32 * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+            rgba[idx + 3] = (hits * 255 / (SS * SS)) as u8;
         }
     }
     rgba
-}
-
-fn sample_logo_pixel(u: f32, v: f32, bolt: &[(f32, f32); 6]) -> (f32, f32, f32, f32) {
-    // Rounded-square SDF centered at (0.5, 0.5), half-size 0.45, corner radius 0.19
-    let dx = (u - 0.5).abs() - 0.26;
-    let dy = (v - 0.5).abs() - 0.26;
-    let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
-    let inside = dx.max(dy).min(0.0);
-    let sdf = outside + inside - 0.19;
-
-    if sdf > 0.02 {
-        return (0.0, 0.0, 0.0, 0.0);
-    }
-
-    // Diagonal cyan (#00D4FF) -> electric blue (#3B82F6) brand gradient
-    let t = ((u * 0.75 + v * 0.65) - 0.12).clamp(0.0, 1.0);
-    let gr = 0.0 + t * 0.231;
-    let gg = 0.831 + t * (0.510 - 0.831);
-    let gb = 1.0 + t * (0.965 - 1.0);
-
-    // Base dark carbon gradient inside squircle
-    let bg_t = (v * 0.8 + u * 0.2).clamp(0.0, 1.0);
-    let mut r = 0.045 + bg_t * 0.03;
-    let mut g = 0.075 + bg_t * 0.04;
-    let mut b = 0.135 + bg_t * 0.065;
-
-    // Subtle radial center glow
-    let dist_c = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
-    let glow = (1.0 - dist_c * 2.1).clamp(0.0, 1.0).powi(2) * 0.30;
-    r += gr * glow;
-    g += gg * glow;
-    b += gb * glow;
-
-    // Outer luminous cyan-blue border ring
-    if sdf > -0.068 {
-        r = gr;
-        g = gg;
-        b = gb;
-    }
-
-    // Crisp lightning bolt polygon
-    if point_in_poly(u, v, bolt) {
-        r = (gr * 0.55 + 0.45).min(1.0);
-        g = (gg * 0.65 + 0.35).min(1.0);
-        b = 1.0;
-    }
-
-    let alpha = if sdf > 0.0 {
-        (1.0 - sdf / 0.02).clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    (
-        r.clamp(0.0, 1.0),
-        g.clamp(0.0, 1.0),
-        b.clamp(0.0, 1.0),
-        alpha,
-    )
-}
-
-fn point_in_poly(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
-    let mut inside = false;
-    let mut j = poly.len() - 1;
-    for i in 0..poly.len() {
-        let (xi, yi) = poly[i];
-        let (xj, yj) = poly[j];
-        let intersect =
-            ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi + 1e-9) + xi);
-        if intersect {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
 }
 
 /// Build a `tao::window::Icon` for the main OpenGear window & Windows taskbar.
@@ -177,13 +176,13 @@ pub fn build_window_icon() -> Option<tao::window::Icon> {
     tao::window::Icon::from_rgba(rgba, 64, 64).ok()
 }
 
-/// Write a standard Windows `.ico` file (32×32 + 64×64 32-bit BGRA BMP-in-ICO) next to `opengear.exe`
+/// Write a standard Windows `.ico` file (16 to 256 px, 32-bit BGRA BMP-in-ICO) next to `opengear.exe`
 /// so Desktop & Start Menu shortcuts render the custom OpenGear icon natively.
 pub fn ensure_ico_beside_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let ico_path = dir.join("opengear.ico");
-    let bytes = encode_multi_ico(&[32, 64]);
+    let bytes = encode_multi_ico(&ICO_SIZES);
     let _ = std::fs::write(&ico_path, bytes);
     Some(ico_path)
 }
@@ -1388,7 +1387,7 @@ pub fn create_shortcuts_for(exe: &Path) -> Result<String> {
         let dir = exe.parent().unwrap_or_else(|| Path::new("."));
         let ico = dir.join("opengear.ico");
         if !ico.exists() {
-            let _ = std::fs::write(&ico, encode_multi_ico(&[32, 64]));
+            let _ = std::fs::write(&ico, encode_multi_ico(&ICO_SIZES));
         }
         let desktop = known_folder_path(&FOLDERID_Desktop)?.join("OpenGear.lnk");
         let start_menu = known_folder_path(&FOLDERID_Programs)?.join("OpenGear.lnk");
@@ -1556,7 +1555,7 @@ pub fn install_to_windows(
             &src_dir.join("pawnio_modules"),
             &install_dir.join("pawnio_modules"),
         );
-        std::fs::write(&dst_ico, encode_multi_ico(&[32, 64]))?;
+        std::fs::write(&dst_ico, encode_multi_ico(&ICO_SIZES))?;
 
         // Configure zero-UAC elevated autostart + direct-launch Task Scheduler tasks when installed as Admin.
         if is_admin {
@@ -1756,6 +1755,55 @@ pub fn uninstall_from_windows() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pixel(rgba: &[u8], size: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * size + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    }
+
+    /// Pixel of a 64 px icon at `deg` on the ring centre line (glyph scale 0.70).
+    fn ring_pixel(rgba: &[u8], deg: f32) -> [u8; 4] {
+        let (s, c) = deg.to_radians().sin_cos();
+        let at = |k: f32| (32.0 + RING_RADIUS * 0.70 * k).floor() as u32;
+        pixel(rgba, 64, at(c), at(s))
+    }
+
+    #[test]
+    fn brand_icon_draws_open_spectrum_ring_on_tile() {
+        let rgba = render_opengear_rgba(64);
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        assert_eq!(
+            pixel(&rgba, 64, 0, 0)[3],
+            0,
+            "corners outside the rounded tile"
+        );
+        let hub = pixel(&rgba, 64, 32, 32);
+        assert!(
+            hub.iter().all(|&c| c > 220),
+            "light hub in the centre: {hub:?}"
+        );
+        let start = ring_pixel(&rgba, 100.0);
+        assert!(
+            start[1] > start[0] && start[1] > start[2],
+            "emerald start: {start:?}"
+        );
+        let end = ring_pixel(&rgba, 365.0);
+        assert!(end[0] > end[1] && end[0] > end[2], "amber end: {end:?}");
+        let gap = ring_pixel(&rgba, 50.0);
+        assert_eq!(gap[3], 255, "the opening shows the opaque tile");
+        assert!(
+            gap[..3].iter().all(|&c| c < 60),
+            "dark tile in the opening: {gap:?}"
+        );
+    }
+
+    #[test]
+    fn ico_lists_every_size_including_256() {
+        let ico = encode_multi_ico(&ICO_SIZES);
+        assert_eq!(u16::from_le_bytes([ico[4], ico[5]]), ICO_SIZES.len() as u16);
+        let widths: Vec<u8> = (0..ICO_SIZES.len()).map(|i| ico[6 + i * 16]).collect();
+        assert_eq!(widths, [16, 24, 32, 48, 64, 0], "256 px is stored as 0");
+    }
 
     #[test]
     fn task_xml_sets_highest_interactive_and_battery_tolerant() {

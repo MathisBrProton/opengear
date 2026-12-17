@@ -530,8 +530,18 @@ input[type="range"].eq-vslider:focus-visible { outline: 2px solid var(--focus); 
 
 .loading-stage { height: 70vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; color: var(--text-2); }
 .loading-inline { display: flex; align-items: center; gap: 10px; color: var(--text-2); padding: 14px 4px; }
-.spinner { width: 28px; height: 28px; border: 3px solid rgba(0,212,255,0.2); border-top-color: var(--cyan); border-radius: 50%; animation: spin 0.7s linear infinite; }
-.spinner.sm { width: 16px; height: 16px; border-width: 2px; }
+/* Brand spinner: the open spectrum ring of the logo (docs/brand/BRAND.md). */
+.spinner { --ring: 3.5px; width: 28px; height: 28px; border-radius: 50%; background: conic-gradient(from 170deg, #2ee59d, #00d4ff, #3b82f6, #ad80ff, #ffa53d 300deg, transparent 0); -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - var(--ring)), #000 calc(100% - var(--ring) + 0.5px)); mask: radial-gradient(farthest-side, transparent calc(100% - var(--ring)), #000 calc(100% - var(--ring) + 0.5px)); animation: spin 0.9s linear infinite; }
+.spinner.sm { --ring: 2.5px; width: 16px; height: 16px; }
+.og-loader { width: 56px; height: 56px; animation: og-spin 1.8s linear infinite; }
+.og-loader-arc { animation: og-arc 1.4s ease-in-out infinite; }
+.og-loader-spectrum, .og-loader-hub { transform-box: view-box; transform-origin: 32px 32px; }
+.og-loader-spectrum { animation: og-spin 4s linear infinite reverse; }
+.og-loader-hub { animation: og-hub 1.4s ease-in-out infinite; }
+@keyframes og-spin { to { transform: rotate(360deg); } }
+@keyframes og-arc { 0% { stroke-dasharray: 6 94; stroke-dashoffset: 0; } 50% { stroke-dasharray: 70 30; stroke-dashoffset: -15; } 100% { stroke-dasharray: 6 94; stroke-dashoffset: -100; } }
+@keyframes og-hub { 0%, 100% { transform: scale(1); } 50% { transform: scale(0.78); } }
+@media (prefers-reduced-motion: reduce) { .og-loader, .og-loader * { animation: none !important; } }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 @media (max-width: 1320px) {
