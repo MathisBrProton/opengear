@@ -75,17 +75,22 @@ export function openModal({ title, html, actions, dismiss = null, wide = false, 
   });
 }
 
+/**
+ * Confirmation for rare, consequential actions. Windows order: the action first, the safe
+ * "Annuler" last; "Annuler" keeps the focus so Enter never confirms by accident.
+ * Only `danger` risks (data overwritten for good) get the warning icon and red button.
+ */
 export function confirmDialog(r) {
   return openModal({
     title: r.title,
-    danger: true,
+    danger: !!r.danger,
     html: `
       <p class="modal-text">${esc(r.body)}</p>
       ${r.details && r.details.length ? `<ul class="modal-list">${r.details.map((d) => `<li>${esc(d)}</li>`).join("")}</ul>` : ""}
-      <p class="modal-note">${esc(r.note || "Cette opération écrit de façon durable dans le matériel.")}</p>`,
+      ${r.note ? `<p class="modal-note">${esc(r.note)}</p>` : ""}`,
     actions: [
+      { label: r.confirm || "Confirmer", cls: r.danger ? "btn-danger" : "btn-primary", value: true },
       { label: "Annuler", value: false, autofocus: true },
-      { label: r.confirm || "Confirmer", cls: "btn-danger", value: true },
     ],
     dismiss: false,
   });
@@ -119,16 +124,18 @@ export function riskOf(cmd, p = {}) {
     case "device_onboard_flash_profile":
       return {
         title: "Écrire ce profil dans l'appareil ?",
-        body: "Le profil sera écrit dans la mémoire flash interne de l'appareil et remplacera le contenu actuel de cet emplacement. Une copie de sauvegarde est faite avant l'écriture, puis le résultat est vérifié.",
-        details: ["Ne débranche pas l'appareil et ne le laisse pas se mettre en veille pendant l'écriture.", "Une sauvegarde restaurable apparaîtra dans Système › Sauvegardes."],
+        body: "Il remplace le profil enregistré à cet emplacement. OpenGear en fait d'abord une copie, puis vérifie l'écriture.",
+        details: ["Ne débranche pas l'appareil pendant l'écriture.", "La copie se restaure depuis Système › Sauvegardes."],
         confirm: "Écrire dans l'appareil",
+        danger: true,
       };
     case "device_onboard_flash_macro":
       return {
         title: "Écrire la macro dans l'appareil ?",
         body: `La macro sera écrite dans la mémoire flash de l'appareil et assignée au bouton M${num(p.button_index) + 1} du profil embarqué sélectionné. Le bouton perdra son action actuelle.`,
-        details: ["Ne débranche pas l'appareil pendant l'écriture.", "Une sauvegarde du secteur est conservée (Système › Sauvegardes)."],
+        details: ["Ne débranche pas l'appareil pendant l'écriture.", "Une copie est conservée dans Système › Sauvegardes."],
         confirm: "Écrire la macro",
+        danger: true,
       };
     case "device_restore_backup":
       return {
@@ -136,12 +143,13 @@ export function riskOf(cmd, p = {}) {
         body: "Le contenu de la sauvegarde va remplacer les données correspondantes dans la mémoire flash de l'appareil. Les réglages actuellement stockés à cet emplacement seront perdus.",
         details: p._label ? [p._label] : [],
         confirm: "Restaurer",
+        danger: true,
       };
     case "lighting_set_device":
       if (p.override && p.override.mode === "hardware" && p.override.request && p.override.request.save) {
         return {
           title: "Enregistrer cet effet dans la mémoire de l'appareil ?",
-          body: "L'effet sélectionné sera écrit de façon permanente dans la mémoire non volatile de l'appareil et restera actif sans OpenGear.",
+          body: "Il sera enregistré dans l'appareil et restera actif sans OpenGear.",
           details: [
             `Effet : ${p.override.request.effect || "?"}`,
             "Ne débranche pas l'appareil pendant l'écriture.",
@@ -154,7 +162,7 @@ export function riskOf(cmd, p = {}) {
       if (p.device !== "superio:mainboard" || p.target === "auto") return null;
       return {
         title: "Forcer la vitesse de ce ventilateur ?",
-        body: `OpenGear va fixer ce ventilateur à ${num(p.target)} % en écrivant directement dans la puce de contrôle de la carte mère. La régulation automatique du BIOS sera désactivée pour ce ventilateur jusqu'à « Auto BIOS » ou au redémarrage.`,
+        body: `Il tournera à ${num(p.target)} % : le BIOS ne le régule plus jusqu'à ce que tu repasses en automatique ou que tu redémarres.`,
         details: ["Une vitesse trop basse peut faire chauffer le composant refroidi (processeur, pompe…)."],
         confirm: "Forcer la vitesse",
       };
@@ -162,17 +170,17 @@ export function riskOf(cmd, p = {}) {
       if (p.cancel) return null;
       return {
         title: "Calibrer ce ventilateur ?",
-        body: "OpenGear va faire varier ce ventilateur de 100 % jusqu'à son plancher de sécurité (~10 secondes) pour mesurer ses vitesses réelles et son seuil de démarrage, puis le remettre en mode automatique.",
-        details: ["La calibration est sauvegardée pour affiner la courbe et repérer le seuil 0 tr/min."],
+        body: "Pendant une dizaine de secondes, il passe de 100 % à son plancher de sécurité pour mesurer ses vraies vitesses, puis revient en automatique.",
+        details: [],
         confirm: "Lancer la calibration",
       };
     case "device_curve_set":
       if (!p.apply) return null;
       return {
         title: "Appliquer ce réglage à la carte mère ?",
-        body: "Le mode de ventilation de ce canal sera écrit dans le firmware de la carte mère (BIOS) et restera actif sans OpenGear.",
+        body: "Ce réglage est enregistré dans le BIOS et reste actif sans OpenGear.",
         details: ["Vérifie que la pompe et les ventilateurs gardent une vitesse suffisante en charge."],
-        confirm: "Appliquer au BIOS",
+        confirm: "Appliquer",
       };
     case "device_pump_preset":
       return {
@@ -191,7 +199,7 @@ export function riskOf(cmd, p = {}) {
     case "relaunch_admin":
       return {
         title: "Relancer OpenGear en administrateur ?",
-        body: "OpenGear va se fermer puis redémarrer avec les droits administrateur (fenêtre d'autorisation Windows). Les réglages non enregistrés de la session pourraient être perdus.",
+        body: "OpenGear se ferme puis redémarre avec les droits administrateur ; Windows te demandera l'autorisation.",
         confirm: "Relancer",
         note: "Les droits administrateur donnent à OpenGear un accès complet au matériel.",
       };
@@ -206,7 +214,7 @@ export function riskOf(cmd, p = {}) {
         title: "Importer ce profil ?",
         body: `Le profil${name ? ` « ${name} »` : ""} sera importé puis activé. S'il existe déjà un profil portant ce nom, il sera remplacé.`,
         confirm: "Importer",
-        note: "Le profil existant du même nom sera écrasé.",
+        danger: true,
       };
     }
     default:

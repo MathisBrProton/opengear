@@ -1,35 +1,19 @@
-import { ICONS, arr, esc, num } from "../utils.js";
+import { ICONS, arr, cssVar, esc, num } from "../utils.js";
 import { S, applyState, deviceById, isExpert } from "../state.js";
 import { modalStack, trapFocus } from "../modals.js";
 import { humanError, rpc, toast } from "../ipc.js";
-import { emptyState, pageHeader } from "../components.js";
+import { translateDom } from "../i18n.js";
+import { emptyState, pageHeader, sliderRow, sw, switchRow } from "../components.js";
 
 const VOICE_DEV_ID = "platform:voice-apo";
 
 const PRESETS = [
-  { id: "broadcaster1", title: "Broadcaster 1", desc: "Chaud & équilibré · radio" },
-  { id: "broadcaster2", title: "Broadcaster 2", desc: "Présence & clarté vocale" },
-  { id: "discord", title: "Voix claire", desc: "Discord · anti-clavier" },
-  { id: "fm_radio", title: "Station FM", desc: "Graves ronds & punch" },
-  { id: "default", title: "Neutre", desc: "Plat sans coloration" },
+  { id: "broadcaster1", title: "Broadcaster 1", desc: "Chaud et équilibré, façon radio" },
+  { id: "broadcaster2", title: "Broadcaster 2", desc: "Présence et clarté vocale" },
+  { id: "discord", title: "Voix claire", desc: "Pour Discord, avec anti-clavier" },
+  { id: "fm_radio", title: "Station FM", desc: "Graves ronds" },
+  { id: "default", title: "Neutre", desc: "Sans coloration" },
 ];
-
-function getVoiceSetting(dev, id, fallback) {
-  const s = dev && arr(dev.settings).find((x) => x.id === id);
-  return s ? s.value : fallback;
-}
-
-function getVoiceOptions(dev, id) {
-  const s = dev && arr(dev.settings).find((x) => x.id === id);
-  return s && s.control && arr(s.control.options) ? s.control.options : [];
-}
-
-function nrBadge(strDb) {
-  if (strDb >= 20) return { label: "Anti-clavier max", cls: "emerald" };
-  if (strDb >= 12) return { label: "Équilibré", cls: "cyan" };
-  if (strDb > 0.5) return { label: "Doux", cls: "amber" };
-  return { label: "Désactivé", cls: "" };
-}
 
 function fmtDb(v, decimals = 1) {
   const n = num(v, 0);
@@ -41,288 +25,106 @@ export function viewVoice() {
   const dev = deviceById(VOICE_DEV_ID);
   if (!dev) {
     return `
-      ${pageHeader("Studio Voix", "Traitement vocal temps réel autonome (RNNoise IA, VAD Gate, EQ, dynamique) pour tout microphone.")}
-      ${emptyState(
+      ${pageHeader("Studio voix")}
+      <div class="page-body">${emptyState(
         "Aucun microphone détecté",
-        "Branche un microphone ou un casque Windows puis clique sur « Rechercher » pour activer le Studio Voix autonome.",
-        `<button type="button" class="btn btn-primary" data-act="rescan">${ICONS.refresh}Rechercher les micros</button>`
-      )}`;
+        "Branche un micro ou un casque, puis lance la recherche.",
+        `<button type="button" class="btn btn-primary" data-act="rescan">${ICONS.refresh}Rechercher les micros</button>`,
+      )}</div>`;
   }
 
-  const ex = isExpert();
-  const mics = getVoiceOptions(dev, "voice.apo.target_mic");
-  const targetMic = String(getVoiceSetting(dev, "voice.apo.target_mic", "none"));
+  const setting = (id) => arr(dev.settings).find((x) => x.id === `voice.apo.${id}`);
+  const val = (id, fallback) => { const s = setting(id); return s ? s.value : fallback; };
+  const micSetting = setting("target_mic");
+  const mics = arr(micSetting && micSetting.control && micSetting.control.options);
+  const targetMic = String(val("target_mic", "none"));
   const attached = targetMic !== "none";
-  const monitoring = !!getVoiceSetting(dev, "voice.apo.mic_test", false);
-  const enabled = !!getVoiceSetting(dev, "voice.apo.enable", false);
-  const preset = String(getVoiceSetting(dev, "voice.apo.preset", "custom"));
-
-  const gainDb = num(getVoiceSetting(dev, "voice.apo.gain_db", 0));
-  const hpfOn = !!getVoiceSetting(dev, "voice.apo.hpf_enable", true);
-  const hpfHz = num(getVoiceSetting(dev, "voice.apo.hpf_freq", 100));
-  const nrOn = !!getVoiceSetting(dev, "voice.apo.nr_enable", true);
-  const nrStr = num(getVoiceSetting(dev, "voice.apo.nr_strength", 16));
-  const gateOn = !!getVoiceSetting(dev, "voice.apo.gate_enable", true);
-  const gateTh = num(getVoiceSetting(dev, "voice.apo.gate_thresh", -40));
-  const veqOn = !!getVoiceSetting(dev, "voice.apo.veq_enable", true);
-  const eqLow = num(getVoiceSetting(dev, "voice.apo.veq_low", 0));
-  const eqMid = num(getVoiceSetting(dev, "voice.apo.veq_mid", 0));
-  const eqHigh = num(getVoiceSetting(dev, "voice.apo.veq_high", 0));
-  const desOn = !!getVoiceSetting(dev, "voice.apo.deesser_enable", true);
-  const desTh = num(getVoiceSetting(dev, "voice.apo.deesser_thresh", -20));
-  const compOn = !!getVoiceSetting(dev, "voice.apo.comp_enable", true);
-  const compTh = num(getVoiceSetting(dev, "voice.apo.comp_thresh", -20));
-  const compRatio = num(getVoiceSetting(dev, "voice.apo.comp_ratio", 3));
-  const limBoost = num(getVoiceSetting(dev, "voice.apo.limiter_boost", 0));
-
+  const monitoring = !!val("mic_test", false);
+  const preset = String(val("preset", "custom"));
   const statusSpec = arr(dev.specs).find((sp) => sp.label === "Statut temps réel");
   const isLive = statusSpec && /Actif dans audiodg/i.test(statusSpec.value);
-  const statusPill = !attached
-    ? `<span class="pill">Non attaché</span>`
-    : isLive
-      ? `<span class="pill emerald"><span class="dot"></span>APO actif · RNNoise IA</span>`
-      : `<span class="pill cyan"><span class="dot"></span>Prêt sur ce micro</span>`;
+  const status = !attached ? ["", "Aucun micro choisi"] : isLive ? ["emerald", "Actif sur ce micro"] : ["", "Prêt"];
 
-  const chainNodes = [
-    { name: "Gain", val: fmtDb(gainDb), on: enabled && Math.abs(gainDb) >= 0.1 },
-    { name: "De-Popper", val: `${Math.round(hpfHz)} Hz`, on: enabled && hpfOn },
-    { name: "RNNoise IA", val: `${Math.round(nrStr)} dB`, on: enabled && nrOn, accent: true },
-    { name: "Noise Gate", val: `${Math.round(gateTh)} dB`, on: enabled && gateOn },
-    { name: "EQ Voix", val: "3 bandes", on: enabled && veqOn },
-    { name: "De-Esser", val: `${Math.round(desTh)} dB`, on: enabled && desOn },
-    { name: "Compresseur", val: `${compRatio.toFixed(1)}:1`, on: enabled && compOn },
-    { name: "Limiteur", val: `+${limBoost.toFixed(1)} dB`, on: enabled },
-  ];
-
-  const nb = nrBadge(nrOn ? nrStr : 0);
+  const data = (id) => ({ device: VOICE_DEV_ID, setting: `voice.apo.${id}` });
+  const slider = (label, id, fallback, min, max, step, unit) => {
+    const v = num(val(id, fallback));
+    return sliderRow(label, { min, max, step, value: v, input: "label", change: "dev-set", data: { ...data(id), unit }, display: `${v} ${unit}` });
+  };
+  /** One processing stage: a switch, then its parameters, dimmed while it is off. */
+  const stage = (label, enableId, help, params) => {
+    const on = !!val(enableId, true);
+    return `<div class="vs-stage">${switchRow(on, label, "dev-set", data(enableId), { help })}<div class="${on ? "" : "dim"}">${params}</div></div>`;
+  };
+  const bands = [
+    { id: "veq_low", key: "low", label: "Graves" },
+    { id: "veq_mid", key: "mid", label: "Médiums" },
+    { id: "veq_high", key: "high", label: "Aigus" },
+  ].map((b) => ({ ...b, val: num(val(b.id, 0)) }));
+  const eqOn = !!val("veq_enable", true);
 
   return `
-    ${pageHeader(
-      "Studio Voix",
-      "Traitement vocal temps réel autonome — zéro logiciel constructeur, compatible avec tous tes micros.",
-      `<button type="button" class="btn btn-primary" data-act="voice-calibrate">
-         <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M10 3v14M6 6.5v7M14 6.5v7M2.5 9v2M17.5 9v2" stroke-linecap="round"/></svg>
-         Assistant de calibration
-       </button>`
-    )}
-
-    <!-- BARRE CONSOLE PRINCIPALE -->
-    <section class="vs-hero">
-      <div class="vs-hero-main">
-        <div class="vs-mic-icon ${enabled && attached ? "active" : ""}" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-            <rect x="9" y="3" width="6" height="11" rx="3"/>
-            <path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7" stroke-linecap="round"/>
-          </svg>
-        </div>
-        <div class="vs-mic-select-wrap">
-          <div class="vs-mic-label-row">
-            <label for="vs-mic-select" class="vs-micro-caption">Microphone cible (OpenGear APO)</label>
-            ${statusPill}
-          </div>
-          <select id="vs-mic-select" class="og-select vs-mic-select" data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.target_mic">
+    ${pageHeader("Studio voix", {
+      actions: `
+        <button type="button" class="btn btn-sm ${monitoring ? "btn-primary" : "btn-ghost"}" data-act="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.mic_test" data-json="${!monitoring}" aria-pressed="${monitoring}">${monitoring ? "Arrêter l'écoute" : "M'écouter"}</button>
+        <button type="button" class="btn btn-sm btn-secondary" data-act="voice-calibrate">Calibrer mon micro</button>
+        ${sw(!!val("enable", false), "Traitement actif", "dev-set", data("enable"))}`,
+    })}
+    ${!attached ? `
+      <div class="alert warn">
+        <span class="alert-icon">${ICONS.warn}</span>
+        <div class="grow">Choisis ton micro pour commencer. OpenGear s'y attache (droits administrateur requis) et redémarre brièvement le son de Windows.</div>
+      </div>` : ""}
+    <div class="page-body stage-body">
+      <section class="card vs-bar">
+        <div class="vs-mic">
+          <label class="muted small" for="vs-mic-select">Micro</label>
+          <select id="vs-mic-select" class="og-select" data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.target_mic">
             ${mics.map((m) => `<option value="${esc(m.id)}" ${m.id === targetMic ? "selected" : ""}>${esc(m.label)}</option>`).join("")}
           </select>
+          <span class="pill ${status[0]}"><span class="dot"></span>${status[1]}</span>
         </div>
-      </div>
-
-      <div class="vs-hero-actions">
-        <button type="button" class="vs-action-btn ${monitoring ? "monitoring" : ""}" data-act="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.mic_test" data-json="${!monitoring}">
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3.5 11.5v-1a6.5 6.5 0 0 1 13 0v1"/><rect x="2.5" y="11" width="3" height="5.5" rx="1.2"/><rect x="14.5" y="11" width="3" height="5.5" rx="1.2"/></svg>
-          <span>${monitoring ? "Écoute active" : "Tester mon micro"}</span>
-        </button>
-
-        <label class="vs-master-switch ${enabled ? "on" : ""}">
-          <input type="checkbox" ${enabled ? "checked" : ""} data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.enable" />
-          <span class="vs-master-dot"></span>
-          <span>${enabled ? "Traitement ON" : "Bypass OFF"}</span>
-        </label>
-      </div>
-    </section>
-
-    ${!attached ? `
-      <div class="alert warn mb-16">
-        <span class="alert-icon">${ICONS.warn}</span>
-        <div>
-          <div class="alert-title">Sélectionne ton microphone ci-dessus pour activer le Studio Voix</div>
-          <div class="muted">OpenGear attache son pilote audio autonome directement sur ton micro Windows (droits administrateur requis, redémarre brièvement le service audio).</div>
+        <div class="row" role="group" aria-label="Préréglages">
+          ${PRESETS.map((p) => `<button type="button" class="chip ${preset === p.id ? "active" : ""}" data-act="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.preset" data-json="${esc(JSON.stringify(p.id))}" aria-pressed="${preset === p.id}" title="${esc(p.desc)}">${esc(p.title)}</button>`).join("")}
         </div>
-      </div>` : ""}
-
-    <!-- CHAÎNE DE TRAITEMENT AUDIO EN TEMPS RÉEL -->
-    <div class="vs-chain" aria-label="Chaîne de traitement audio">
-      ${chainNodes.map((n, i) => `
-        ${i > 0 ? `<span class="vs-chain-arrow" aria-hidden="true">›</span>` : ""}
-        <div class="vs-chain-node ${n.on ? (n.accent ? "accent" : "on") : ""}">
-          <span class="vs-chain-name">${n.name}</span>
-          <span class="vs-chain-val">${n.val}</span>
-        </div>`).join("")}
-    </div>
-
-    <!-- PRÉRÉGLAGES RAPIDES -->
-    <div class="vs-presets">
-      ${PRESETS.map((p) => `
-        <button type="button" class="vs-preset-card ${preset === p.id ? "active" : ""}" data-act="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.preset" data-json='${JSON.stringify(p.id)}'>
-          <div class="vs-preset-title">${esc(p.title)}</div>
-          <div class="vs-preset-desc">${esc(p.desc)}</div>
-        </button>`).join("")}
-    </div>
-
-    <!-- RACK STUDIO 2 COLONNES -->
-    <div class="vs-rack">
-      <!-- COLONNE GAUCHE : ISOLATION IA & NETTOYAGE -->
-      <div class="vs-col">
-        <div class="card vs-card">
-          <div class="vs-card-head">
-            <div>
-              <h2 class="card-title">Isolation vocale IA (RNNoise + VAD)</h2>
-              <div class="card-desc">Supprime clavier mécanique, clics souris, ventilateurs, clim et télé en arrière-plan.</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" ${nrOn ? "checked" : ""} data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.nr_enable" aria-label="Activer RNNoise IA" />
-              <span class="track"></span>
-            </label>
+      </section>
+      <div class="stage-panels">
+        <section class="card panel">
+          <div class="panel-head"><h2 class="card-title">Nettoyer</h2></div>
+          <div class="panel-scroll" data-scroll="voice-clean">
+            ${stage("Suppression du bruit", "nr_enable", "Clavier, clics, ventilateurs : seule ta voix passe.", slider("Intensité", "nr_strength", 16, 0, 24, 0.5, "dB"))}
+            ${stage("Silence entre les phrases", "gate_enable", "Coupe ce qui est plus faible que ta voix.", slider("Seuil", "gate_thresh", -40, -60, 0, 1, "dB"))}
+            ${stage("Souffles et chocs", "hpf_enable", "Retire les graves inutiles sous cette fréquence.", slider("Coupure", "hpf_freq", 100, 50, 250, 5, "Hz"))}
           </div>
-          <div class="vs-slider-block ${nrOn ? "" : "dim"}">
-            <div class="vs-slider-top">
-              <span class="field-label">Intensité du filtre IA</span>
-              <div class="row">
-                <span class="pill ${nb.cls}">${nb.label}</span>
-                <span class="mono vs-val" id="vs-v-nr">${Math.round(nrStr)} dB</span>
-              </div>
-            </div>
-            <input type="range" class="og-range" min="0" max="24" step="0.5" value="${nrStr}" data-input="range-val" data-target="vs-v-nr" data-unit=" dB" data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.nr_strength" />
-            <div class="vs-scale"><span>0 dB (Naturel)</span><span>12 dB (Bureau)</span><span>24 dB (Clavier max)</span></div>
-          </div>
-        </div>
-
-        <div class="card vs-card">
-          <div class="vs-card-head">
-            <div>
-              <h2 class="card-title">Noise Gate &amp; Filtre Passe-Haut</h2>
-              <div class="card-desc">Coupe les bruits sous le seuil de ta voix et élimine les souffles graves / « P » explosifs.</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" ${gateOn ? "checked" : ""} data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.gate_enable" aria-label="Activer Noise Gate" />
-              <span class="track"></span>
-            </label>
-          </div>
-          <div class="vs-slider-block ${gateOn ? "" : "dim"}">
-            <div class="vs-slider-top">
-              <span class="field-label">Seuil Noise Gate</span>
-              <span class="mono vs-val" id="vs-v-gate">${Math.round(gateTh)} dB</span>
-            </div>
-            <input type="range" class="og-range" min="-60" max="0" step="1" value="${gateTh}" data-input="range-val" data-target="vs-v-gate" data-unit=" dB" data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.gate_thresh" />
-            <div class="vs-scale"><span>-60 dB (Ouvert)</span><span>-36 dB (Idéal)</span><span>0 dB (Fermé)</span></div>
-          </div>
-
-          <div class="vs-divider"></div>
-
-          <div class="vs-inline-head">
-            <span class="field-label">Filtre passe-haut / De-Popper</span>
-            <label class="switch">
-              <input type="checkbox" ${hpfOn ? "checked" : ""} data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.hpf_enable" aria-label="Activer filtre passe-haut" />
-              <span class="track"></span>
-            </label>
-          </div>
-          <div class="vs-slider-block ${hpfOn ? "" : "dim"}">
-            <div class="vs-slider-top">
-              <span class="muted small">Fréquence de coupure</span>
-              <span class="mono vs-val" id="vs-v-hpf">${Math.round(hpfHz)} Hz</span>
-            </div>
-            <input type="range" class="og-range" min="50" max="250" step="5" value="${hpfHz}" data-input="range-val" data-target="vs-v-hpf" data-unit=" Hz" data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.hpf_freq" />
-          </div>
-        </div>
-      </div>
-
-      <!-- COLONNE DROITE : ÉGALISEUR VOIX & DYNAMIQUE -->
-      <div class="vs-col">
-        <div class="card vs-card">
-          <div class="vs-card-head">
-            <div>
-              <h2 class="card-title">Égaliseur Voix 3 Bandes</h2>
-              <div class="card-desc">Sculpte la chaleur, la présence et la brillance de ta voix.</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" ${veqOn ? "checked" : ""} data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.veq_enable" aria-label="Activer égaliseur voix" />
-              <span class="track"></span>
-            </label>
-          </div>
-
-          <div class="${veqOn ? "" : "dim"}">
-            <svg class="eq-graph vs-eq-svg" id="vs-eq-svg" viewBox="0 0 420 92" role="img" aria-label="Courbe égaliseur voix" data-low="${eqLow}" data-mid="${eqMid}" data-high="${eqHigh}"></svg>
-            <div class="vs-eq-faders">
-              ${[
-                { id: "voice.apo.veq_low", key: "low", label: "Graves", freq: "180 Hz", val: eqLow },
-                { id: "voice.apo.veq_mid", key: "mid", label: "Médiums", freq: "1,2 kHz", val: eqMid },
-                { id: "voice.apo.veq_high", key: "high", label: "Aigus", freq: "5,5 kHz", val: eqHigh },
-              ].map((b) => `
+        </section>
+        <section class="card panel">
+          <div class="panel-head"><h2 class="card-title">Timbre</h2>${sw(eqOn, `<span class="sr-only">Activer le timbre</span>`, "dev-set", data("veq_enable"))}</div>
+          <div class="vs-eq ${eqOn ? "" : "dim"}">
+            <svg class="eq-graph" id="vs-eq-svg" role="img" aria-label="Courbe égaliseur voix" ${bands.map((b) => `data-${b.key}="${b.val}"`).join(" ")}></svg>
+            <div class="eq-faders three">
+              ${bands.map((b) => `
                 <div class="eq-band">
                   <span class="eq-db" id="vs-eq-${b.key}">${fmtDb(b.val)}</span>
-                  <div class="eq-vslider-wrap">
-                    <input type="range" class="eq-vslider" min="-12" max="12" step="0.5" value="${b.val}" data-input="voice-eq" data-band="${b.key}" data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="${b.id}" aria-label="${b.label}" />
-                  </div>
+                  <div class="eq-vslider-wrap"><input type="range" class="eq-vslider" min="-12" max="12" step="0.5" value="${b.val}" data-input="voice-eq" data-band="${b.key}" data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.${b.id}" aria-label="${b.label}" /></div>
                   <span class="eq-freq">${b.label}</span>
-                  <span class="muted" style="font-size:10px">${b.freq}</span>
                 </div>`).join("")}
             </div>
           </div>
-        </div>
-
-        <div class="card vs-card">
-          <div class="vs-card-head">
-            <div>
-              <h2 class="card-title">Dynamique &amp; Niveau Broadcast</h2>
-              <div class="card-desc">Volume constant sans saturation, même quand tu chuchotes ou cries.</div>
+        </section>
+        <section class="card panel">
+          <div class="panel-head"><h2 class="card-title">Niveau</h2></div>
+          <div class="panel-scroll" data-scroll="voice-level">
+            <div class="vs-stage">
+              ${slider("Gain du micro", "gain_db", 0, -12, 20, 0.5, "dB")}
+              ${slider("Volume final", "limiter_boost", 0, 0, 12, 0.5, "dB")}
             </div>
+            ${stage("Compression", "comp_enable", "Un volume constant, que tu chuchotes ou que tu cries.", `
+              ${slider("Seuil", "comp_thresh", -20, -40, 0, 1, "dB")}
+              ${isExpert() ? slider("Ratio", "comp_ratio", 3, 1, 10, 0.5, ": 1") : ""}`)}
+            ${stage("Atténuer les « s »", "deesser_enable", "", slider("Seuil", "deesser_thresh", -20, -40, 0, 1, "dB"))}
           </div>
-
-          <div class="vs-slider-block">
-            <div class="vs-slider-top">
-              <span class="field-label">Gain d'entrée micro</span>
-              <span class="mono vs-val" id="vs-v-gain">${fmtDb(gainDb)}</span>
-            </div>
-            <input type="range" class="og-range" min="-12" max="20" step="0.5" value="${gainDb}" data-input="range-val" data-target="vs-v-gain" data-unit=" dB" data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.gain_db" />
-          </div>
-
-          <div class="vs-dyn-grid">
-            <div class="vs-dyn-box">
-              <div class="vs-inline-head">
-                <span class="field-label">Compresseur</span>
-                <label class="switch">
-                  <input type="checkbox" ${compOn ? "checked" : ""} data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.comp_enable" aria-label="Activer compresseur" />
-                  <span class="track"></span>
-                </label>
-              </div>
-              <div class="${compOn ? "" : "dim"}">
-                <div class="vs-slider-top mt-8"><span class="muted small">Seuil</span><span class="mono small" id="vs-v-cth">${Math.round(compTh)} dB</span></div>
-                <input type="range" class="og-range" min="-40" max="0" step="1" value="${compTh}" data-input="range-val" data-target="vs-v-cth" data-unit=" dB" data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.comp_thresh" />
-                ${ex ? `
-                  <div class="vs-slider-top mt-8"><span class="muted small">Ratio</span><span class="mono small" id="vs-v-cr">${compRatio.toFixed(1)}:1</span></div>
-                  <input type="range" class="og-range" min="1" max="10" step="0.5" value="${compRatio}" data-input="range-val" data-target="vs-v-cr" data-unit=":1" data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.comp_ratio" />` : ""}
-              </div>
-            </div>
-
-            <div class="vs-dyn-box">
-              <div class="vs-inline-head">
-                <span class="field-label">De-Esser &amp; Limiteur</span>
-                <label class="switch">
-                  <input type="checkbox" ${desOn ? "checked" : ""} data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.deesser_enable" aria-label="Activer De-Esser" />
-                  <span class="track"></span>
-                </label>
-              </div>
-              <div class="${desOn ? "" : "dim"}">
-                <div class="vs-slider-top mt-8"><span class="muted small">Seuil « S »</span><span class="mono small" id="vs-v-des">${Math.round(desTh)} dB</span></div>
-                <input type="range" class="og-range" min="-40" max="0" step="1" value="${desTh}" data-input="range-val" data-target="vs-v-des" data-unit=" dB" data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.deesser_thresh" />
-              </div>
-              <div class="vs-slider-top mt-8"><span class="muted small">Boost Limiteur</span><span class="mono small" id="vs-v-lim">+${limBoost.toFixed(1)} dB</span></div>
-              <input type="range" class="og-range" min="0" max="12" step="0.5" value="${limBoost}" data-input="range-val" data-target="vs-v-lim" data-unit=" dB" data-change="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.limiter_boost" />
-            </div>
-          </div>
-        </div>
+        </section>
       </div>
-    </div>
-  `;
+    </div>`;
 }
 
 export function renderVoiceEqSvg(override = null) {
@@ -331,36 +133,24 @@ export function renderVoiceEqSvg(override = null) {
   const low = override ? override.low : num(svg.dataset.low, 0);
   const mid = override ? override.mid : num(svg.dataset.mid, 0);
   const high = override ? override.high : num(svg.dataset.high, 0);
-  const W = 420, H = 92, padY = 12;
-  const yOf = (db) => padY + ((12 - Math.max(-12, Math.min(12, db))) / 24) * (H - padY * 2);
-  const pts = [
-    [16, yOf(low)],
-    [95, yOf(low)],
-    [210, yOf(mid)],
-    [325, yOf(high)],
-    [404, yOf(high)],
-  ];
+  const W = svg.clientWidth || 320, H = svg.clientHeight || 120, pad = 16;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const line = cssVar("--accent", "#EDEDEF");
+  const yOf = (db) => pad + ((12 - Math.max(-12, Math.min(12, db))) / 24) * (H - pad * 2);
+  // Knobs sit above the three faders (centres of three equal columns).
+  const pts = [[pad, yOf(low)], [W / 6, yOf(low)], [W / 2, yOf(mid)], [(W * 5) / 6, yOf(high)], [W - pad, yOf(high)]];
   let d = `M ${pts[0][0]} ${pts[0][1].toFixed(1)}`;
   for (let i = 0; i < pts.length - 1; i++) {
     const [x0, y0] = pts[i];
     const [x1, y1] = pts[i + 1];
-    const cx = (x0 + x1) / 2;
-    d += ` C ${cx.toFixed(1)} ${y0.toFixed(1)}, ${cx.toFixed(1)} ${y1.toFixed(1)}, ${x1} ${y1.toFixed(1)}`;
+    const cx = ((x0 + x1) / 2).toFixed(1);
+    d += ` C ${cx} ${y0.toFixed(1)}, ${cx} ${y1.toFixed(1)}, ${x1.toFixed(1)} ${y1.toFixed(1)}`;
   }
   const zeroY = yOf(0).toFixed(1);
-  const area = `${d} L 404 ${zeroY} L 16 ${zeroY} Z`;
   svg.innerHTML = `
-    <defs>
-      <linearGradient id="vsEqGrad" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#00D4FF" stop-opacity="0.32"/>
-        <stop offset="100%" stop-color="#00D4FF" stop-opacity="0.02"/>
-      </linearGradient>
-    </defs>
-    <line x1="16" y1="${zeroY}" x2="404" y2="${zeroY}" stroke="rgba(255,255,255,0.14)" stroke-dasharray="4 4"/>
-    <path d="${area}" fill="url(#vsEqGrad)"/>
-    <path d="${d}" fill="none" stroke="#00D4FF" stroke-width="2.5" stroke-linecap="round"/>
-    ${[pts[1], pts[2], pts[3]].map(([x, y]) => `<circle cx="${x}" cy="${y.toFixed(1)}" r="4.5" fill="#090b10" stroke="#00D4FF" stroke-width="2.2"/>`).join("")}
-  `;
+    <line x1="${pad}" y1="${zeroY}" x2="${W - pad}" y2="${zeroY}" stroke="rgba(255,255,255,0.14)" stroke-dasharray="4 4"/>
+    <path d="${d}" fill="none" stroke="${line}" stroke-width="2" stroke-linecap="round"/>
+    ${pts.slice(1, 4).map(([x, y]) => `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" fill="${line}"/>`).join("")}`;
 }
 
 // ==================== ASSISTANT DE CALIBRATION GUIDÉ ====================
@@ -503,7 +293,7 @@ function renderCalModal() {
 
   if (st === 0) {
     body = `
-      <div class="vs-cal-badge">Assistant Studio · 2 étapes (9 secondes)</div>
+      <div class="vs-cal-badge">2 étapes · 9 secondes</div>
       <h2 class="wizard-title">Calibration automatique du micro</h2>
       <p class="wizard-lead">OpenGear analyse ta pièce, ton clavier et ta voix (dynamique, spectre et sibilantes) pour régler automatiquement toute ta chaîne studio.</p>
       <div class="vs-cal-steps-preview">
@@ -552,18 +342,18 @@ function renderCalModal() {
   } else if (st === 3) {
     const sm = calModal.summary || {};
     body = `
-      <div class="vs-cal-badge emerald">Calibration terminée &amp; appliquée</div>
-      <h2 class="wizard-title">Ton micro est réglé aux petits oignons</h2>
+      <div class="vs-cal-badge emerald">Calibration terminée et appliquée</div>
+      <h2 class="wizard-title">Ton micro est réglé</h2>
       <p class="wizard-lead">Les réglages optimaux ont été calculés pour ta pièce et appliqués en temps réel.</p>
       <div class="vs-cal-summary-grid">
-        <div class="vs-sum-item"><span class="muted small">Bruit / clics mesurés</span><span class="mono vs-sum-v">${Math.round(num(sm.noise_peak_db, -45))} dBFS</span></div>
-        <div class="vs-sum-item"><span class="muted small">Niveau de ta voix</span><span class="mono vs-sum-v">${Math.round(num(sm.voice_rms_db, -22))} dBFS</span></div>
-        <div class="vs-sum-item"><span class="muted small">Gain appliqué</span><span class="mono vs-sum-v cyan">${fmtDb(sm.gain_db)}</span></div>
-        <div class="vs-sum-item"><span class="muted small">Noise Gate</span><span class="mono vs-sum-v cyan">${Math.round(num(sm.gate_thresh_db, -36))} dB</span></div>
-        <div class="vs-sum-item"><span class="muted small">RNNoise IA + VAD</span><span class="mono vs-sum-v emerald">${Math.round(num(sm.nr_strength_db, 20))} dB</span></div>
-        <div class="vs-sum-item"><span class="muted small">EQ Voix (G / M / A)</span><span class="mono vs-sum-v">${fmtDb(sm.veq_low_db, 0)} / ${fmtDb(sm.veq_mid_db, 0)} / ${fmtDb(sm.veq_high_db, 0)}</span></div>
-        <div class="vs-sum-item"><span class="muted small">Compresseur</span><span class="mono vs-sum-v">${Math.round(num(sm.comp_thresh_db, -18))} dB · ${num(sm.comp_ratio, 3).toFixed(1)}:1</span></div>
-        <div class="vs-sum-item"><span class="muted small">De-Esser (sibilantes)</span><span class="mono vs-sum-v">${Math.round(num(sm.deesser_thresh_db, -20))} dB</span></div>
+        <div class="vs-sum-item"><span class="muted small">Bruit / clics mesurés</span><span class="vs-sum-v">${Math.round(num(sm.noise_peak_db, -45))} dBFS</span></div>
+        <div class="vs-sum-item"><span class="muted small">Niveau de ta voix</span><span class="vs-sum-v">${Math.round(num(sm.voice_rms_db, -22))} dBFS</span></div>
+        <div class="vs-sum-item"><span class="muted small">Gain appliqué</span><span class="vs-sum-v cyan">${fmtDb(sm.gain_db)}</span></div>
+        <div class="vs-sum-item"><span class="muted small">Seuil de silence</span><span class="vs-sum-v cyan">${Math.round(num(sm.gate_thresh_db, -36))} dB</span></div>
+        <div class="vs-sum-item"><span class="muted small">Suppression du bruit</span><span class="vs-sum-v emerald">${Math.round(num(sm.nr_strength_db, 20))} dB</span></div>
+        <div class="vs-sum-item"><span class="muted small">Timbre (graves / médiums / aigus)</span><span class="vs-sum-v">${fmtDb(sm.veq_low_db, 0)} / ${fmtDb(sm.veq_mid_db, 0)} / ${fmtDb(sm.veq_high_db, 0)}</span></div>
+        <div class="vs-sum-item"><span class="muted small">Compresseur</span><span class="vs-sum-v">${Math.round(num(sm.comp_thresh_db, -18))} dB · ${num(sm.comp_ratio, 3).toFixed(1)}:1</span></div>
+        <div class="vs-sum-item"><span class="muted small">Atténuation des « s »</span><span class="vs-sum-v">${Math.round(num(sm.deesser_thresh_db, -20))} dB</span></div>
       </div>`;
     foot = `
       <button type="button" class="btn btn-secondary" data-cal="finish-monitor">Tester en direct (écoute)</button>
@@ -581,7 +371,8 @@ function renderCalModal() {
   calModal.el.innerHTML = `
     <div class="modal vs-cal-dialog" role="dialog" aria-modal="true" aria-label="Calibration du microphone">
       <div class="vs-cal-dots">${dots}</div>
-      <div class="modal-body">${body}</div>
-      <div class="modal-foot">${foot}</div>
+      <div>${body}</div>
+      <div class="modal-actions">${foot}</div>
     </div>`;
+  translateDom(calModal.el);
 }

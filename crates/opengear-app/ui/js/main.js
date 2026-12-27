@@ -1,7 +1,7 @@
 import { ICONS, LABEL_FMT, MACRO_PRESETS, arr, clamp, clone, devId, domId, downloadText, esc, inputVal, num, plural, safeHex, throttled, updateLabel } from "./utils.js";
 import { call, doUndo, humanError, rpc, setBusy, setStatus, toast } from "./ipc.js";
 import { modalStack, trapFocus } from "./modals.js";
-import { S, applyState, curveDevice, deviceById, devicesList, getDraftFor, getEq, local, pushTelemetrySample, registerHooks, ui, updateChrome } from "./state.js";
+import { S, applyState, curveDevice, deviceById, devicesList, getDraftFor, getEq, local, placementOf, pushTelemetrySample, registerHooks, targetLabel, ui, updateChrome } from "./state.js";
 import { curLang, t, translateChrome, translateDom } from "./i18n.js";
 import { seg, updateTelemetryDom } from "./components.js";
 import { startRgbPreviewLoop } from "./rgb-preview.js";
@@ -17,7 +17,6 @@ import { viewSystem } from "./views/system.js";
 const MAX_PROFILE_IMPORT_BYTES = 2 * 1024 * 1024;
 
 // ==================== ROUTER ====================
-let lastRenderKey = "";
 let pointerDownInMain = false;
 
 function focusSignature(main) {
@@ -38,8 +37,9 @@ function render() {
   if (!S) return;
   const main = document.getElementById("main-content");
   const sig = focusSignature(main);
-  const key = local.tab + "|" + (local.sub[local.tab] || "") + "|" + (local.tab === "devices" ? local.deviceKey : "");
-  const scroll = main.scrollTop;
+  // Every scrolling area names its content: same name after the redraw = same place.
+  const scrolls = [...main.querySelectorAll("[data-scroll]")].map((el) => [el.dataset.scroll, el.scrollTop]).filter(([, top]) => top > 0);
+  const exactOpen = !!main.querySelector("details.curve-exact[open]");
   let html = "";
   try {
     switch (local.tab) {
@@ -60,10 +60,13 @@ function render() {
   main.innerHTML = html;
   translateChrome();
   translateDom(main);
-  main.scrollTop = key === lastRenderKey ? scroll : 0;
-  lastRenderKey = key;
   local.pendingRender = false;
+  if (exactOpen) main.querySelectorAll("details.curve-exact").forEach((el) => { el.open = true; });
   afterRender();
+  scrolls.forEach(([name, top]) => {
+    const el = main.querySelector(`[data-scroll="${CSS.escape(name)}"]`);
+    if (el) el.scrollTop = top;
+  });
   if (sig) {
     try {
       const el = main.querySelector(sig);
@@ -76,12 +79,23 @@ function render() {
 
 function afterRender() {
   local.lastPreviewSig = "";
+  drawGraphs();
+  updateTelemetryDom(S.telemetry);
+}
+
+/** Graphs are drawn at their real size: redraw them whenever that size changes. */
+function drawGraphs() {
   renderFanCurve();
   renderSwFanCurve();
   renderVoiceEqSvg();
   document.querySelectorAll("[data-eq-svg]").forEach((svg) => renderEqSvg(svg.dataset.eqSvg));
-  updateTelemetryDom(S.telemetry);
 }
+let resizeFrame = 0;
+window.addEventListener("resize", () => {
+  cancelAnimationFrame(resizeFrame);
+  resizeFrame = requestAnimationFrame(() => { if (S && !local.curveDragging) { drawGraphs(); updateTelemetryDom(S.telemetry); } });
+});
+document.addEventListener("toggle", (ev) => { if (S && ev.target.matches && ev.target.matches(".curve-exact")) drawGraphs(); }, true);
 
 function go(newTab, opts = {}) {
   local.tab = newTab;
@@ -180,7 +194,7 @@ function renderWizard() {
         <div class="recap-row"><span class="muted">Préréglage</span><strong>${esc(chosen ? chosen.label : "Réglages actuels conservés")}</strong></div>
         <div class="recap-row"><span class="muted">Affichage</span>${seg([["simple", "Simple (recommandé)"], ["expert", "Expert"]], wiz.mode, "wiz-mode")}</div>
       </div>
-      <div class="muted small mt-12">Le mode Simple masque les réglages risqués (écriture en mémoire des appareils, ventilation manuelle…). Tu peux changer à tout moment en bas de la barre latérale.</div>`;
+      <div class="muted small mt-12">Le mode Simple masque les réglages risqués (écriture en mémoire des appareils, ventilation manuelle…). Tu peux changer à tout moment dans Système › Préférences.</div>`;
   }
   wiz.el.innerHTML = `
     <div class="modal wizard" role="dialog" aria-modal="true" aria-labelledby="wiz-title">
@@ -301,14 +315,26 @@ async function loadBackups() {
 let lastClickTs = 0;
 
 const ACT = {
-  nav: (el) => go(el.dataset.tab, { sub: el.dataset.sub }),
+  nav: (el) => {
+    const id = el.dataset.device;
+    if (id) {
+      // Coming from a device page: land on that device.
+      local.lightingDev = id;
+      const cd = curveDevice();
+      local.coolingPane = cd && cd.info.id === id ? "bios" : "sw";
+      const fan = unifiedCoolingFans().find((f) => f.deviceId === id);
+      if (fan) local.selectedFanKey = fan.key;
+    }
+    go(el.dataset.tab, { sub: el.dataset.sub });
+  },
+  "pane-tab": (el) => { local[el.dataset.store] = el.dataset.id; render(); },
   subtab: (el) => go(local.tab, { sub: el.dataset.id, keepFocus: true }),
   "set-mode": (el) => setMode(el.dataset.mode, el),
   "set-mode-seg": (el) => setMode(el.dataset.val, el),
   "set-lang-seg": (el) => call("set_ui_prefs", { language: el.dataset.val }, { btn: el, ok: el.dataset.val === "en" ? "Language: English" : "Langue : Français" }),
   undo: (el) => doUndo(el),
   rescan: (el) => call("reconnect_all", {}, { btn: el, ok: "Recherche terminée : liste des appareils actualisée." }).then(() => loadDiagnostics()),
-  "open-device": (el) => go("devices", { device: el.dataset.key }),
+  "open-device": (el) => { if (el.dataset.pane) local.devicePane = el.dataset.pane; go("devices", { device: el.dataset.key }); },
   "select-device": (el) => { local.deviceKey = el.dataset.key; render(); },
   "apply-preset": (el) => call("apply_preset", { preset: el.dataset.preset }, { btn: el }),
   "wizard-open": () => openWizard(),
@@ -421,7 +447,10 @@ const ACT = {
     if (!Number.isFinite(v) || v < 100 || v > 30000) { toast("Le DPI doit être compris entre 100 et 30 000.", "err"); return; }
     call("device_set_dpi_stage", { device_id: id, stage: Number(el.dataset.stage), dpi: v }, { btn: el, ok: `Palier ${Number(el.dataset.stage) + 1} : ${v} DPI` });
   },
-  "ptr-dpi": (el) => call("device_set_dpi", { device_id: devId(el), x: Number(el.dataset.dpi), y: Number(el.dataset.dpi) }, { btn: el, ok: `Sensibilité : ${el.dataset.dpi} DPI` }),
+  "ptr-dpi": (el) => {
+    const v = Number(el.dataset.dpi || el.dataset.val);
+    call("device_set_dpi", { device_id: devId(el), x: v, y: v }, { btn: el, ok: `Sensibilité : ${v} DPI` });
+  },
   "ptr-dpi-apply": (el) => {
     const id = devId(el);
     const did = domId(id);
@@ -510,12 +539,12 @@ const ACT = {
     const cd = curveDevice();
     if (!cd) return;
     const idx = arr(cd.curves && cd.curves.channels).findIndex((c) => c.is_pump);
-    if (idx >= 0) local.selectedCoolingIdx = idx;
+    if (idx >= 0) { local.selectedCoolingIdx = idx; local.coolingPane = "bios"; }
     call("device_pump_preset", { device: cd.info.id, preset: el.dataset.preset }, { btn: el, ok: `Pompe : ${el.textContent.trim()}` });
   },
 
   // Cooling
-  "cool-ch": (el) => { local.selectedCoolingIdx = Number(el.dataset.val); render(); },
+  "cool-ch": (el) => { local.coolingPane = "bios"; local.selectedCoolingIdx = Number(el.dataset.val); render(); },
   "cool-pol": (el) => {
     const cd = curveDevice();
     const ch = cd && cd.curves.channels[local.selectedCoolingIdx];
@@ -541,7 +570,7 @@ const ACT = {
     call("device_fan_set", { device: el.dataset.device, fan: el.dataset.fan, target: pct }, { btn: el, ok: `Ventilateurs forcés à ${pct} %` });
   },
   "sio-auto": (el) => call("device_fan_set", { device: el.dataset.device, fan: el.dataset.fan, target: "auto" }, { btn: el, ok: "Ventilateurs rendus au BIOS" }),
-  "sw-fan-ch": (el) => { local.selectedFanKey = el.dataset.val; render(); },
+  "sw-fan-ch": (el) => { local.coolingPane = "sw"; local.selectedFanKey = el.dataset.val; render(); },
   "sw-fan-sub": (el) => { local.selectedSwCurveIdx = Number(el.dataset.val) || 0; render(); },
   "sw-fan-mode": (el) => {
     const fan = unifiedCoolingFans().find((x) => x.key === el.dataset.key);
@@ -603,37 +632,38 @@ const ACT = {
   // Input / Macros
   "input-engine-on": (el) => call("input_set_enabled", { enabled: true }, { btn: el, ok: "Moteur d'entrée démarré" }),
   "input-layer": (el) => { local.activeLayer = el.dataset.val || "base"; render(); },
+  "key-action-tab": (el) => { local.keyActionTab = el.dataset.val || "remap"; render(); },
   "bind-remap": (el) => {
     const layer = local.activeLayer || "base";
     const cmd = layer === "base" ? "input_set_binding" : "input_set_layer_binding";
-    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: local.selectedKeyId, kind: "remap", target: inputVal("mac-remap") }, { btn: el, ok: `${local.selectedKeyId} → ${inputVal("mac-remap")}` });
+    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: local.selectedKeyId, kind: "remap", target: inputVal("mac-remap") }, { btn: el, ok: `${targetLabel(local.selectedKeyId)} → ${targetLabel(inputVal("mac-remap"))}` });
   },
   "bind-disable": (el) => {
     const layer = local.activeLayer || "base";
     const cmd = layer === "base" ? "input_set_binding" : "input_set_layer_binding";
-    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: local.selectedKeyId, kind: "disable" }, { btn: el, ok: `${local.selectedKeyId} désactivée` });
+    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: local.selectedKeyId, kind: "disable" }, { btn: el, ok: `${targetLabel(local.selectedKeyId)} désactivée` });
   },
   "bind-reset": (el) => {
     const layer = local.activeLayer || "base";
     const cmd = layer === "base" ? "input_remove_binding" : "input_remove_layer_binding";
-    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: local.selectedKeyId }, { btn: el, ok: `${local.selectedKeyId} rétablie` });
+    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: local.selectedKeyId }, { btn: el, ok: `${targetLabel(local.selectedKeyId)} rétablie` });
   },
-  "bind-layer-hold": (el) => call("input_set_binding", { key: local.selectedKeyId, kind: "layer_hold", layer: el.dataset.layer || "fn" }, { btn: el, ok: `${local.selectedKeyId} → Maintenir Fn` }),
-  "bind-layer-toggle": (el) => call("input_set_binding", { key: local.selectedKeyId, kind: "layer_toggle", layer: el.dataset.layer || "fn" }, { btn: el, ok: `${local.selectedKeyId} → Basculer Fn` }),
+  "bind-layer-hold": (el) => call("input_set_binding", { key: local.selectedKeyId, kind: "layer_hold", layer: el.dataset.layer || "fn" }, { btn: el, ok: `${targetLabel(local.selectedKeyId)} → Maintenir Fn` }),
+  "bind-layer-toggle": (el) => call("input_set_binding", { key: local.selectedKeyId, kind: "layer_toggle", layer: el.dataset.layer || "fn" }, { btn: el, ok: `${targetLabel(local.selectedKeyId)} → Basculer Fn` }),
   "bind-taphold": (el) => {
     const tap = inputVal("mac-th-tap");
     const hold = inputVal("mac-th-hold");
     const tap_ms = Math.min(1000, Math.max(50, Number(inputVal("mac-th-ms")) || 200));
     const layer = local.activeLayer || "base";
     const cmd = layer === "base" ? "input_set_binding" : "input_set_layer_binding";
-    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: local.selectedKeyId, kind: "tap_hold", tap, hold, tap_ms }, { btn: el, ok: `${local.selectedKeyId} : ${tap} / ${hold}` });
+    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: local.selectedKeyId, kind: "tap_hold", tap, hold, tap_ms }, { btn: el, ok: `${targetLabel(local.selectedKeyId)} : ${targetLabel(tap)} / ${targetLabel(hold)}` });
   },
   "bind-text": (el) => {
     const t = inputVal("mac-text") || "";
     if (!t) { toast("Saisis d'abord le texte à taper.", "err"); return; }
     const layer = local.activeLayer || "base";
     const cmd = layer === "base" ? "input_set_binding" : "input_set_layer_binding";
-    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: local.selectedKeyId, kind: "text", text: t, delay_ms: 15 }, { btn: el, ok: `Texte assigné à ${local.selectedKeyId}` });
+    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: local.selectedKeyId, kind: "text", text: t, delay_ms: 15 }, { btn: el, ok: `Texte assigné à ${targetLabel(local.selectedKeyId)}` });
   },
   "rec-start": (el) => call("input_macro_record_start", {}, { btn: el, ok: "Enregistrement démarré : tape ta combinaison." }),
   "rec-stop": async (el) => {
@@ -664,29 +694,29 @@ const ACT = {
     if (!local.macroSteps.length) { toast("La macro est vide : ajoute ou enregistre des étapes.", "err"); return; }
     const layer = local.activeLayer || "base";
     const cmd = layer === "base" ? "input_set_binding" : "input_set_layer_binding";
-    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: local.selectedKeyId, kind: "macro", name: inputVal("mac-name") || "Macro", mode: inputVal("mac-mode") || "once", steps: local.macroSteps }, { btn: el, ok: `Macro assignée à ${local.selectedKeyId}` });
+    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: local.selectedKeyId, kind: "macro", name: inputVal("mac-name") || "Macro", mode: inputVal("mac-mode") || "once", steps: local.macroSteps }, { btn: el, ok: `Macro assignée à ${targetLabel(local.selectedKeyId)}` });
   },
   "bind-remove": (el) => {
     const layer = local.activeLayer || "base";
     const cmd = layer === "base" ? "input_remove_binding" : "input_remove_layer_binding";
-    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: el.dataset.key }, { btn: el, ok: `Règle ${el.dataset.key} supprimée` });
+    call(cmd, { ...(layer !== "base" ? { layer } : {}), key: el.dataset.key }, { btn: el, ok: `Règle ${targetLabel(el.dataset.key)} supprimée` });
   },
   "m-bind-remap": (el) => {
     const btn = inputVal("m-src-btn");
     const target = inputVal("m-remap-target");
     const layer = local.activeLayer || "base";
     const cmd = layer === "base" ? "input_set_mouse_binding" : "input_set_mouse_layer_binding";
-    call(cmd, { ...(layer !== "base" ? { layer } : {}), button: btn, kind: "remap", target }, { btn: el, ok: `${btn} → ${target}` });
+    call(cmd, { ...(layer !== "base" ? { layer } : {}), button: btn, kind: "remap", target }, { btn: el, ok: `${targetLabel(btn)} → ${targetLabel(target)}` });
   },
   "m-bind-disable": (el) => {
     const btn = inputVal("m-src-btn");
     const layer = local.activeLayer || "base";
     const cmd = layer === "base" ? "input_set_mouse_binding" : "input_set_mouse_layer_binding";
-    call(cmd, { ...(layer !== "base" ? { layer } : {}), button: btn, kind: "disable" }, { btn: el, ok: `${btn} désactivé` });
+    call(cmd, { ...(layer !== "base" ? { layer } : {}), button: btn, kind: "disable" }, { btn: el, ok: `${targetLabel(btn)} désactivé` });
   },
   "m-bind-layer-hold": (el) => {
     const btn = inputVal("m-src-btn");
-    call("input_set_mouse_binding", { button: btn, kind: "layer_hold", layer: el.dataset.layer || "fn" }, { btn: el, ok: `${btn} → Maintenir Fn` });
+    call("input_set_mouse_binding", { button: btn, kind: "layer_hold", layer: el.dataset.layer || "fn" }, { btn: el, ok: `${targetLabel(btn)} → Maintenir Fn` });
   },
   "m-bind-text": (el) => {
     const btn = inputVal("m-src-btn");
@@ -694,19 +724,19 @@ const ACT = {
     if (!t) { toast("Saisis d'abord le texte à taper.", "err"); return; }
     const layer = local.activeLayer || "base";
     const cmd = layer === "base" ? "input_set_mouse_binding" : "input_set_mouse_layer_binding";
-    call(cmd, { ...(layer !== "base" ? { layer } : {}), button: btn, kind: "text", text: t, delay_ms: 15 }, { btn: el, ok: `Texte assigné à ${btn}` });
+    call(cmd, { ...(layer !== "base" ? { layer } : {}), button: btn, kind: "text", text: t, delay_ms: 15 }, { btn: el, ok: `Texte assigné à ${targetLabel(btn)}` });
   },
   "m-bind-macro": (el) => {
     if (!local.macroSteps.length) { toast("La macro est vide : ajoute ou enregistre des étapes dans l'onglet Touches & macros.", "err"); return; }
     const btn = inputVal("m-src-btn");
     const layer = local.activeLayer || "base";
     const cmd = layer === "base" ? "input_set_mouse_binding" : "input_set_mouse_layer_binding";
-    call(cmd, { ...(layer !== "base" ? { layer } : {}), button: btn, kind: "macro", name: inputVal("mac-name") || "Macro souris", mode: inputVal("m-macro-mode") || "once", steps: local.macroSteps }, { btn: el, ok: `Macro assignée à ${btn}` });
+    call(cmd, { ...(layer !== "base" ? { layer } : {}), button: btn, kind: "macro", name: inputVal("mac-name") || "Macro souris", mode: inputVal("m-macro-mode") || "once", steps: local.macroSteps }, { btn: el, ok: `Macro assignée à ${targetLabel(btn)}` });
   },
   "m-bind-remove": (el) => {
     const layer = local.activeLayer || "base";
     const cmd = layer === "base" ? "input_remove_mouse_binding" : "input_remove_mouse_layer_binding";
-    call(cmd, { ...(layer !== "base" ? { layer } : {}), button: el.dataset.button }, { btn: el, ok: `Règle ${el.dataset.button} supprimée` });
+    call(cmd, { ...(layer !== "base" ? { layer } : {}), button: el.dataset.button }, { btn: el, ok: `Règle ${targetLabel(el.dataset.button)} supprimée` });
   },
   "socd-blocked": (el) => {
     const list = String(inputVal("socd-blocked") || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -856,6 +886,8 @@ async function setDeviceSetting(el, value, btn = null) {
 }
 
 const CHANGE = {
+  "linked-apps-change": (el) => ACT["linked-save"](el),
+  "ptr-stage-input": (el) => ACT["ptr-stage-save"](el),
   "exp-driver": (el) => call("set_experimental_driver", { name: el.dataset.name, enabled: el.checked }, { ok: el.checked ? "Pilote expérimental activé" : "Pilote expérimental désactivé" }).then((r) => { if (r === null) el.checked = !el.checked; }),
   "ptr-dpi-slider": (el) => {
     const id = el.dataset.device || devId(el);
@@ -899,7 +931,7 @@ const CHANGE = {
   },
   "canvas-coord": (el) => {
     const devId = el.dataset.devId;
-    const pl = Object.assign({ x: 0, y: 0, width: 1, height: 1, rotation_deg: 0 }, (S.config.device_placements || {})[devId] || {});
+    const pl = placementOf(devId);
     if (el.dataset.field === "rotation_deg") {
       pl.rotation_deg = clamp(Number(el.value) || 0, -180, 180);
     } else {
@@ -954,11 +986,7 @@ const CHANGE = {
     const id = el.dataset.device || (cd && cd.info.id);
     const ch = cd && cd.curves.channels[local.selectedCoolingIdx];
     if (!id || !ch) return;
-    ch.custom_mix = {
-      op: inputVal("cool-mix-op") || "Max",
-      a: inputVal("cool-mix-a") || "Cpu",
-      b: inputVal("cool-mix-b") || "GpuEdge",
-    };
+    ch.custom_mix = { op: "max", a: "cpu", b: "gpu_edge", ...ch.custom_mix, [el.dataset.part]: el.value };
     call("device_curve_set", { device: id, index: local.selectedCoolingIdx, source: "CustomMix", custom_mix: ch.custom_mix, hysteresis_c: num(ch.hysteresis_c, 3), smoothing_secs: num(ch.smoothing_secs, 0), apply: false }, { ok: "Source composée mise à jour" });
   },
   "cool-hyst": (el) => {
@@ -1059,6 +1087,7 @@ const CHANGE = {
     if (!d) return;
     d.profile.default_dpi_idx = Number(el.value);
     d.dirty = true;
+    render();
   },
   "draft-stage-dpi": (el) => {
     const d = getDraftFor(devId(el));
@@ -1078,6 +1107,7 @@ const CHANGE = {
     local.btnSel[id] = b;
     render();
   },
+  "mbtn-sel": (el) => { local.btnSel[devId(el)] = Number(el.value); render(); },
   "bk-dev": (el) => { local.backups.deviceId = el.value; render(); },
   "wa-vol": (el) => call("audio_set_volume", { is_mic: el.dataset.mic === "1", percent: Number(el.value) }, { rerender: false, ok: `${el.dataset.mic === "1" ? "Micro" : "Volume"} : ${el.value} %` }),
   "sys-pref": (el) => call("sys_set_prefs", { [el.dataset.key]: el.checked }, { ok: "Préférence enregistrée" }).then((r) => { if (r === null) el.checked = !el.checked; }),
@@ -1086,15 +1116,9 @@ const CHANGE = {
 };
 
 const INPUT = {
+  // Enabled while typing: rendering on change would swallow the click on "Écrire".
+  "draft-touch": () => document.querySelectorAll('[data-act="ob-flash"], [data-act="ob-reload"]').forEach((b) => { b.disabled = false; }),
   label: (el) => updateLabel(el),
-  "range-val": (el) => {
-    const t = document.getElementById(el.dataset.target);
-    if (!t) return;
-    const v = Number(el.value);
-    const u = el.dataset.unit || "";
-    const txt = u === " dB" && el.min < 0 && v > 0 ? `+${v}${u}` : `${v}${u}`;
-    t.textContent = txt;
-  },
   "voice-eq": (el) => {
     const band = el.dataset.band;
     const v = Number(el.value);
@@ -1182,7 +1206,7 @@ document.addEventListener("input", (ev) => {
 
 document.addEventListener("keydown", (ev) => {
   if (ev.key !== "Enter" || !ev.target || ev.target.tagName !== "INPUT") return;
-  const map = { "new-profile": "create-profile", "linked-apps": "linked-save", "socd-blocked": "socd-blocked", "mac-text": "bind-text" };
+  const map = { "new-profile": "create-profile", "linked-apps": "linked-save", "socd-blocked": "socd-blocked", "mac-text": "bind-text", "m-bind-text": "m-bind-text" };
   const act = map[ev.target.id];
   if (act) {
     const b = document.querySelector(`[data-act="${act}"]`);
@@ -1215,7 +1239,7 @@ document.addEventListener("pointerdown", (ev) => {
   const devId = resizeGrip ? resizeGrip.dataset.canvasResize : devBox.dataset.canvasDev;
   local.canvasSelectedId = devId;
   const box = canvas.querySelector(`[data-canvas-dev="${CSS.escape(devId)}"]`);
-  const pl = Object.assign({ x: 0, y: 0, width: 1, height: 1 }, (S && S.config && S.config.device_placements && S.config.device_placements[devId]) || {});
+  const pl = placementOf(devId);
   const rect = canvas.getBoundingClientRect();
   canvasDrag = { devId, box, rect, mode: resizeGrip ? "resize" : "move", startX: ev.clientX, startY: ev.clientY, init: { ...pl }, cur: { ...pl }, moved: false };
 });
@@ -1288,7 +1312,7 @@ async function bootWithRetry(retriesLeft = 2) {
     if (!ui().onboarding_done) openWizard();
   } catch (e) {
     if (retriesLeft > 0) {
-      setStatus("Reconnexion au moteur OpenGear…");
+      setStatus("Reconnexion au moteur OpenGear…", "busy");
       setTimeout(() => bootWithRetry(retriesLeft - 1), 1500);
       return;
     }
@@ -1306,7 +1330,7 @@ async function bootWithRetry(retriesLeft = 2) {
     const retryBtn = document.getElementById("btn-retry-boot");
     if (retryBtn) {
       retryBtn.onclick = () => {
-        setStatus("Reconnexion au moteur OpenGear…", "ok");
+        setStatus("Reconnexion au moteur OpenGear…", "busy");
         bootWithRetry(1);
       };
     }

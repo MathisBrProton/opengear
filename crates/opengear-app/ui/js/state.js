@@ -29,8 +29,14 @@ export function pushTelemetrySample(tel) {
 }
 export const local = {
   tab: "home",
-  sub: { lighting: "global", performance: "mouse", input: "keys", system: "prefs" },
+  sub: { lighting: "global", performance: "cooling", input: "keys", system: "prefs" },
   deviceKey: null,
+  devicePane: "settings",
+  lightingDev: null,
+  lightingTarget: "",
+  coolingPane: "sw",
+  selectedMouseBtn: null,
+  diagView: "health",
   selectedKeyId: "ESC",
   paintMode: false,
   paintColor: "#00D4FF",
@@ -43,6 +49,7 @@ export const local = {
   selectedHeadsetVariant: 0,
   uiModeOverride: null,
   activeLayer: "base",
+  keyActionTab: "remap",
   configWarningShown: false,
   diag: { data: null, loading: false, error: null },
   diagSorted: [],
@@ -196,6 +203,19 @@ export function keyLabel(id) {
   return k ? k.label : id;
 }
 
+/** Position of a lit device on the desk: the saved one, else the one its driver suggests. */
+export function placementOf(id) {
+  const saved = ((S && S.config && S.config.device_placements) || {})[id];
+  const dev = deviceById(id);
+  return { x: 0, y: 0, width: 1, height: 1, rotation_deg: 0, ...((dev && dev.lighting && dev.lighting.placement) || {}), ...(saved || {}) };
+}
+
+/** Label of a remap target: mouse action or key. */
+export function targetLabel(id) {
+  const m = S ? arr(S.bindable_mouse_targets).find((x) => x.id === id) : null;
+  return m ? m.label : keyLabel(id);
+}
+
 /** Label of the key at a physical position (W3C code), e.g. `KeyA` -> `Q` on AZERTY. */
 export function codeLabel(code) {
   const k = S && S.keyboard ? S.keyboard.keys.find((x) => x.code === code) : null;
@@ -244,9 +264,11 @@ export function devicesList() {
     mouse: "/assets/mouse.webp",
     headset: "/assets/headset.webp",
     cooler: "/assets/aio.webp",
-    gpu: "/assets/generic_device.webp",
+    gpu: "/assets/gpu.webp",
+    display: "/assets/display.webp",
+    mousepad: "/assets/mousepad.webp",
     laptop: "/assets/laptop.webp",
-    led_controller: "/assets/generic_device.webp",
+    led_controller: "/assets/led_strip.webp",
     other: "/assets/generic_device.webp",
   };
   arr(S.device_list).forEach((d) => {
@@ -325,11 +347,15 @@ export function devicesList() {
     if (isCurveBoard && hasPump) {
       img = "/assets/aio.webp";
       quick.push(
-        qa("Silence", "sl3-preset", { preset: "ultra_silent" }),
-        qa("Équilibré", "sl3-preset", { preset: "default" }),
-        qa("Performance", "sl3-preset", { preset: "max_perf" }),
+        qa("Silence", "sl3-preset", { device: id, preset: "ultra_silent" }),
+        qa("Équilibré", "sl3-preset", { device: id, preset: "default" }),
+        qa("Performance", "sl3-preset", { device: id, preset: "max_perf" }),
       );
     }
+
+    // A board entry that only drives fans shows a fan, not a second motherboard.
+    const drivesFans = isCurveBoard ? !hasPump : !!(cool && arr(cool.fans).length);
+    if (kind === "motherboard" && drivesFans && !d.lighting) img = "/assets/fan.webp";
 
     let devType = KIND_LABEL[kind] || "Appareil";
     if (isCurveBoard) devType = plural(arr(crv.channels).length, "canal", "canaux");
@@ -364,7 +390,7 @@ export function updateChrome() {
   if (!S) return;
   const isEn = ui().language === "en";
   const verEl = document.getElementById("app-version");
-  if (verEl && S.app_version) verEl.textContent = `OpenGear v${S.app_version} · ${isEn ? "no telemetry" : "aucune télémétrie"}`;
+  if (verEl && S.app_version) verEl.textContent = `Version ${S.app_version}`;
   document.querySelectorAll(".nav-item").forEach((b) => {
     const on = b.dataset.tab === local.tab;
     b.classList.toggle("active", on);

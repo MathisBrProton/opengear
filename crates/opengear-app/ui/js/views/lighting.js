@@ -1,8 +1,8 @@
-import { arr, clamp, esc, num, plural, safeHex } from "../utils.js";
-import { S, isExpert, local } from "../state.js";
+import { ICONS, arr, clamp, esc, num, plural, safeHex } from "../utils.js";
+import { S, isExpert, local, placementOf } from "../state.js";
 import {
-  advancedHint, deviceSettings, emptyState, expertTag, pageHeader, renderKeyboard, seg, sliderRow,
-  subtabs, sw, swatches,
+  advancedHint, deviceSettings, emptyState, masterItem, pageHeader, paneTabs, renderKeyboard, seg, settingRow, sliderRow,
+  subtabs, sw, swatches, switchRow,
 } from "../components.js";
 
 function lightingDevices() {
@@ -91,136 +91,114 @@ export function buildOverridePayload(devId, zoneId = null) {
   return null;
 }
 
+const colorInput = (hex, attrs) => `<input type="color" class="og-color" value="${safeHex(hex)}" ${attrs} />`;
+
+const effectChips = (current, attrs) => S.effects
+  .map((e) => `<button type="button" class="chip ${current === e.id ? "active" : ""}" aria-pressed="${current === e.id}" ${attrs} data-kind="${esc(e.id)}">${esc(e.label)}</button>`)
+  .join("");
+
 export function viewLighting() {
   const devs = lightingDevices();
   const items = [
     { id: "global", label: "Effet global" },
-    { id: "devices", label: `Appareils & zones (${devs.length})` },
-    { id: "canvas", label: "Disposition bureau" },
+    { id: "devices", label: "Par appareil" },
+    { id: "canvas", label: "Disposition" },
   ];
-  const validIds = new Set(items.map((x) => x.id));
-  const cur = validIds.has(local.sub.lighting) ? local.sub.lighting : "global";
-  let body = "";
-  if (cur === "devices") body = lightingDevicesView(devs);
-  else if (cur === "canvas") body = lightingCanvas(devs);
-  else body = lightingGlobal(devs);
-  return `
-    ${pageHeader("Éclairage", "Un effet commun synchronisé sur tout le bureau, puis des réglages fins par appareil et par zone.")}
-    ${subtabs("lighting", items, cur)}
-    ${body}`;
-}
-
-function lightingGlobal(devs) {
+  const cur = items.some((x) => x.id === local.sub.lighting) ? local.sub.lighting : "global";
+  const synced = devs.filter((d) => deviceCfg(d.info.id).enabled).length;
+  const header = pageHeader("Éclairage", {
+    tabs: subtabs("lighting", items, cur),
+    actions: cur === "global" && devs.length
+      ? `<span class="muted small">${synced} / ${plural(devs.length, "appareil", "appareils")}</span>${sw(synced === devs.length, "Tous les appareils", "lighting-sync-all")}`
+      : "",
+  });
   if (!devs.length) {
-    return emptyState(
+    return `${header}<div class="page-body">${emptyState(
       "Aucun appareil RGB détecté",
       "Branche un clavier, une souris, une carte mère ou des barrettes RAM compatibles puis relance la détection.",
       `<button type="button" class="btn btn-primary" data-act="rescan">Relancer la détection</button>`,
-    );
+    )}</div>`;
   }
+  const body = cur === "devices" ? lightingDevicesView(devs) : cur === "canvas" ? lightingCanvas(devs) : lightingGlobal(devs);
+  return `${header}${body}`;
+}
+
+function lightingGlobal(devs) {
   const prof = S.config.profile;
   const rgb = prof.rgb;
-  const syncedCount = devs.filter((d) => deviceCfg(d.info.id).enabled).length;
-  const allEnabled = devs.length > 0 && syncedCount === devs.length;
   const br = num(rgb.brightness, 1);
   const sp = num(rgb.speed, 1);
-  const perKeyBoards = devs.filter((d) => arr(d.lighting.zones).some((z) => arr(z.leds).some((l) => l.key_code)));
+  const layers = arr(prof.rgb_layers);
+  // The per-key map (`S.keyboard`) describes one board: the one that lights key by key.
+  const board = devs.find((d) => arr(d.lighting.zones).some((z) => arr(z.leds).some((l) => l.key_code)));
 
   return `
-    <div class="card accent-cyan">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title">Effet logiciel OpenGear</h2>
-          <div class="card-desc">${syncedCount} / ${devs.length} ${syncedCount > 1 ? "appareils actifs" : "appareil actif"} en direct</div>
-        </div>
-        <div class="row">
-          ${devs.length ? sw(allEnabled, "Tout synchroniser", "lighting-sync-all") : ""}
-        </div>
-      </div>
-      <div class="chip-grid" role="group" aria-label="Effets">
-        ${S.effects.map((e) => `<button type="button" class="chip ${rgb.kind === e.id ? "active" : ""}" aria-pressed="${rgb.kind === e.id}" data-act="rgb-kind" data-kind="${esc(e.id)}">${esc(e.label)}</button>`).join("")}
-      </div>
-      <div class="divider"></div>
-      <div class="color-row">
-        <label class="field-label" for="rgb-primary">Couleur principale</label>
-        <input type="color" class="og-color" id="rgb-primary" value="${safeHex(rgb.primary)}" data-input="rgb-live" data-change="rgb-commit" data-field="primary" />
-        ${swatches("rgb-swatch", rgb.primary)}
-      </div>
-      <div class="color-row mt-12">
-        <label class="field-label" for="rgb-secondary">Couleur secondaire</label>
-        <input type="color" class="og-color" id="rgb-secondary" value="${safeHex(rgb.secondary, "#9B3CFF")}" data-input="rgb-live" data-change="rgb-commit" data-field="secondary" />
-        <label class="mini-check"><input type="checkbox" ${rgb.reverse ? "checked" : ""} data-change="rgb-reverse" /> Inverser le sens</label>
-      </div>
-      <div class="stack mt-16 gap-10px">
-        ${sliderRow("Luminosité", { id: "rgb-brightness", min: 0, max: 1, step: 0.05, value: br, input: "rgb-live", change: "rgb-commit", data: { field: "brightness", fmt: "pct" }, display: `${Math.round(br * 100)} %` })}
-        ${sliderRow("Vitesse", { id: "rgb-speed", min: 0.2, max: 4.5, step: 0.1, value: sp, input: "rgb-live", change: "rgb-commit", data: { field: "speed", fmt: "x" }, display: `${sp.toFixed(1)}×` })}
-      </div>
-    </div>
-
-    <div class="card mt-16">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title">Calques RGB (composition)</h2>
-          <div class="card-desc">Superpose des effets par-dessus l'effet global (ex. ondulation réactive ou barre audio filtrée sur certaines touches).</div>
-        </div>
-        <button type="button" class="btn btn-sm btn-primary" data-act="rgb-layer-add">+ Ajouter un calque</button>
-      </div>
-      ${arr(prof.rgb_layers).length === 0 ? `<div class="muted">Aucun calque superposé. Ajoute un calque pour combiner plusieurs effets en temps réel.</div>` : `
-        <div class="stack gap-10px">
-          ${arr(prof.rgb_layers).map((layer, li) => {
-            const ef = layer.effect || {};
-            const opPct = Math.round(num(layer.opacity, 1) * 100);
-            const blends = arr(S.blend_modes).length ? arr(S.blend_modes) : [
-              { id: "Normal", label: "Normal" },
-              { id: "Add", label: "Addition" },
-              { id: "Screen", label: "Écran" },
-              { id: "Max", label: "Maximum" },
-            ];
-            return `
-              <div class="zone-item">
-                <div class="row-between mb-8">
-                  <div class="row">
-                    ${sw(!!layer.enabled, layer.name || `Calque ${li + 1}`, "rgb-layer-en", { idx: li })}
-                  </div>
-                  <div class="row">
-                    <select class="og-select auto" data-change="rgb-layer-blend" data-idx="${li}" aria-label="Mode de fusion">
-                      ${blends.map((b) => `<option value="${esc(b.id)}" ${layer.blend === b.id ? "selected" : ""}>${esc(b.label)}</option>`).join("")}
-                    </select>
-                    <button type="button" class="btn btn-sm btn-ghost" data-act="rgb-layer-del" data-idx="${li}">Supprimer</button>
-                  </div>
-                </div>
-                <div class="row gap-2 flex-wrap">
-                  <select class="og-select auto" data-change="rgb-layer-kind" data-idx="${li}" aria-label="Effet du calque">
-                    ${S.effects.map((e) => `<option value="${esc(e.id)}" ${ef.kind === e.id ? "selected" : ""}>${esc(e.label)}</option>`).join("")}
-                  </select>
-                  <input type="color" class="og-color" value="${safeHex(ef.primary, "#00D4FF")}" data-change="rgb-layer-color" data-idx="${li}" data-field="primary" aria-label="Couleur principale calque" />
-                  <input type="color" class="og-color" value="${safeHex(ef.secondary, "#9B3CFF")}" data-change="rgb-layer-color" data-idx="${li}" data-field="secondary" aria-label="Couleur secondaire calque" />
-                  <input class="og-input mono grow" value="${esc(arr(layer.key_filter || layer.keys).join(", "))}" placeholder="Toutes les touches (ou KeyQ,KeyW…)" data-change="rgb-layer-keys" data-idx="${li}" aria-label="Filtre de touches" />
-                </div>
-                <div class="mt-8">${sliderRow("Opacité", { min: 0, max: 1, step: 0.05, value: num(layer.opacity, 1), input: "label", change: "rgb-layer-opacity", data: { idx: li, fmt: "pct" }, display: `${opPct} %` })}</div>
-              </div>`;
-          }).join("")}
-        </div>`}
-    </div>
-
-    ${perKeyBoards.map((d) => `
-      <div class="card mt-16">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">${esc(d.info.model)} — peinture par touche</h2>
-            <div class="card-desc">Active le pinceau puis clique sur les touches (mémorisées par position physique).</div>
-          </div>
+    <div class="page-body stage-body">
+      ${board ? renderKeyboard("paint", { product_name: board.info.model }, {
+        actions: `
           <div class="row">
-            <button type="button" class="btn btn-sm ${local.paintMode ? "btn-primary" : "btn-secondary"}" data-act="paint-toggle" aria-pressed="${local.paintMode}">${local.paintMode ? "Pinceau actif" : "Activer le pinceau"}</button>
-            <input type="color" class="og-color" id="paint-color" value="${safeHex(local.paintColor)}" data-input="paint-color" aria-label="Couleur du pinceau" />
-            <button type="button" class="btn btn-sm btn-secondary" data-act="clear-per-key">Effacer la peinture</button>
+            ${local.paintMode ? `
+              <span class="muted small">Clique les touches à colorer</span>
+              <input type="color" class="og-color" id="paint-color" value="${safeHex(local.paintColor)}" data-input="paint-color" aria-label="Couleur du pinceau" />
+              <button type="button" class="btn btn-sm btn-ghost" data-act="clear-per-key">Effacer la peinture</button>` : ""}
+            <button type="button" class="btn btn-sm ${local.paintMode ? "btn-primary" : "btn-secondary"}" data-act="paint-toggle" aria-pressed="${local.paintMode}">${local.paintMode ? "Terminer" : "Peindre les touches"}</button>
+            ${S.keyboard.device_name && !local.paintMode ? seg([["interactive", "Aperçu"], ["photo", "Photo"]], local.kbViewMode, "kb-view") : ""}
+          </div>`,
+      }) : ""}
+      <div class="stage-panels wide-first">
+        <section class="card panel">
+          <div class="panel-head"><h2 class="card-title">Effet</h2></div>
+          <div class="chip-grid panel-scroll" role="group" aria-label="Effets" data-scroll="effects">${effectChips(rgb.kind, 'data-act="rgb-kind"')}</div>
+        </section>
+        <section class="card panel">
+          <div class="panel-head"><h2 class="card-title">Réglages de l'effet</h2></div>
+          <div class="panel-scroll" data-scroll="effect-settings">
+            ${settingRow("Couleurs", `
+              ${colorInput(rgb.primary, 'id="rgb-primary" data-input="rgb-live" data-change="rgb-commit" data-field="primary" title="Couleur principale" aria-label="Couleur principale"')}
+              ${colorInput(safeHex(rgb.secondary, "#9B3CFF"), 'id="rgb-secondary" data-input="rgb-live" data-change="rgb-commit" data-field="secondary" title="Couleur secondaire" aria-label="Couleur secondaire"')}`)}
+            <div class="set-row">${swatches("rgb-swatch", rgb.primary)}</div>
+            ${sliderRow("Luminosité", { id: "rgb-brightness", min: 0, max: 1, step: 0.05, value: br, input: "rgb-live", change: "rgb-commit", data: { field: "brightness", fmt: "pct" }, display: `${Math.round(br * 100)} %` })}
+            ${sliderRow("Vitesse", { id: "rgb-speed", min: 0.2, max: 4.5, step: 0.1, value: sp, input: "rgb-live", change: "rgb-commit", data: { field: "speed", fmt: "x" }, display: `${sp.toFixed(1)}×` })}
+            ${switchRow(!!rgb.reverse, "Inverser le sens", "rgb-reverse")}
           </div>
-        </div>
-        ${renderKeyboard("paint", { product_name: d.info.model })}
-        <div class="stack mt-16 gap-10px">
-          ${deviceSettings(d.info.id, { sections: ["lighting"], bare: true })}
-        </div>
-      </div>`).join("")}`;
+        </section>
+        <section class="card panel">
+          <div class="panel-head">
+            <h2 class="card-title" title="Un effet en plus, sur tout le clavier ou sur certaines touches (ex. une onde à chaque frappe).">Effets superposés</h2>
+            <button type="button" class="btn btn-sm btn-ghost" data-act="rgb-layer-add">Ajouter</button>
+          </div>
+          <div class="panel-scroll" data-scroll="layers">
+            ${layers.map(layerItem).join("") || `<div class="muted">Ajoute un effet par-dessus, par exemple une onde à chaque frappe.</div>`}
+          </div>
+        </section>
+      </div>
+    </div>`;
+}
+
+function layerItem(layer, li) {
+  const ef = layer.effect || {};
+  const blends = arr(S.blend_modes).length ? arr(S.blend_modes) : [
+    { id: "Normal", label: "Normal" },
+    { id: "Add", label: "Addition" },
+    { id: "Screen", label: "Écran" },
+    { id: "Max", label: "Maximum" },
+  ];
+  const options = (list, cur) => list.map((o) => `<option value="${esc(o.id)}" ${cur === o.id ? "selected" : ""}>${esc(o.label)}</option>`).join("");
+  return `
+    <div class="layer-item">
+      <div class="row-nowrap">
+        ${sw(!!layer.enabled, `<span class="sr-only">Activer cet effet</span>`, "rgb-layer-en", { idx: li })}
+        <select class="og-select grow" data-change="rgb-layer-kind" data-idx="${li}" aria-label="Effet du calque">${options(S.effects, ef.kind)}</select>
+        <button type="button" class="btn btn-icon btn-ghost" data-act="rgb-layer-del" data-idx="${li}" title="Supprimer" aria-label="Supprimer">${ICONS.x}</button>
+      </div>
+      <div class="row-nowrap mt-8">
+        ${colorInput(ef.primary, `data-change="rgb-layer-color" data-idx="${li}" data-field="primary" aria-label="Couleur principale calque"`)}
+        ${colorInput(safeHex(ef.secondary, "#9B3CFF"), `data-change="rgb-layer-color" data-idx="${li}" data-field="secondary" aria-label="Couleur secondaire calque"`)}
+        <select class="og-select grow" data-change="rgb-layer-blend" data-idx="${li}" aria-label="Mode de fusion">${options(blends, layer.blend)}</select>
+      </div>
+      <input class="og-input mt-8" value="${esc(arr(layer.key_filter || layer.keys).join(", "))}" placeholder="Toutes les touches" data-change="rgb-layer-keys" data-idx="${li}" aria-label="Filtre de touches" />
+      ${sliderRow("Opacité", { id: `layer-op-${li}`, min: 0, max: 1, step: 0.05, value: num(layer.opacity, 1), input: "label", change: "rgb-layer-opacity", data: { idx: li, fmt: "pct" }, display: `${Math.round(num(layer.opacity, 1) * 100)} %` })}
+    </div>`;
 }
 
 function renderOverrideEditor(devId, zoneId, hwEffects, existingOverride) {
@@ -228,125 +206,125 @@ function renderOverrideEditor(devId, zoneId, hwEffects, existingOverride) {
   const isZone = zoneId != null;
   const zoneHwEffects = isZone ? arr(hwEffects).filter((e) => arr(e.zones).includes(zoneId)) : arr(hwEffects);
   const modeOpts = [
-    ...(isZone ? [["inherit", "Identique à l'appareil"]] : []),
-    ["global", "Effet global OpenGear"],
-    ["software", "Effet logiciel personnalisé"],
-    ...(zoneHwEffects.length ? [["hardware", "Effet matériel interne"]] : []),
+    ...(isZone ? [["inherit", "Comme l'appareil"]] : []),
+    ["global", "Effet global"],
+    ["software", "Personnalisé"],
+    ...(zoneHwEffects.length ? [["hardware", "Interne à l'appareil"]] : []),
     ["off", "Éteint"],
   ];
   const curDef = zoneHwEffects.find((e) => e.id === d.hwEffect) || zoneHwEffects[0] || null;
-  const cMax = curDef && curDef.params ? num(arr(curDef.params.colors)[1], 0) : 0;
-  const spdRange = curDef && curDef.params ? curDef.params.speed : null;
+  const params = (curDef && curDef.params) || {};
+  const cMax = num(arr(params.colors)[1], 0);
+  const data = isZone ? { devId, zoneId } : { devId };
   const dataAttr = `data-dev-id="${esc(devId)}" ${isZone ? `data-zone-id="${esc(zoneId)}"` : ""}`;
+  const color = (field) => colorInput(d[field], `data-input="lgt-draft" data-change="lgt-commit" ${dataAttr} data-field="${field}" aria-label="Couleur"`);
+  const slider = (label, field, min, max, step, fmt, display) => sliderRow(label, { min, max, step, value: d[field], input: "lgt-draft", change: "lgt-commit", data: { ...data, field, fmt }, display });
+  const reverse = (field) => switchRow(d[field], "Inverser le sens", "lgt-draft-chk", { ...data, field });
 
-  return `
-    <div class="stack gap-10px">
-      <div class="row-between pair-row">
-        <span class="field-label">${isZone ? "Source de la zone" : "Mode d'éclairage"}</span>
-        ${seg(modeOpts, d.mode, "lgt-mode", isZone ? { devId, zoneId } : { devId })}
+  let editor = `<div class="muted">${{
+    inherit: "Cette zone suit les réglages de l'appareil.",
+    global: "L'appareil suit l'effet global.",
+    off: "Lumière éteinte.",
+  }[d.mode] || ""}</div>`;
+  if (d.mode === "software") {
+    editor = `
+      <div class="chip-grid">${effectChips(d.swKind, `data-act="lgt-sw-kind" ${dataAttr}`)}</div>
+      <div class="set-grid">
+        ${settingRow("Couleurs", `${color("swPrimary")}${color("swSecondary")}`)}
+        ${reverse("swReverse")}
+        ${slider("Luminosité", "swBrightness", 0, 1, 0.05, "pct", `${Math.round(d.swBrightness * 100)} %`)}
+        ${slider("Vitesse", "swSpeed", 0.2, 4.5, 0.1, "x", `${num(d.swSpeed, 1).toFixed(1)}×`)}
+      </div>`;
+  } else if (d.mode === "hardware" && curDef) {
+    const speed = params.speed ? clamp(num(d.hwSpeed, params.speed[0]), params.speed[0], params.speed[1]) : null;
+    editor = `
+      <div class="chip-grid">
+        ${zoneHwEffects.map((e) => `<button type="button" class="chip ${curDef.id === e.id ? "active" : ""}" data-act="lgt-hw-pick" ${dataAttr} data-effect="${esc(e.id)}">${esc(e.label)}</button>`).join("")}
       </div>
-      ${d.mode === "software" ? `
-        <div class="chip-grid">
-          ${S.effects.map((e) => `<button type="button" class="chip ${d.swKind === e.id ? "active" : ""}" data-act="lgt-sw-kind" ${dataAttr} data-kind="${esc(e.id)}">${esc(e.label)}</button>`).join("")}
-        </div>
-        <div class="color-row">
-          <span class="field-label">Couleurs</span>
-          <input type="color" class="og-color" value="${safeHex(d.swPrimary)}" data-input="lgt-draft" data-change="lgt-commit" ${dataAttr} data-field="swPrimary" />
-          <input type="color" class="og-color" value="${safeHex(d.swSecondary)}" data-input="lgt-draft" data-change="lgt-commit" ${dataAttr} data-field="swSecondary" />
-          <label class="mini-check"><input type="checkbox" ${d.swReverse ? "checked" : ""} data-change="lgt-draft-chk" ${dataAttr} data-field="swReverse" /> Inverser</label>
-        </div>
-        ${sliderRow("Luminosité", { min: 0, max: 1, step: 0.05, value: d.swBrightness, input: "lgt-draft", change: "lgt-commit", data: { devId, ...(isZone ? { zoneId } : {}), field: "swBrightness", fmt: "pct" }, display: `${Math.round(d.swBrightness * 100)} %` })}
-        ${sliderRow("Vitesse", { min: 0.2, max: 4.5, step: 0.1, value: d.swSpeed, input: "lgt-draft", change: "lgt-commit", data: { devId, ...(isZone ? { zoneId } : {}), field: "swSpeed", fmt: "x" }, display: `${num(d.swSpeed, 1).toFixed(1)}×` })}` : ""}
-      ${d.mode === "hardware" && curDef ? `
-        <div class="chip-grid">
-          ${zoneHwEffects.map((e) => `<button type="button" class="chip ${curDef.id === e.id ? "active" : ""}" data-act="lgt-hw-pick" ${dataAttr} data-effect="${esc(e.id)}">${esc(e.label)}</button>`).join("")}
-        </div>
-        ${cMax >= 1 ? `
-          <div class="color-row">
-            <span class="field-label">${cMax > 1 ? "Couleurs" : "Couleur"}</span>
-            <input type="color" class="og-color" value="${safeHex(d.hwColor1)}" data-input="lgt-draft" data-change="lgt-commit" ${dataAttr} data-field="hwColor1" />
-            ${cMax >= 2 ? `<input type="color" class="og-color" value="${safeHex(d.hwColor2)}" data-input="lgt-draft" data-change="lgt-commit" ${dataAttr} data-field="hwColor2" />` : ""}
-            ${curDef.params.direction ? `<label class="mini-check"><input type="checkbox" ${d.hwReverse ? "checked" : ""} data-change="lgt-draft-chk" ${dataAttr} data-field="hwReverse" /> Inverser</label>` : ""}
-          </div>` : (curDef.params.direction ? `<label class="mini-check"><input type="checkbox" ${d.hwReverse ? "checked" : ""} data-change="lgt-draft-chk" ${dataAttr} data-field="hwReverse" /> Inverser le sens</label>` : "")}
-        ${spdRange ? sliderRow("Vitesse", { min: spdRange[0], max: spdRange[1], step: 1, value: clamp(num(d.hwSpeed, spdRange[0]), spdRange[0], spdRange[1]), input: "lgt-draft", change: "lgt-commit", data: { devId, ...(isZone ? { zoneId } : {}), field: "hwSpeed" }, display: String(clamp(num(d.hwSpeed, spdRange[0]), spdRange[0], spdRange[1])) }) : ""}
-        ${curDef.params.savable && isExpert() ? `
-          <div class="row">
-            <button type="button" class="btn btn-secondary btn-sm" data-act="lgt-apply" ${dataAttr} data-save="1">Enregistrer en mémoire (flash) ${expertTag()}</button>
-          </div>` : ""}` : ""}
-    </div>`;
-}
-
-function lightingDevicesView(devs) {
-  if (!devs.length) {
-    return emptyState("Aucun appareil RGB détecté", "Branche un clavier, une souris, une carte mère ou des barrettes RAM compatibles puis relance la détection.", `<button type="button" class="btn btn-primary" data-act="rescan">Relancer la détection</button>`);
+      <div class="set-grid">
+        ${cMax >= 1 ? settingRow(cMax > 1 ? "Couleurs" : "Couleur", `${color("hwColor1")}${cMax >= 2 ? color("hwColor2") : ""}`) : ""}
+        ${params.direction ? reverse("hwReverse") : ""}
+        ${speed != null ? slider("Vitesse", "hwSpeed", params.speed[0], params.speed[1], 1, undefined, String(speed)) : ""}
+      </div>
+      ${params.savable && isExpert() ? `<div><button type="button" class="btn btn-secondary btn-sm" data-act="lgt-apply" ${dataAttr} data-save="1" title="L'effet reste actif sans OpenGear">Enregistrer dans l'appareil</button></div>` : ""}`;
   }
   return `
-    <div class="stack gap-4">
-      ${devs.map((d) => {
-        const l = d.lighting;
-        const cfg = deviceCfg(d.info.id);
-        const totalLeds = arr(l.zones).reduce((s, z) => s + arr(z.leds).length, 0);
-        const extraSettings = deviceSettings(d.info.id, { sections: ["lighting"], bare: true });
-        return `
-          <div class="card accent-cyan">
-            <div class="card-head">
-              <div>
-                <h2 class="card-title">${esc(d.info.model)}</h2>
-                <div class="card-desc">${esc(d.info.vendor)} · ${plural(arr(l.zones).length, "zone", "zones")} · ${plural(totalLeds, "LED", "LEDs")} · max ${num(l.max_fps, 30)} FPS</div>
-              </div>
-              <div class="row">
-                ${sw(!!cfg.enabled, "Piloté par OpenGear", "lgt-dev-en", { devId: d.info.id })}
-              </div>
-            </div>
-            ${renderOverrideEditor(d.info.id, null, l.hardware_effects, cfg.mode)}
-            ${extraSettings ? `<div class="mt-16">${extraSettings}</div>` : ""}
-            ${arr(l.zones).length > 1 || arr(l.zones).some((z) => z.resizable) ? `
-              <div class="divider"></div>
-              <div class="card-eyebrow mb-8">Zones de l'appareil</div>
-              <div class="zone-list">
-                ${l.zones.map((z) => {
-                  const zOv = (cfg.zones && cfg.zones[z.id]) || null;
-                  const count = num((cfg.zone_led_counts && cfg.zone_led_counts[z.id]) || arr(z.leds).length);
-                  return `
-                    <div class="zone-item">
-                      <div class="row-between mb-8">
-                        <strong>${esc(z.name)}</strong>
-                        <span class="pill">${plural(count, "LED", "LEDs")}</span>
-                      </div>
-                      ${z.resizable ? sliderRow("Nombre de LEDs", { labelHtml: `Nombre de LEDs ${isExpert() ? expertTag() : ""}`, min: z.resizable[0], max: z.resizable[1], step: 1, value: count, input: "label", change: "lgt-resize-zone", data: { devId: d.info.id, zoneId: z.id, fmt: "leds" }, display: `${count} LEDs` }) : ""}
-                      ${arr(l.zones).length > 1 ? renderOverrideEditor(d.info.id, z.id, l.hardware_effects, zOv) : ""}
-                    </div>`;
-                }).join("")}
-              </div>` : ""}
-          </div>`;
-      }).join("")}
-      ${!isExpert() ? advancedHint("L'enregistrement permanent en mémoire flash / EEPROM des effets matériels est disponible en mode Expert.") : ""}
-    </div>`;
+    <div>${seg(modeOpts, d.mode, "lgt-mode", data)}</div>
+    ${editor}`;
+}
+
+const MODE_LABEL = { global: "Effet global", software: "Personnalisé", hardware: "Interne à l'appareil", off: "Éteint" };
+
+function lightingDevicesView(devs) {
+  if (!devs.some((d) => d.info.id === local.lightingDev)) local.lightingDev = devs[0].info.id;
+  const d = devs.find((x) => x.info.id === local.lightingDev);
+  const id = d.info.id;
+  const l = d.lighting;
+  const cfg = deviceCfg(id);
+  const zones = arr(l.zones);
+  const extra = deviceSettings(id, ["lighting"]);
+  const targets = [
+    ["", "Appareil entier"],
+    ...(zones.length > 1 || zones.some((z) => z.resizable) ? zones.map((z) => [`z:${z.id}`, z.name]) : []),
+    ...(extra ? [["settings", "Réglages"]] : []),
+  ];
+  const target = targets.some(([t]) => t === local.lightingTarget) ? local.lightingTarget : "";
+  const zone = zones.find((z) => `z:${z.id}` === target);
+  const count = zone ? num((cfg.zone_led_counts && cfg.zone_led_counts[zone.id]) || arr(zone.leds).length) : 0;
+  const totalLeds = zones.reduce((n, z) => n + arr(z.leds).length, 0);
+
+  let body;
+  if (target === "settings") body = `<div class="set-grid">${extra}</div>`;
+  else if (zone) {
+    body = `
+      ${zone.resizable ? sliderRow("Nombre de LEDs", { min: zone.resizable[0], max: zone.resizable[1], step: 1, value: count, input: "label", change: "lgt-resize-zone", data: { devId: id, zoneId: zone.id, fmt: "leds" }, display: `${count} LEDs` }) : ""}
+      ${zones.length > 1 ? renderOverrideEditor(id, zone.id, l.hardware_effects, (cfg.zones && cfg.zones[zone.id]) || null) : ""}`;
+  } else body = renderOverrideEditor(id, null, l.hardware_effects, cfg.mode);
+  const standalone = !cfg.enabled && target !== "settings"
+    ? `<div class="note">OpenGear ne touche pas à cet appareil : il garde son propre éclairage. Active « Piloté par OpenGear » pour appliquer ces réglages.</div>` : "";
+
+  return `
+    <div class="page-body split">
+      <nav class="master" aria-label="Appareils lumineux" data-scroll="lighting-list">
+        ${devs.map((x) => {
+          const c = deviceCfg(x.info.id);
+          return masterItem({
+            act: "pane-tab", data: { store: "lightingDev", id: x.info.id }, active: x === d,
+            name: x.info.model, sub: c.enabled ? MODE_LABEL[(c.mode && c.mode.mode) || "global"] || "Effet global" : "Autonome",
+          });
+        }).join("")}
+      </nav>
+      <section class="card panel" aria-label="${esc(d.info.model)}">
+        <div class="panel-head">
+          <div>
+            <h2 class="card-title">${esc(d.info.model)}</h2>
+            <div class="card-desc">${esc(d.info.vendor)} · ${plural(zones.length, "zone", "zones")} · ${plural(totalLeds, "LED", "LEDs")}</div>
+          </div>
+          ${sw(!!cfg.enabled, "Piloté par OpenGear", "lgt-dev-en", { devId: id })}
+        </div>
+        ${targets.length > 1 ? paneTabs("lightingTarget", targets, target) : ""}
+        <div class="panel-scroll stack gap-4" data-scroll="lighting-${esc(id)}-${esc(target)}">${standalone}${body}</div>
+      </section>
+    </div>
+    ${advancedHint("L'enregistrement permanent en mémoire flash / EEPROM des effets matériels est disponible en mode Expert.")}`;
 }
 
 function lightingCanvas(devs) {
-  if (!devs.length) {
-    return emptyState("Aucun appareil à placer", "Branche un périphérique ou une carte mère compatible pour disposer son emplacement sur le bureau.");
-  }
-  const placements = (S.config && S.config.device_placements) || {};
   const selectedId = devs.some((d) => d.info.id === local.canvasSelectedId) ? local.canvasSelectedId : devs[0].info.id;
   local.canvasSelectedId = selectedId;
   const selDev = devs.find((d) => d.info.id === selectedId);
-  const selPl = placements[selectedId] || selDev.lighting.placement || { x: 0, y: 0, width: 1, height: 1, rotation_deg: 0 };
+  const selPl = placementOf(selectedId);
 
+  const coord = (label, field, min, max, value, fmt, step = 1) => sliderRow(label, { min, max, step, value, input: "label", change: "canvas-coord", data: { devId: selectedId, field, fmt }, display: fmt === "rot" ? `${value} °` : `${value} %` });
   return `
-    <div class="grid-stage canvas-layout">
-      <div class="card accent-cyan">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">Canevas du bureau</h2>
-            <div class="card-desc">Glisse et redimensionne chaque appareil pour que les vagues RGB traversent ton installation dans l'ordre réel.</div>
-          </div>
-          <button type="button" class="btn btn-sm btn-secondary" data-act="canvas-reset" data-dev-id="${esc(selectedId)}">Plein écran</button>
+    <div class="page-body split split-right">
+      <section class="card panel">
+        <div class="panel-head">
+          <div><h2 class="card-title">Ton bureau</h2><div class="card-desc">Place les appareils comme sur ton bureau : les effets les traversent dans le bon ordre.</div></div>
         </div>
         <div class="desk-canvas" id="desk-canvas">
           ${devs.map((d) => {
-            const pl = placements[d.info.id] || d.lighting.placement || { x: 0, y: 0, width: 1, height: 1, rotation_deg: 0 };
+            const pl = placementOf(d.info.id);
             const rot = num(pl.rotation_deg, 0);
             const isSel = d.info.id === selectedId;
             const dots = [];
@@ -368,21 +346,19 @@ function lightingCanvas(devs) {
               </div>`;
           }).join("")}
         </div>
-      </div>
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">${esc(selDev.info.model)}</h2>
-            <div class="card-desc">Position normalisée sur le bureau (0 à 100 %).</div>
-          </div>
+      </section>
+      <section class="card panel">
+        <div class="panel-head">
+          <h2 class="card-title">${esc(selDev.info.model)}</h2>
         </div>
-        <div class="stack gap-10px">
-          ${sliderRow("Position X", { min: 0, max: 95, step: 1, value: Math.round(selPl.x * 100), input: "label", change: "canvas-coord", data: { devId: selectedId, field: "x", fmt: "pct100" }, display: `${Math.round(selPl.x * 100)} %` })}
-          ${sliderRow("Position Y", { min: 0, max: 95, step: 1, value: Math.round(selPl.y * 100), input: "label", change: "canvas-coord", data: { devId: selectedId, field: "y", fmt: "pct100" }, display: `${Math.round(selPl.y * 100)} %` })}
-          ${sliderRow("Largeur", { min: 5, max: 100, step: 1, value: Math.round(selPl.width * 100), input: "label", change: "canvas-coord", data: { devId: selectedId, field: "width", fmt: "pct100" }, display: `${Math.round(selPl.width * 100)} %` })}
-          ${sliderRow("Hauteur", { min: 5, max: 100, step: 1, value: Math.round(selPl.height * 100), input: "label", change: "canvas-coord", data: { devId: selectedId, field: "height", fmt: "pct100" }, display: `${Math.round(selPl.height * 100)} %` })}
-          ${sliderRow("Rotation", { min: -180, max: 180, step: 5, value: Math.round(num(selPl.rotation_deg, 0)), input: "label", change: "canvas-coord", data: { devId: selectedId, field: "rotation_deg", fmt: "rot" }, display: `${Math.round(num(selPl.rotation_deg, 0))} °` })}
+        <div class="stack slider-stack">
+          ${coord("Rotation", "rotation_deg", -180, 180, Math.round(num(selPl.rotation_deg, 0)), "rot", 5)}
+          ${coord("Position X", "x", 0, 95, Math.round(selPl.x * 100), "pct100")}
+          ${coord("Position Y", "y", 0, 95, Math.round(selPl.y * 100), "pct100")}
+          ${coord("Largeur", "width", 5, 100, Math.round(selPl.width * 100), "pct100")}
+          ${coord("Hauteur", "height", 5, 100, Math.round(selPl.height * 100), "pct100")}
         </div>
-      </div>
+        <button type="button" class="btn btn-sm btn-secondary" data-act="canvas-reset" data-dev-id="${esc(selectedId)}">Occuper tout l'espace</button>
+      </section>
     </div>`;
 }

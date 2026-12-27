@@ -43,6 +43,11 @@ class HarnessHandler(SimpleHTTPRequestHandler):
             return
         super().do_GET()
 
+    def end_headers(self) -> None:
+        # The UI is edited live while reviewing: never let the browser serve a stale file.
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def log_message(self, format: str, *args) -> None:
         pass
 

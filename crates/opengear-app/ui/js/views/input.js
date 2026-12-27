@@ -1,7 +1,7 @@
-import { BTN_NAMES, ICONS, MACRO_PRESETS, arr, domId, esc, fmtHz, num, plural } from "../utils.js";
+import { BTN_NAMES, ICONS, MACRO_PRESETS, arr, domId, esc, fmtHz, num } from "../utils.js";
 import { rpc } from "../ipc.js";
-import { S, codeLabel, getDraft, isExpert, keyLabel, local, mouseImage } from "../state.js";
-import { advancedHint, emptyState, expertTag, keyboardSetup, pageHeader, renderKeyboard, seg, settingInline, sliderRow, subtabs, sw } from "../components.js";
+import { S, codeLabel, getDraft, isExpert, keyLabel, local, mouseImage, targetLabel } from "../state.js";
+import { advancedHint, emptyState, keyboardSetup, masterItem, pageHeader, renderKeyboard, seg, settingInline, settingRow, sliderRow, subtabs, sw, switchRow } from "../components.js";
 
 // Physical positions; the hint shows what the key types on the active Windows layout.
 const SOCD_PADS = [
@@ -25,7 +25,7 @@ export function startSocdPolling() {
       socdLive = await rpc("input_socd_live", {});
       const note = document.getElementById("socd-live-note");
       if (note && socdLive && socdLive.engine_running === false) {
-        note.textContent = "Moteur clavier arrêté : active « Moteur d'entrée actif » en haut de la page.";
+        note.textContent = "Remappages en pause : réactive-les en haut de la page pour tester.";
       }
       refreshSocdPads();
     } catch (_) {
@@ -47,114 +47,128 @@ function refreshSocdPads() {
 export function viewInput() {
   const prof = S.config.profile;
   const items = [
-    { id: "keys", label: "Touches & macros" },
+    { id: "keys", label: "Clavier" },
+    { id: "mouse", label: "Souris" },
     { id: "esports", label: "Mode compétition" },
-    { id: "mouse", label: "Boutons de souris" },
   ];
-  const cur = local.sub.input;
-  let body;
-  if (cur === "esports") body = inputEsports();
-  else if (cur === "mouse") body = inputMouse();
-  else body = inputKeys();
+  const cur = items.some((x) => x.id === local.sub.input) ? local.sub.input : "keys";
+  const body = cur === "esports" ? inputEsports() : cur === "mouse" ? inputMouse() : inputKeys();
   return `
-    ${pageHeader("Touches & Macros", `Profil « ${esc(prof.name || S.config.active_profile || "")} »`,
-      `${sw(!!S.input_running, "Moteur d'entrée actif", "input-engine")}
-       ${sw(!!prof.win_lock, "Bloquer la touche Windows", "input-winlock")}`, "purple")}
-    ${!S.input_running && cur !== "mouse" ? `<div class="alert info"><span class="alert-icon">${ICONS.info}</span><div class="grow"><div class="alert-title">Le moteur d'entrée est arrêté</div><div class="muted">Les remappages, macros et le mode compétition ne s'appliquent que lorsque le moteur d'entrée est actif.</div></div><button type="button" class="btn btn-sm btn-primary" data-act="input-engine-on">Démarrer le moteur</button></div>` : ""}
-    ${subtabs("input", items, cur)}
+    ${pageHeader("Touches et macros", {
+      tabs: subtabs("input", items, cur),
+      actions: `${sw(!!prof.win_lock, "Bloquer Windows", "input-winlock")}${sw(!!S.input_running, "Remappages actifs", "input-engine")}`,
+    })}
+    ${!S.input_running ? `<div class="alert info"><span class="alert-icon">${ICONS.info}</span><div class="grow">Remappages en pause : touches modifiées, macros et mode compétition ne s'appliquent pas.</div><button type="button" class="btn btn-sm btn-primary" data-act="input-engine-on">Réactiver</button></div>` : ""}
     ${body}`;
+}
+
+const layerSeg = () => seg([["base", "Principale"], ["fn", "Fn"]], local.activeLayer || "base", "input-layer");
+
+const keyOptions = (sel) => S.bindable_keys.map((k) => `<option value="${esc(k)}" ${k === sel ? "selected" : ""}>${esc(keyLabel(k))}</option>`).join("");
+
+/** Steps shared by keyboard and mouse macros (`local.macroSteps`). */
+function macroEditor() {
+  const rec = S.system_prefs.macro_recording;
+  return `
+    <div class="macro-log scroll-y selectable" aria-live="polite">
+      ${rec
+        ? `<span class="txt-rog">Enregistrement en cours : tape ta combinaison puis clique sur « Arrêter ».</span>`
+        : local.macroSteps.map((st) => `<span class="macro-step">${st.down ? "↓" : "↑"} ${esc(keyLabel(st.key))} <span class="muted small">${num(st.delay_ms)} ms</span></span>`).join("") || `<span class="muted">Aucune étape. Enregistre au clavier ou ajoute-les une par une.</span>`}
+    </div>
+    <div class="row">
+      ${rec
+        ? `<button type="button" class="btn btn-sm btn-danger" data-act="rec-stop">Arrêter</button>`
+        : `<button type="button" class="btn btn-sm btn-secondary" data-act="rec-start">Enregistrer au clavier</button>`}
+      <span class="spacer"></span>
+      <select id="mac-step-key" class="og-select auto" aria-label="Touche à ajouter">${keyOptions("")}</select>
+      <label class="row muted small" for="mac-step-ms"><input id="mac-step-ms" type="number" class="og-input w-60" value="15" min="0" /> ms</label>
+      <button type="button" class="btn btn-sm btn-secondary" data-act="macro-add">Ajouter l'étape</button>
+      <button type="button" class="btn btn-sm btn-ghost" data-act="macro-clear">Tout effacer</button>
+    </div>`;
 }
 
 function inputKeys() {
   const prof = S.config.profile;
-  const sp = S.system_prefs;
   const layer = local.activeLayer || "base";
-  const layerMap = layer === "base" ? (prof.bindings || {}) : ((prof.layers && prof.layers[layer]) || {});
-  const bindings = Object.entries(layerMap);
+  const bindings = Object.entries(layer === "base" ? (prof.bindings || {}) : ((prof.layers && prof.layers[layer]) || {}));
   const kb = arr(S.device_list).find((d) => d.info.kind === "keyboard") || null;
   if (!arr(S.keyboard && S.keyboard.keys).length) {
-    return `${keyboardSetup()}${emptyState("Disposition du clavier indisponible", "Sélectionne un format de clavier ci-dessus ou branche un clavier puis relance la recherche.", `<button type="button" class="btn btn-primary" data-act="rescan">Relancer la recherche</button>`)}`;
+    return `<div class="page-body stack gap-4">${keyboardSetup()}${emptyState("Disposition du clavier indisponible", "Sélectionne un format de clavier ci-dessus ou branche un clavier puis relance la recherche.", `<button type="button" class="btn btn-primary" data-act="rescan">Relancer la recherche</button>`)}</div>`;
   }
-  const ex = isExpert();
-  const keyOpts = (sel) => S.bindable_keys.map((k) => `<option value="${esc(k)}" ${k === sel ? "selected" : ""}>${esc(keyLabel(k))}</option>`).join("");
+  const keyName = esc(keyLabel(local.selectedKeyId));
+  const tabs = [
+    ["remap", "Remplacer"],
+    ["taphold", "Court / long"],
+    ["text", "Texte"],
+    ["macro", "Macro"],
+    ...(layer === "base" ? [["layer", "Couche Fn"]] : []),
+  ];
+  const tab = tabs.some(([id]) => id === local.keyActionTab) ? local.keyActionTab : "remap";
+  const forms = {
+    remap: () => [
+      settingRow("Nouvelle touche", `<select id="mac-remap" class="og-select auto">${keyOptions("F13")}</select>`, { forId: "mac-remap" }),
+      `<button type="button" class="btn btn-ghost" data-act="bind-disable">Désactiver la touche</button>
+       <button type="button" class="btn btn-primary" data-act="bind-remap">Remplacer ${keyName}</button>`,
+    ],
+    taphold: () => [
+      `${settingRow("Appui court", `<select id="mac-th-tap" class="og-select auto">${keyOptions("ESC")}</select>`, { forId: "mac-th-tap" })}
+       ${settingRow("Appui long", `<select id="mac-th-hold" class="og-select auto">${keyOptions("LCTRL")}</select>`, { forId: "mac-th-hold" })}
+       ${settingRow("Durée d'un appui long", `<input id="mac-th-ms" type="number" class="og-input w-70" min="50" max="1000" value="200" /><span class="muted small">ms</span>`, { forId: "mac-th-ms" })}`,
+      `<button type="button" class="btn btn-primary" data-act="bind-taphold">Assigner à ${keyName}</button>`,
+    ],
+    text: () => [
+      settingRow("Texte à taper", `<input id="mac-text" class="og-input" placeholder="Ex. : gg wp" />`, { forId: "mac-text" }),
+      `<button type="button" class="btn btn-primary" data-act="bind-text">Assigner à ${keyName}</button>`,
+    ],
+    macro: () => [
+      `<div class="row-nowrap">
+         <input id="mac-name" class="og-input grow" value="Macro 1" aria-label="Nom" />
+         <select id="mac-mode" class="og-select auto" aria-label="Lecture">
+           <option value="once">Une fois</option>
+           <option value="while_held">Tant que la touche est maintenue</option>
+           <option value="toggle">Marche / arrêt à chaque appui</option>
+         </select>
+       </div>
+       ${macroEditor()}`,
+      `<button type="button" class="btn btn-primary" data-act="bind-macro">Assigner la macro à ${keyName}</button>`,
+    ],
+    layer: () => [
+      `<div class="muted">La couche Fn donne une deuxième fonction à chaque touche. Choisis comment ${keyName} l'active :</div>`,
+      `<button type="button" class="btn btn-secondary" data-act="bind-layer-toggle" data-layer="fn">Un appui active, un appui désactive</button>
+       <button type="button" class="btn btn-primary" data-act="bind-layer-hold" data-layer="fn">Tant que ${keyName} est maintenue</button>`,
+    ],
+  };
+  const [form, foot] = forms[tab]();
   return `
-    <div class="card mb-16">
-      <div class="row-between">
-        <div><strong>${ex ? "Couche active (Layers QMK/Fn)" : "Couche active (Fn)"}</strong><div class="muted small">Édite la couche principale ou la couche secondaire Fn, activable par maintien/bascule d'une touche ou d'un bouton souris.</div></div>
-        ${seg([["base", "Couche Base"], ["fn", "Couche Fn"]], layer, "input-layer", {}, "purple")}
-      </div>
-    </div>
-    ${keyboardSetup()}
-    ${renderKeyboard("macro", kb)}
-    <div class="grid-2 mt-16">
-      <div class="card">
-        <div class="card-head"><h2 class="card-title">Touche sélectionnée</h2><span class="pill purple">${esc(keyLabel(local.selectedKeyId))}${layer !== "base" ? ` · ${esc(layer)}` : ""}</span></div>
-        <div class="row">
-          <label class="field-label" for="mac-remap">Remplacer par</label>
-          <select id="mac-remap" class="og-select grow">${keyOpts("F13")}</select>
-          <button type="button" class="btn btn-primary btn-sm btn-action" data-act="bind-remap">Appliquer</button>
-        </div>
-        <div class="row mt-12">
-          <button type="button" class="btn btn-secondary btn-sm" data-act="bind-disable">Désactiver la touche</button>
-          <button type="button" class="btn btn-secondary btn-sm" data-act="bind-reset">Rétablir la touche d'origine</button>
-        </div>
-        ${layer === "base" ? `
-          <div class="row mt-8">
-            <button type="button" class="btn btn-secondary btn-sm" data-act="bind-layer-hold" data-layer="fn">Maintenir → Couche Fn</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-act="bind-layer-toggle" data-layer="fn">Basculer → Couche Fn</button>
-          </div>` : ""}
-        <div class="divider"></div>
-        <div class="row">
-          <span class="field-label">Appui court / Maintien</span>
-          <select id="mac-th-tap" class="og-select auto" aria-label="Touche appui court">${keyOpts("ESC")}</select>
-          <select id="mac-th-hold" class="og-select auto" aria-label="Touche maintien">${keyOpts("LCTRL")}</select>
-          <input id="mac-th-ms" type="number" class="og-input w-68" min="50" max="1000" value="200" aria-label="Seuil ms" />
-          <button type="button" class="btn btn-secondary btn-sm" data-act="bind-taphold">${ex ? "Tap-Hold" : "Appui court / long"}</button>
-        </div>
-        <div class="divider"></div>
-        <div class="row">
-          <label class="field-label" for="mac-text">Taper un texte</label>
-          <input id="mac-text" class="og-input grow" placeholder="Ex. : gg wp" />
-          <button type="button" class="btn btn-secondary btn-sm btn-action" data-act="bind-text">Assigner</button>
-        </div>
-        <div class="divider"></div>
-        <div class="row-between">
-          <span class="field-label">Macro en plusieurs étapes</span>
-          ${sp.macro_recording
-            ? `<button type="button" class="btn btn-sm btn-danger" data-act="rec-stop">Arrêter l'enregistrement</button>`
-            : `<button type="button" class="btn btn-sm btn-primary" data-act="rec-start">Enregistrer en direct</button>`}
-        </div>
-        <div class="row mt-8">
-          <input id="mac-name" class="og-input w-120" value="Macro 1" aria-label="Nom de la macro" />
-          <select id="mac-mode" class="og-select auto" aria-label="Mode de lecture">
-            <option value="once">Une fois</option>
-            <option value="while_held">Tant que maintenu</option>
-            <option value="toggle">Bascule On/Off</option>
-          </select>
-          <select id="mac-step-key" class="og-select auto" aria-label="Touche à ajouter">${keyOpts("")}</select>
-          <input id="mac-step-ms" type="number" class="og-input w-70" value="15" min="0" aria-label="Délai en millisecondes" />
-          <button type="button" class="btn btn-secondary btn-sm" data-act="macro-add">Ajouter</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-act="macro-clear">Vider</button>
-        </div>
-        <div class="mono muted mt-12 scroll-y selectable macro-log" aria-live="polite">
-          ${sp.macro_recording
-            ? `<span class="txt-rog-soft fw-700">Enregistrement en cours… tape ta combinaison puis clique sur « Arrêter l'enregistrement ».</span>`
-            : local.macroSteps.map((st, i) => `${i + 1}. ${st.down ? "Appui  " : "Relâche"} ${esc(st.key)} (${num(st.delay_ms)} ms)`).join("<br/>") || "Aucune étape pour l'instant."}
-        </div>
-        <button type="button" class="btn btn-primary btn-sm mt-12" data-act="bind-macro">Assigner la macro à ${esc(keyLabel(local.selectedKeyId))}</button>
-      </div>
-      <div class="card">
-        <div class="card-head"><h2 class="card-title">Touches modifiées</h2><span class="pill">${plural(bindings.length, "règle", "règles")}</span></div>
-        ${bindings.length === 0 ? `<div class="muted">Aucune touche modifiée sur ce profil. Clique sur une touche du clavier ci-dessus pour commencer.</div>` : `
-          <div class="table-scroll"><table class="meta-table">
-            <thead><tr><th>Touche</th><th>Action</th><th><span class="sr-only">Supprimer</span></th></tr></thead>
-            <tbody>
-              ${bindings.map(([k, act]) => `<tr><td class="mono txt-cyan fw-700" title="${esc(k)}">${esc(keyLabel(k))}</td><td>${esc(describeAction(act))}</td><td class="txt-r"><button type="button" class="btn btn-sm btn-secondary" data-act="bind-remove" data-key="${esc(k)}" aria-label="Supprimer la règle ${esc(keyLabel(k))}">Supprimer</button></td></tr>`).join("")}
-            </tbody>
-          </table></div>`}
+    <div class="page-body stage-body">
+      ${keyboardSetup()}
+      ${renderKeyboard("macro", kb, { actions: `<div class="row"><span class="muted small">Point orange = touche modifiée</span>${layerSeg()}</div>` })}
+      <div class="stage-panels two">
+        <section class="card panel">
+          <div class="panel-head">
+            <h2 class="card-title">Touche ${keyName}${layer !== "base" ? " · Fn" : ""}</h2>
+            <button type="button" class="btn btn-sm btn-ghost" data-act="bind-reset">Rétablir</button>
+          </div>
+          <div>${seg(tabs, tab, "key-action-tab")}</div>
+          <div class="panel-scroll stack" data-scroll="key-form-${tab}">${form}</div>
+          <div class="panel-foot">${foot}</div>
+        </section>
+        <section class="card panel">
+          <div class="panel-head"><h2 class="card-title">Touches modifiées</h2><span class="muted small">${bindings.length || ""}</span></div>
+          <div class="panel-scroll list" data-scroll="key-list">
+            ${bindings.map(([k, act]) => bindingRow(keyLabel(k), act, `data-act="bind-remove" data-key="${esc(k)}"`)).join("") || `<div class="muted">Aucune touche modifiée sur ce profil. Clique une touche du clavier pour commencer.</div>`}
+          </div>
+        </section>
       </div>
     </div>`;
 }
+
+const bindingRow = (name, act, removeAttrs) => `
+  <div class="list-row">
+    <strong class="bind-key">${esc(name)}</strong>
+    <span class="muted grow ellipsis">${esc(describeAction(act))}</span>
+    <button type="button" class="btn btn-sm btn-ghost" ${removeAttrs} aria-label="Supprimer la règle ${esc(name)}">Supprimer</button>
+  </div>`;
 
 function macroModeLabel(m) {
   if (m === "while_held") return "Tant que maintenu";
@@ -162,10 +176,6 @@ function macroModeLabel(m) {
   return "Une fois";
 }
 
-function targetLabel(t) {
-  const m = arr(S.bindable_mouse_targets).find((x) => x.id === t);
-  return m ? m.label : keyLabel(t);
-}
 
 function describeAction(act) {
   if (!act) return "Action";
@@ -173,189 +183,148 @@ function describeAction(act) {
   if (act.type === "Disable") return "Désactivée";
   if (act.type === "Text") return `Texte « ${act.text} »`;
   if (act.type === "Macro") return `Macro « ${act.name} » (${arr(act.steps).length} étapes · ${macroModeLabel(act.mode)})`;
-  if (act.type === "LayerHold") return `Maintien couche « ${act.layer} »`;
-  if (act.type === "LayerToggle") return `Bascule couche « ${act.layer} »`;
-  if (act.type === "TapHold") return `Court: ${targetLabel(act.tap_key)} / Long (${num(act.threshold_ms, 200)} ms): ${targetLabel(act.hold_key)}`;
+  if (act.type === "LayerHold") return `Couche ${act.layer} tant que maintenue`;
+  if (act.type === "LayerToggle") return `Active / désactive la couche ${act.layer}`;
+  if (act.type === "TapHold") return `Court : ${targetLabel(act.tap_key)} · long (${num(act.threshold_ms, 200)} ms) : ${targetLabel(act.hold_key)}`;
   return String(act.type || "Action");
 }
 
-function flashtapCard() {
+/** Keyboards that resolve opposing keys themselves, or a one-line reason why none does. */
+function flashtapRows() {
   const kbs = arr(S.device_list).filter((d) => arr(d.settings).some((s) => s.id === "hw_socd"));
-  if (!kbs.length) {
-    const kb = arr(S.device_list).find((d) => d.info.kind === "keyboard");
-    return kb && arr(kb.settings).length
-      ? `<div class="card mb-16"><div class="muted">FlashTap matériel non détecté sur ${esc(kb.info.model)} : ce firmware n'expose pas de réglage FlashTap reconnu. Le Snap Tap logiciel ci-dessous reste disponible.</div></div>`
-      : "";
+  if (kbs.length) {
+    return kbs.map((d) => settingInline(d.info.id, "hw_socd", { label: "Le faire dans le clavier (FlashTap)", help: "Le clavier s'en charge, sans passer par Windows. Remplace la version logicielle." })).join("");
   }
-  return `
-    <div class="card accent-purple mb-16">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title">FlashTap matériel <span class="pill amber">Expérimental</span></h2>
-          <div class="card-desc">La priorité entre touches opposées est gérée <strong>dans le clavier</strong> : rien n'est injecté dans Windows, donc invisible pour les anti-triche (contrairement au Snap Tap logiciel ci-dessous). Les touches concernées sont celles définies par le firmware du clavier.</div>
-        </div>
-      </div>
-      <div class="stack gap-10px">
-        ${kbs.map((d) => {
-          const s = d.settings.find((x) => x.id === "hw_socd");
-          return `
-            <div class="row-between">
-              ${settingInline(d.info.id, "hw_socd", { label: `${d.info.model} — FlashTap ${s && s.value ? "actif" : "inactif"}` })}
-            </div>`;
-        }).join("")}
-        <div class="muted">Activer le FlashTap coupe automatiquement le Snap Tap logiciel. Vérifie le résultat avec le testeur juste en dessous.</div>
-      </div>
-    </div>`;
-}
-
-function socdTesterCard() {
-  return `
-    <div class="card mb-16">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title">Testeur de touches opposées</h2>
-          <div class="card-desc">Les pastilles montrent ce que <strong>tes jeux et applications reçoivent</strong>, vu par le moteur clavier. Ouvre le Bloc-notes de test, garde OpenGear visible à côté, puis tape <strong>dans le Bloc-notes</strong> : maintiens Gauche, appuie sur Droite. Avec le Snap Tap actif, seule la dernière doit rester allumée ; relâche-la et la première doit se rallumer.</div>
-        </div>
-        <button type="button" class="btn btn-sm btn-primary" data-act="open-test-window">Ouvrir le Bloc-notes de test</button>
-      </div>
-      <div class="socd-pads" role="group" aria-label="Touches reçues par les applications">
-        ${SOCD_PADS.map(([code, label]) => `<div class="socd-pad" data-socd-pad="${code}" aria-pressed="false"><strong>${label}</strong><span class="muted">Touche ${esc(codeLabel(code))}</span></div>`).join("")}
-      </div>
-      <div id="socd-live-note" class="muted mt-16">Les frappes faites dans la fenêtre d'OpenGear elle-même ne passent pas par le moteur clavier : teste dans une autre fenêtre.</div>
-    </div>`;
+  const kb = arr(S.device_list).find((d) => d.info.kind === "keyboard");
+  return kb && arr(kb.settings).length ? `<div class="set-help">${esc(kb.info.model)} ne propose pas de réglage FlashTap : la version logicielle suffit.</div>` : "";
 }
 
 function inputEsports() {
   const prof = S.config.profile;
   const sp = S.system_prefs;
   const socd = prof.socd || { enabled: false, pairs: [], blocked_apps: [] };
-  const pairs = arr(socd.pairs);
   // The engine matches movement presets by physical position (scan codes): label them with
   // what those keys type on the active Windows layout.
   const lr = `${codeLabel("KeyA")}+${codeLabel("KeyD")}`;
   const fb = `${codeLabel("KeyW")}+${codeLabel("KeyS")}`;
-  const guess = pairs.length === 1 ? "qd_only" : "azerty";
-  const pairLabel = guess === "qd_only" ? lr : `${lr} · ${fb}`;
+  const guess = arr(socd.pairs).length === 1 ? "qd_only" : "azerty";
   const chatter = num(prof.key_chatter_ms);
   const mdeb = num(prof.mouse_debounce_ms);
   return `
-    ${flashtapCard()}
-    ${socdTesterCard()}
-    <div class="grid-2">
-      <div class="card accent-purple">
-        <div class="card-head">
-          <div><h2 class="card-title">${isExpert() ? "Snap Tap (SOCD)" : "Snap Tap (touches opposées)"}</h2><div class="card-desc">Quand deux touches opposées sont enfoncées, seule la dernière compte : contre-déplacements instantanés (${esc(pairLabel)}).</div></div>
-          <span class="pill ${socd.enabled ? (sp.socd_suspended ? "amber" : "emerald") : ""}"><span class="dot"></span>${socd.enabled ? (sp.socd_suspended ? "En pause (jeu protégé)" : "Actif") : "Désactivé"}</span>
+    <div class="page-body grid-2" data-scroll="esports">
+      <section class="card">
+        <div class="panel-head">
+          <div><h2 class="card-title">Contre-déplacement instantané</h2><div class="card-desc">Deux touches opposées enfoncées : seule la dernière compte. Aussi appelé Snap Tap ou SOCD.</div></div>
+          ${socd.enabled && sp.socd_suspended ? `<span class="pill amber"><span class="dot"></span>En pause : jeu protégé</span>` : ""}
         </div>
-        <div class="row-between">
-          ${sw(!!socd.enabled, "Activer Snap Tap", "socd-en")}
-          <select class="og-select auto" data-change="socd-preset" aria-label="Touches concernées">
+        ${switchRow(!!socd.enabled, "Activer", "socd-en")}
+        ${settingRow("Touches concernées", `
+          <select id="socd-preset" class="og-select auto" data-change="socd-preset">
             <option value="azerty" ${guess === "azerty" ? "selected" : ""}>Déplacements (${esc(lr)} et ${esc(fb)})</option>
             <option value="qd_only" ${guess === "qd_only" ? "selected" : ""}>Gauche / droite seulement (${esc(lr)})</option>
-          </select>
+          </select>`, { forId: "socd-preset" })}
+        ${settingRow("Mis en pause dans ces jeux", `
+          <input id="socd-blocked" class="og-input" value="${esc(arr(socd.blocked_apps).join(", "))}" placeholder="cs2.exe" />
+          <button type="button" class="btn btn-sm btn-secondary" data-act="socd-blocked">Valider</button>`, { forId: "socd-blocked", help: "Pour les anti-triche qui l'interdisent." })}
+        ${flashtapRows()}
+      </section>
+      <section class="card">
+        <div class="panel-head">
+          <div><h2 class="card-title">Testeur</h2><div class="card-desc">Ce que tes jeux reçoivent vraiment. Dans le bloc-notes de test, maintiens Gauche puis appuie sur Droite.</div></div>
+          <button type="button" class="btn btn-sm btn-secondary" data-act="open-test-window">Ouvrir le bloc-notes de test</button>
         </div>
-        <div class="divider"></div>
-        <div class="muted mb-6">Mis en pause automatiquement dans ces jeux (anti-triche) :</div>
-        <div class="row">
-          <input id="socd-blocked" class="og-input mono grow" value="${esc(arr(socd.blocked_apps).join(", "))}" placeholder="cs2.exe" aria-label="Jeux protégés" />
-          <button type="button" class="btn btn-sm btn-secondary" data-act="socd-blocked">Enregistrer</button>
+        <div class="socd-pads" role="group" aria-label="Touches reçues par les applications">
+          ${SOCD_PADS.map(([code, label]) => `<div class="socd-pad" data-socd-pad="${code}" aria-pressed="false"><strong>${esc(codeLabel(code))}</strong><span>${label}</span></div>`).join("")}
         </div>
-      </div>
-      <div class="card accent-cyan">
-        <div class="card-head">
-          <div><h2 class="card-title">Anti-rebond</h2><div class="card-desc">Filtre les doubles appuis involontaires (touches ou clics usés).</div></div>
-          <span class="pill cyan">Filtrés : ${num(sp.chatter_blocked)} touches · ${num(sp.mouse_dblclick_blocked)} clics</span>
+        <div id="socd-live-note" class="muted small mt-12">Les frappes dans OpenGear lui-même ne comptent pas : teste dans une autre fenêtre.</div>
+      </section>
+      <section class="card">
+        <div class="panel-head">
+          <div><h2 class="card-title">Anti-rebond</h2><div class="card-desc">Filtre les doubles appuis involontaires des touches ou clics usés.</div></div>
+          <span class="muted small">${num(sp.chatter_blocked)} touches · ${num(sp.mouse_dblclick_blocked)} clics filtrés</span>
         </div>
-        <div class="stack gap-10px">
-          ${sliderRow("Clavier", { id: "es-chatter", min: 0, max: 60, value: chatter, input: "label", change: "es-chatter", data: { fmt: "ms" }, display: chatter ? `${chatter} ms` : "Désactivé" })}
-          ${sliderRow("Clic souris", { id: "es-mdeb", min: 0, max: 60, value: mdeb, input: "label", change: "es-mdeb", data: { fmt: "ms" }, display: mdeb ? `${mdeb} ms` : "Désactivé" })}
+        ${sliderRow("Clavier", { id: "es-chatter", min: 0, max: 60, value: chatter, input: "label", change: "es-chatter", data: { fmt: "ms" }, display: chatter ? `${chatter} ms` : "Désactivé" })}
+        ${sliderRow("Clic souris", { id: "es-mdeb", min: 0, max: 60, value: mdeb, input: "label", change: "es-mdeb", data: { fmt: "ms" }, display: mdeb ? `${mdeb} ms` : "Désactivé" })}
+      </section>
+      <section class="card">
+        <div class="panel-head">
+          <div><h2 class="card-title">Test de clic</h2><div class="card-desc">Mesure l'intervalle entre deux clics pour repérer un bouton usé.</div></div>
+          <span class="muted small" id="es-click-res" aria-live="polite">Prêt</span>
         </div>
-        <div class="divider"></div>
-        <div class="row-nowrap">
-          <button type="button" class="btn btn-secondary btn-wrap grow btn-pad-lg" data-act="click-test">Clique ici rapidement pour mesurer l'intervalle entre deux clics</button>
-          <span class="pill mono min-w-110 justify-center" id="es-click-res" aria-live="polite">Prêt</span>
-        </div>
-      </div>
-    </div>`;
-}
-
-function softwareMouseCard() {
-  const prof = S.config.profile;
-  const layer = local.activeLayer || "base";
-  const layerMap = layer === "base" ? (prof.mouse_bindings || {}) : ((prof.mouse_layers && prof.mouse_layers[layer]) || {});
-  const mb = Object.entries(layerMap);
-  const btns = arr(S.bindable_mouse_buttons);
-  const selBtn = (btns[0] && btns[0].id) || "Back";
-  const targets = [
-    ...arr(S.bindable_mouse_targets).map((t) => `<option value="${esc(t.id)}">${esc(t.label)}</option>`),
-    ...arr(S.bindable_keys).map((k) => `<option value="${esc(k)}">${esc(keyLabel(k))}</option>`),
-  ].join("");
-  const btnLabel = (id) => (btns.find((b) => b.id === id) || {}).label || id;
-  return `
-    <div class="card mb-16">
-      <div class="row-between">
-        <div><strong>Couche souris active</strong><div class="muted small">Assignations de base ou activées quand la couche Fn est active (G-Shift).</div></div>
-        ${seg([["base", "Couche Base"], ["fn", "Couche Fn"]], layer, "input-layer", {}, "purple")}
-      </div>
-    </div>
-    <div class="grid-2 mb-16">
-      <div class="card accent-cyan">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">Boutons souris (remappage universel)</h2>
-            <div class="card-desc">Fonctionne avec toute souris (boutons latéraux, molette) sans écrire en flash et sans modifier le mouvement.</div>
-          </div>
-        </div>
-        <div class="row">
-          <label class="field-label" for="m-src-btn">Bouton</label>
-          <select id="m-src-btn" class="og-select grow">${btns.map((b) => `<option value="${esc(b.id)}" ${b.id === selBtn ? "selected" : ""}>${esc(b.label)}</option>`).join("")}</select>
-        </div>
-        <div class="row mt-12">
-          <label class="field-label" for="m-remap-target">Remplacer par</label>
-          <select id="m-remap-target" class="og-select grow">${targets}</select>
-          <button type="button" class="btn btn-primary btn-sm btn-action" data-act="m-bind-remap">Appliquer</button>
-        </div>
-        <div class="row mt-12">
-          <button type="button" class="btn btn-secondary btn-sm" data-act="m-bind-disable">Désactiver ce bouton</button>
-          ${layer === "base" ? `<button type="button" class="btn btn-secondary btn-sm" data-act="m-bind-layer-hold" data-layer="fn">Maintenir → Couche Fn</button>` : ""}
-        </div>
-        <div class="divider"></div>
-        <div class="row">
-          <label class="field-label" for="m-bind-text">Texte</label>
-          <input id="m-bind-text" class="og-input grow" placeholder="Ex. : /dance" />
-          <button type="button" class="btn btn-secondary btn-sm btn-action" data-act="m-bind-text">Assigner</button>
-        </div>
-        <div class="divider"></div>
-        <div class="row">
-          <label class="field-label" for="m-macro-mode">Macro</label>
-          <select id="m-macro-mode" class="og-select grow" aria-label="Mode macro souris">
-            <option value="once">Une fois</option>
-            <option value="while_held">Tant que maintenu</option>
-            <option value="toggle">Bascule On/Off</option>
-          </select>
-          <button type="button" class="btn btn-primary btn-sm" data-act="m-bind-macro">Assigner la macro (${arr(local.macroSteps).length} étapes)</button>
-        </div>
-      </div>
-      <div class="card">
-        <div class="card-head"><h2 class="card-title">Règles souris actives</h2><span class="pill">${plural(mb.length, "règle", "règles")}</span></div>
-        ${mb.length === 0 ? `<div class="muted">Aucun bouton de souris remappé sur ce profil.</div>` : `
-          <div class="table-scroll"><table class="meta-table">
-            <thead><tr><th>Bouton</th><th>Action</th><th><span class="sr-only">Supprimer</span></th></tr></thead>
-            <tbody>
-              ${mb.map(([btn, act]) => `<tr><td><strong>${esc(btnLabel(btn))}</strong></td><td>${esc(describeAction(act))}</td><td class="txt-r"><button type="button" class="btn btn-sm btn-secondary" data-act="m-bind-remove" data-button="${esc(btn)}">Supprimer</button></td></tr>`).join("")}
-            </tbody>
-          </table></div>`}
-      </div>
+        <button type="button" class="btn btn-secondary click-pad" data-act="click-test">Clique ici rapidement</button>
+      </section>
     </div>`;
 }
 
 function inputMouse() {
-  const swCard = softwareMouseCard();
-  const mice = arr(S.device_list).filter((d) => d.onboard && d.info.kind === "mouse");
-  if (!mice.length) {
-    return `${swCard}${emptyState("Aucune souris à mémoire embarquée détectée", "Les boutons latéraux et molette ci-dessus fonctionnent déjà avec toute souris. Pour éditer la mémoire flash d'une souris compatible, branche son câble ou récepteur.")}`;
-  }
-  return `${swCard}<div class="stack">${mice.map((dev) => cardOnboard(dev)).join("")}</div>`;
+  const prof = S.config.profile;
+  const layer = local.activeLayer || "base";
+  const map = layer === "base" ? (prof.mouse_bindings || {}) : ((prof.mouse_layers && prof.mouse_layers[layer]) || {});
+  const btns = arr(S.bindable_mouse_buttons);
+  if (!btns.length) return `<div class="page-body">${emptyState("Aucun bouton modifiable", "Branche une souris puis relance la recherche.")}</div>`;
+  const cur = btns.find((b) => b.id === local.selectedMouseBtn) || btns[0];
+  const bound = map[cur.id];
+  const tabs = [
+    ["remap", "Remplacer"],
+    ["text", "Texte"],
+    ["macro", "Macro"],
+    ...(layer === "base" ? [["layer", "Couche Fn"]] : []),
+  ];
+  const tab = tabs.some(([id]) => id === local.keyActionTab) ? local.keyActionTab : "remap";
+  const forms = {
+    remap: () => [
+      settingRow("Remplacer par", `
+        <select id="m-remap-target" class="og-select auto">
+          ${arr(S.bindable_mouse_targets).map((t) => `<option value="${esc(t.id)}">${esc(t.label)}</option>`).join("")}
+          ${keyOptions("")}
+        </select>`, { forId: "m-remap-target" }),
+      `<button type="button" class="btn btn-ghost" data-act="m-bind-disable">Désactiver ce bouton</button>
+       <button type="button" class="btn btn-primary" data-act="m-bind-remap">Remplacer</button>`,
+    ],
+    text: () => [
+      settingRow("Texte à taper", `<input id="m-bind-text" class="og-input" placeholder="Ex. : /dance" />`, { forId: "m-bind-text" }),
+      `<button type="button" class="btn btn-primary" data-act="m-bind-text">Assigner</button>`,
+    ],
+    macro: () => [
+      `${settingRow("Lecture", `
+        <select id="m-macro-mode" class="og-select auto">
+          <option value="once">Une fois</option>
+          <option value="while_held">Tant que le bouton est maintenu</option>
+          <option value="toggle">Marche / arrêt à chaque appui</option>
+        </select>`, { forId: "m-macro-mode" })}
+       ${macroEditor()}`,
+      `<button type="button" class="btn btn-primary" data-act="m-bind-macro">Assigner la macro</button>`,
+    ],
+    layer: () => [
+      `<div class="muted">La couche Fn s'active tant que ce bouton est maintenu.</div>`,
+      `<button type="button" class="btn btn-primary" data-act="m-bind-layer-hold" data-layer="fn">Utiliser comme touche Fn</button>`,
+    ],
+  };
+  const [form, foot] = forms[tab]();
+  const flashMouse = arr(S.device_list).find((d) => d.onboard && d.info.kind === "mouse");
+  return `
+    <div class="page-body split">
+      <nav class="master" aria-label="Boutons de la souris" data-scroll="mouse-btns">
+        ${btns.map((b) => masterItem({
+          act: "pane-tab", data: { store: "selectedMouseBtn", id: b.id }, active: b === cur,
+          name: b.label, sub: map[b.id] ? esc(describeAction(map[b.id])) : "D'origine",
+        })).join("")}
+      </nav>
+      <section class="card panel panel-auto">
+        <input type="hidden" id="m-src-btn" value="${esc(cur.id)}" />
+        <div class="panel-head">
+          <div><h2 class="card-title">${esc(cur.label)}</h2><div class="card-desc">${bound ? esc(describeAction(bound)) : "Fonctionne avec toute souris, sans toucher à sa mémoire interne."}</div></div>
+          <div class="row">
+            ${bound ? `<button type="button" class="btn btn-sm btn-ghost" data-act="m-bind-remove" data-button="${esc(cur.id)}">Rétablir</button>` : ""}
+            ${layerSeg()}
+          </div>
+        </div>
+        <div>${seg(tabs, tab, "key-action-tab")}</div>
+        <div class="panel-scroll stack" data-scroll="mouse-form-${tab}">${form}</div>
+        <div class="panel-foot">${foot}</div>
+        ${flashMouse ? `<div class="set-help">${esc(flashMouse.info.model)} garde aussi des boutons dans sa mémoire. <button type="button" class="link" data-act="open-device" data-key="dev:${esc(flashMouse.info.id)}" data-pane="memory">Mémoire de la souris</button></div>` : ""}
+      </section>
+    </div>`;
 }
 
 function mouseStage(dev, buttons, btnCount) {
@@ -370,8 +339,8 @@ function mouseStage(dev, buttons, btnCount) {
   };
   const callouts = [
     { idx: 0, id: "M1 · Gauche", ...proj(0, 41.5, 28), lx: 2, ly: 12 },
-    { idx: 1, id: "M2 · Droit", ...proj(1, 58.5, 28), lx: 72, ly: 12 },
-    { idx: 2, id: "M3 · Molette", ...proj(2, 50, 26), lx: 72, ly: 38 },
+    { idx: 1, id: "M2 · Droit", ...proj(1, 58.5, 28), lx: 68, ly: 12 },
+    { idx: 2, id: "M3 · Molette", ...proj(2, 50, 26), lx: 68, ly: 38 },
     { idx: 4, id: "M5 · Avant", ...proj(4, 33.5, 42), lx: 2, ly: 40 },
     { idx: 3, id: "M4 · Arrière", ...proj(3, 33.5, 53), lx: 2, ly: 66 },
   ].filter((c) => c.idx < btnCount);
@@ -382,8 +351,8 @@ function mouseStage(dev, buttons, btnCount) {
         <svg class="mouse-svg-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
           ${callouts.map((c) => {
             const on = sel === c.idx;
-            const endX = c.lx < 50 ? c.lx + 24 : c.lx;
-            return `<line x1="${c.px}" y1="${c.py}" x2="${endX}" y2="${c.ly + 6}" stroke="${on ? "#00D4FF" : "rgba(255,255,255,0.3)"}" stroke-width="${on ? 0.6 : 0.32}" vector-effect="non-scaling-stroke"/><circle cx="${c.px}" cy="${c.py}" r="1.25" fill="${on ? "#00D4FF" : "#cfd8ea"}"/>`;
+            const endX = c.lx < 50 ? c.lx + 30 : c.lx;
+            return `<line x1="${c.px}" y1="${c.py}" x2="${endX}" y2="${c.ly + 6}" stroke="${on ? "#EDEDEF" : "rgba(255,255,255,0.22)"}" stroke-width="${on ? 0.6 : 0.32}" vector-effect="non-scaling-stroke"/><circle cx="${c.px}" cy="${c.py}" r="1.25" fill="${on ? "#EDEDEF" : "#8B8B94"}"/>`;
           }).join("")}
         </svg>
         ${callouts.map((c) => `
@@ -396,101 +365,76 @@ function mouseStage(dev, buttons, btnCount) {
     </div>`;
 }
 
-export function cardOnboard(dev) {
+/** Profiles stored in the device itself. Editing stays a local draft until the explicit flash write. */
+export function onboardPane(dev) {
   const id = dev.info.id;
   const did = domId(id);
   const ob = dev.onboard && dev.onboard.info;
   const profiles = arr(dev.onboard && dev.onboard.profiles);
   const presets = arr(dev.onboard && dev.onboard.button_presets).length ? dev.onboard.button_presets : arr(S.button_presets);
   if (!ob || !profiles.length) {
-    return `<div class="card"><h2 class="card-title">${esc(dev.info.model)}</h2><div class="muted mt-8">Cet appareil n'expose pas de profils embarqués modifiables : ses boutons gardent leur fonction d'usine.</div></div>`;
+    return `<div class="muted">Cet appareil n'expose pas de profils embarqués modifiables : ses boutons gardent leur fonction d'usine.</div>`;
   }
   const d = getDraft(dev);
   const p = d.profile;
   const btns = p.buttons;
   const btnCount = Math.max(btns.length, num(ob.button_count, 5));
-  const ex = isExpert();
-  const selIdx = d.idx;
-  const sel = local.btnSel[id] || 0;
-  const profSeg = profiles.map((pr, idx) => [idx, `Profil ${num(pr.slot, idx + 1)}${pr.slot === ob.active_profile ? " (actif)" : ""}`]);
-  if (!ex || !ob.writable) {
+  const isMouse = dev.info.kind === "mouse";
+  if (!isExpert() || !ob.writable) {
     return `
-      <div class="card">
-        <div class="card-head"><div><h2 class="card-title">${esc(dev.info.model)}</h2><div class="card-desc">Profils enregistrés dans l'appareil</div></div></div>
-        <div class="${dev.info.kind === "mouse" ? "grid-stage" : ""}">
-          ${dev.info.kind === "mouse" ? mouseStage(dev, btns, btnCount) : ""}
-          <div class="stack">
-            <div class="list">
-              ${profiles.map((pr, idx) => `
-                <div class="list-row ${pr.slot === ob.active_profile ? "active" : ""}">
-                  <div><strong>${esc(pr.name || `Profil ${num(pr.slot, idx + 1)}`)}</strong><div class="muted small">${arr(pr.dpi_stages).map((v) => num(v)).join(" / ")}${arr(pr.dpi_stages).length ? " DPI · " : ""}${pr.report_rate_hz ? fmtHz(num(pr.report_rate_hz)) : ""}</div></div>
-                  ${pr.slot === ob.active_profile ? `<span class="pill cyan"><span class="dot"></span>Actif</span>` : `<button type="button" class="btn btn-sm btn-secondary" data-act="ob-activate" data-id="${esc(id)}" data-slot="${num(pr.slot)}">Activer</button>`}
-                </div>`).join("")}
-            </div>
-            ${ob.writable ? advancedHint("La modification des boutons et l'écriture des profils et macros se font en mode Expert.") : ""}
-          </div>
+      <div class="${isMouse ? "onboard" : ""}">
+        ${isMouse ? mouseStage(dev, btns, btnCount) : ""}
+        <div class="list">
+          ${profiles.map((pr, idx) => `
+            <div class="list-row ${pr.slot === ob.active_profile ? "active" : ""}">
+              <div class="grow"><strong>${esc(pr.name || `Profil ${num(pr.slot, idx + 1)}`)}</strong><div class="muted small">${arr(pr.dpi_stages).map((v) => num(v)).join(" / ")}${arr(pr.dpi_stages).length ? " DPI · " : ""}${pr.report_rate_hz ? fmtHz(num(pr.report_rate_hz)) : ""}</div></div>
+              ${pr.slot === ob.active_profile ? `<span class="muted small">Actif</span>` : `<button type="button" class="btn btn-sm btn-secondary" data-act="ob-activate" data-id="${esc(id)}" data-slot="${num(pr.slot)}">Activer</button>`}
+            </div>`).join("")}
+          ${ob.writable ? advancedHint("La modification des boutons et l'écriture des profils et macros se font en mode Expert.") : ""}
         </div>
       </div>`;
   }
+  const sel = Math.min(local.btnSel[id] || 0, btnCount - 1);
+  const cur = btns[sel] || { hex: "", label: "Standard" };
+  const known = presets.some((bp) => bp.hex === cur.hex);
+  const profSeg = profiles.map((pr, idx) => [idx, `Profil ${num(pr.slot, idx + 1)}${pr.slot === ob.active_profile ? " (actif)" : ""}`]);
   return `
-    <div class="card expert-card">
-      <div class="card-head">
-        <div><h2 class="card-title">${esc(dev.info.model)} — mémoire embarquée ${expertTag()}</h2><div class="card-desc">Les modifications restent en brouillon tant que tu ne les écris pas dans l'appareil.${d.dirty ? ` <strong class="txt-amber">Brouillon modifié.</strong>` : ""}</div></div>
-        ${settingInline(id, "logitech.onboard_mode", { label: "Mode" })}
-      </div>
-      <div class="grid-stage">
-        ${mouseStage(dev, btns, btnCount)}
-        <div class="stack">
-          <div class="row-between">
-            ${seg(profSeg, selIdx, "ob-prof-sel", { id })}
-            <button type="button" class="btn btn-sm btn-secondary" data-act="ob-activate" data-id="${esc(id)}" data-slot="${num(p.slot)}">Activer ce profil</button>
+    <div class="onboard">
+      ${mouseStage(dev, btns, btnCount)}
+      <div class="stack gap-4">
+        <div class="row-between">
+          ${seg(profSeg, d.idx, "ob-prof-sel", { id })}
+          ${p.slot === ob.active_profile ? "" : `<button type="button" class="btn btn-sm btn-secondary" data-act="ob-activate" data-id="${esc(id)}" data-slot="${num(p.slot)}">Activer ce profil</button>`}
+        </div>
+        ${p.crc_valid === false ? `<div class="small txt-amber">Ce profil semble abîmé : relis la souris avant d'écrire.</div>` : ""}
+        <div>
+          ${settingRow(
+            `<select class="og-select auto" data-change="mbtn-sel" data-id="${esc(id)}" aria-label="Bouton">${Array.from({ length: btnCount }, (_, b) => `<option value="${b}" ${b === sel ? "selected" : ""}>${esc(BTN_NAMES[b] || `Bouton M${b + 1}`)}</option>`).join("")}</select>`,
+            `<select id="btn-${did}-${sel}" class="og-select auto" data-change="draft-btn" data-id="${esc(id)}" data-btn="${sel}" aria-label="Fonction du bouton">
+              ${!known ? `<option value="${esc(cur.hex)}" selected>${esc(cur.label)}</option>` : ""}
+              ${presets.map((bp) => `<option value="${esc(bp.hex)}" ${bp.hex === cur.hex ? "selected" : ""}>${esc(bp.label)}</option>`).join("")}
+            </select>`)}
+          ${settingRow("Fréquence", seg([125, 250, 500, 1000].map((hz) => [hz, fmtHz(hz)]), p.report_rate_hz, "draft-hz", { id }))}
+          ${ob.macros_supported ? settingRow(`Macro sur M${sel + 1}`, `
+            <select id="macro-preset-${did}" class="og-select auto">${Object.entries(MACRO_PRESETS).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("")}</select>
+            <button type="button" class="btn btn-secondary btn-sm" data-act="ob-flash-macro" data-id="${esc(id)}">Écrire la macro</button>`, { forId: `macro-preset-${did}` }) : ""}
+        </div>
+        <div>
+          <div class="field-label mb-6">Paliers DPI</div>
+          <div class="dpi-stages">
+            ${p.dpi_stages.map((v, st) => `
+              <div class="dpi-stage">
+                <button type="button" class="dpi-stage-pick" data-act="ob-test-stage" data-id="${esc(id)}" data-stage="${st}" title="Essayer ce palier">Palier ${st + 1}</button>
+                <label class="dpi-stage-val"><input type="number" min="100" max="32000" step="50" value="${num(v)}" data-input="draft-touch" data-change="draft-stage-dpi" data-id="${esc(id)}" data-stage="${st}" aria-label="DPI du palier ${st + 1}" /></label>
+                <label class="dpi-stage-def"><input type="radio" class="accent-cyan-ctl" name="def-dpi-${did}" value="${st}" ${num(p.default_dpi_idx) === st ? "checked" : ""} data-change="draft-def-dpi" data-id="${esc(id)}" />Départ</label>
+              </div>`).join("")}
           </div>
-          <div class="muted small">Emplacement ${esc(p.sector_addr || "—")} · ${p.from_rom ? "ROM d'usine" : "Flash"}${p.crc_valid != null ? (p.crc_valid ? " · intégrité vérifiée" : " · intégrité à vérifier") : ""}</div>
-          <div>
-            <div class="field-label mb-6">Paliers DPI (le point indique le palier par défaut)</div>
-            <div class="stack gap-6px">
-              ${p.dpi_stages.map((v, st) => `
-                <div class="row-nowrap">
-                  <input type="radio" class="accent-cyan-ctl" name="def-dpi-${did}" value="${st}" ${num(p.default_dpi_idx) === st ? "checked" : ""} data-change="draft-def-dpi" data-id="${esc(id)}" aria-label="Palier ${st + 1} par défaut" />
-                  <span class="muted w-60">Palier ${st + 1}</span>
-                  <input type="number" class="og-input narrow" min="100" max="32000" step="50" value="${num(v)}" data-change="draft-stage-dpi" data-id="${esc(id)}" data-stage="${st}" aria-label="DPI du palier ${st + 1}" />
-                  <button type="button" class="btn btn-sm btn-secondary" data-act="ob-test-stage" data-id="${esc(id)}" data-stage="${st}">Tester</button>
-                </div>`).join("")}
-            </div>
-          </div>
-          <div>
-            <div class="field-label mb-6">Boutons</div>
-            <div class="stack gap-6px">
-              ${Array.from({ length: btnCount }, (_, b) => {
-                const cur = btns[b] || { hex: "", label: "Standard" };
-                const known = presets.some((bp) => bp.hex === cur.hex);
-                return `
-                  <div class="row-nowrap ${sel === b ? "row-highlight" : ""}">
-                    <label class="muted small w-110" for="btn-${did}-${b}">${esc(BTN_NAMES[b] || `Bouton M${b + 1}`)}</label>
-                    <select id="btn-${did}-${b}" class="og-select grow" data-change="draft-btn" data-id="${esc(id)}" data-btn="${b}">
-                      ${!known ? `<option value="${esc(cur.hex)}" selected>${esc(cur.label)}</option>` : ""}
-                      ${presets.map((bp) => `<option value="${esc(bp.hex)}" ${bp.hex === cur.hex ? "selected" : ""}>${esc(bp.label)}</option>`).join("")}
-                    </select>
-                  </div>`;
-              }).join("")}
-            </div>
-          </div>
-          <div class="row-between pair-row">
-            <span class="field-label">Fréquence du profil</span>
-            ${seg([125, 250, 500, 1000].map((hz) => [hz, fmtHz(hz)]), p.report_rate_hz, "draft-hz", { id })}
-          </div>
-          <div class="row">
-            <button type="button" class="btn btn-primary" data-act="ob-flash" data-id="${esc(id)}">Écrire le profil dans la souris</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-act="ob-reload" data-id="${esc(id)}">Relire la souris</button>
-          </div>
-          ${ob.macros_supported ? `
-            <div class="divider divider-tight"></div>
-            <div class="row">
-              <label class="field-label" for="macro-preset-${did}">Macro matérielle sur M${sel + 1}</label>
-              <select id="macro-preset-${did}" class="og-select auto">${Object.entries(MACRO_PRESETS).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("")}</select>
-              <button type="button" class="btn btn-secondary btn-sm" data-act="ob-flash-macro" data-id="${esc(id)}">Écrire la macro</button>
-            </div>` : ""}
         </div>
       </div>
+    </div>
+    <div class="panel-foot">
+      <span class="muted small grow">${d.dirty ? "Modifications non écrites dans la souris." : "Change un réglage, puis écris-le dans la souris."}</span>
+      <button type="button" class="btn btn-ghost" data-act="ob-reload" data-id="${esc(id)}" ${d.dirty ? "" : "disabled"}>Annuler les modifications</button>
+      <button type="button" class="btn btn-primary" data-act="ob-flash" data-id="${esc(id)}" ${d.dirty ? "" : "disabled"}>Écrire dans la souris</button>
     </div>`;
 }

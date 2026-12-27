@@ -48,6 +48,7 @@ export function setStatus(txt, kind = "") {
   const dot = document.querySelector(".status-dot");
   if (dot && kind) {
     dot.classList.toggle("err", kind === "err");
+    dot.classList.toggle("busy", kind === "busy");
   }
 }
 
