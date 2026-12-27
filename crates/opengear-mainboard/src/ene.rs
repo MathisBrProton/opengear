@@ -178,16 +178,19 @@ const V1_FIRMWARES: &[&str] = &[
     "AUMA0-E8K4-0101",
 ];
 
+/// Read one register: write the pointer, then read the data byte.
+///
+/// A busy stick refuses (NACK) a transfer that follows the previous one too closely, so each
+/// retry leaves more room between the two. The pointer is always written again: it moves on even
+/// when the reply is lost, and reading on would return the next register.
 fn read_reg(bus: &(impl SmbusBus + ?Sized), addr: u8, reg: u16) -> Option<u8> {
-    for attempt in 0..4 {
-        if bus.write_word_data(addr, 0x00, reg.swap_bytes()).is_ok()
-            && let Some(val) = bus.read_byte_data(addr, 0x81)
-        {
-            return Some(val);
-        }
-        if attempt < 3 {
-            #[cfg(not(test))]
-            std::thread::sleep(std::time::Duration::from_millis(2));
+    for pause_ms in [0, 6, 10, 20] {
+        settle(pause_ms);
+        if bus.write_word_data(addr, 0x00, reg.swap_bytes()).is_ok() {
+            settle(pause_ms);
+            if let Some(val) = bus.read_byte_data(addr, 0x81) {
+                return Some(val);
+            }
         }
     }
     None
@@ -231,48 +234,57 @@ pub fn fingerprint_ok(bus: &(impl SmbusBus + ?Sized), addr: u8) -> bool {
     })
 }
 
-/// `true` when the controller is Micron **or its vendor cannot be read**: the exclusion must
-/// fail closed, a transient SMBus miss never makes a module writable.
-fn is_micron(bus: &(impl SmbusBus + ?Sized), addr: u8) -> bool {
+/// Vendor bytes of the controller, `None` while it refuses register access.
+fn read_vendor(bus: &(impl SmbusBus + ?Sized), addr: u8) -> Option<[u8; 6]> {
     let mut vendor = [0u8; 6];
     for (i, b) in vendor.iter_mut().enumerate() {
-        match read_reg(bus, addr, REG_VENDOR + i as u16) {
-            Some(v) => *b = v,
-            None => return true,
-        }
+        *b = read_reg(bus, addr, REG_VENDOR + i as u16)?;
     }
-    &vendor == b"Micron"
+    Some(vendor)
 }
 
-/// A controller that is safe to write to.
-/// Retries briefly outside tests in case the shared SMBus is momentarily busy after a prior transfer.
+/// A controller that is safe to write to: ENE fingerprint **and** a vendor that reads back as
+/// something else than Micron. Fails closed: a vendor that stays unreadable is refused.
+///
+/// Both checks are retried. Some DDR5 sticks keep answering the fingerprint while refusing their
+/// registers for a moment, which used to hide the stick for the whole session.
 fn is_writable_ene(bus: &(impl SmbusBus + ?Sized), addr: u8) -> bool {
-    let fp = fingerprint_ok(bus, addr);
-    if fp {
-        if !is_micron(bus, addr) {
-            return true;
+    let mut vendor_unreadable = false;
+    for attempt in 0..4 {
+        if attempt > 0 {
+            settle(20);
         }
-        debug!(
-            addr = format_args!("0x{addr:02X}"),
-            "Contrôleur ENE ignoré : constructeur Micron ou illisible"
-        );
-        return false;
-    }
-    #[cfg(not(test))]
-    for attempt in 1..=3 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
         if fingerprint_ok(bus, addr) {
-            if !is_micron(bus, addr) {
-                debug!(
-                    addr = format_args!("0x{addr:02X}"),
-                    attempt, "Empreinte ENE récupérée après réessai SMBus"
-                );
-                return true;
+            match read_vendor(bus, addr) {
+                Some(vendor) if &vendor == b"Micron" => {
+                    debug!(
+                        addr = format_args!("0x{addr:02X}"),
+                        "Contrôleur ENE ignoré : constructeur Micron"
+                    );
+                    return false;
+                }
+                Some(_) => return true,
+                None => vendor_unreadable = true,
             }
+        } else if cfg!(test) {
+            // Tests check that a single corrupted fingerprint stops every write.
             return false;
         }
     }
+    if vendor_unreadable {
+        warn!(
+            addr = format_args!("0x{addr:02X}"),
+            "Contrôleur ENE ignoré : empreinte valide mais constructeur illisible"
+        );
+    }
     false
+}
+
+/// Leave a busy controller alone for a moment (no wait in this crate's own tests).
+fn settle(ms: u64) {
+    if ms > 0 && !cfg!(test) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
 }
 
 /// Fingerprint check limited to the addresses ENE controllers use (diagnostics).
@@ -312,8 +324,7 @@ pub fn read_module(
             break;
         }
         if fw_try == 0 {
-            #[cfg(not(test))]
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            settle(10);
         }
     }
     if firmware.len() < 4 {
@@ -874,6 +885,65 @@ pub(crate) mod tests {
         }
     }
 
+    /// A stick under load, as measured on DDR5 modules: it loses the replies to the first
+    /// `lost` data reads, yet moves its register pointer on each time.
+    struct BusyStick {
+        inner: FakeEneBus,
+        lost: RefCell<usize>,
+    }
+
+    impl SmbusBus for BusyStick {
+        fn read_byte_data(&self, addr7: u8, cmd: u8) -> Option<u8> {
+            let val = self.inner.read_byte_data(addr7, cmd);
+            if cmd == 0x81 {
+                *self.inner.pointer.borrow_mut().get_mut(&addr7)? += 1;
+                let mut lost = self.lost.borrow_mut();
+                if *lost > 0 {
+                    *lost -= 1;
+                    return None;
+                }
+            }
+            val
+        }
+        fn write_byte_data(&self, addr7: u8, cmd: u8, val: u8) -> Result<()> {
+            self.inner.write_byte_data(addr7, cmd, val)
+        }
+        fn write_word_data(&self, addr7: u8, cmd: u8, word: u16) -> Result<()> {
+            self.inner.write_word_data(addr7, cmd, word)
+        }
+    }
+
+    #[test]
+    fn busy_stick_is_found_and_never_misread() {
+        // 3 lost replies: one register read recovers. 6: the whole vendor check is retried.
+        for lost in [3, 6] {
+            let bus = BusyStick {
+                inner: FakeEneBus::with_module(0x73, "AUDA0-E6K5-0101", 8),
+                lost: RefCell::new(lost),
+            };
+            let m = read_module(&bus, 0x73, 0, "t").expect("busy stick must be found");
+            assert_eq!(m.firmware, "AUDA0-E6K5-0101");
+            assert_eq!(m.led_count, 8);
+            assert!(
+                bus.inner.writes.borrow().is_empty(),
+                "identifying is read-only"
+            );
+        }
+    }
+
+    #[test]
+    fn busy_micron_stick_is_still_refused() {
+        let bus = BusyStick {
+            inner: FakeEneBus::with_module(0x73, "AUDA0-E6K5-0101", 8),
+            lost: RefCell::new(6),
+        };
+        for (i, b) in b"Micron".iter().enumerate() {
+            let reg = REG_VENDOR + i as u16;
+            bus.inner.regs.borrow_mut().insert((0x73, reg), *b);
+        }
+        assert!(!is_writable_ene(&bus, 0x73));
+    }
+
     #[test]
     fn unreadable_vendor_fails_closed() {
         let bus = MissBus {
@@ -882,8 +952,8 @@ pub(crate) mod tests {
         };
         assert!(fingerprint_ok(&bus, 0x77));
         assert!(
-            is_micron(&bus, 0x77),
-            "unreadable vendor must count as excluded"
+            read_vendor(&bus, 0x77).is_none(),
+            "the vendor must be unreadable in this scenario"
         );
         assert!(!is_writable_ene(&bus, 0x77));
         assert!(read_module(&bus, 0x77, 0, "t").is_none());
@@ -1020,5 +1090,42 @@ pub(crate) mod tests {
         assert!(w.contains(&(0x71, 0x8100, 0xAA)));
         assert!(w.contains(&(0x71, 0x8101, 0xCC)));
         assert!(w.contains(&(0x71, 0x8102, 0xBB)));
+    }
+
+    /// Read-only view of the real ENE sticks: what each address answers, ten times over 3 s.
+    /// Only the register pointer is written, and only behind a valid fingerprint.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires administrator rights, PawnIO and physical ENE RAM"]
+    fn live_report_ene_sticks() {
+        use crate::smbus::{PawnIoSmbus, SmbusController, lock_smbus};
+        for round in 0..10 {
+            let _lock = lock_smbus().expect("SMBus busy");
+            let bus = PawnIoSmbus::open(SmbusController::Piix4).expect("PIIX4");
+            bus.select_port(0).expect("port 0");
+            for addr in 0x70u8..=0x77 {
+                let fp: Vec<Option<u8>> =
+                    (0xA0..=0xAF).map(|c| bus.read_byte_data(addr, c)).collect();
+                if fp.iter().all(Option::is_none) && bus.receive_byte(addr).is_none() {
+                    continue;
+                }
+                let hex = |v: Option<u8>| v.map_or("--".into(), |b| format!("{b:02X}"));
+                let fp: Vec<String> = fp.into_iter().map(hex).collect();
+                let ok = fingerprint_ok(&bus, addr);
+                let regs = |from: u16, n: u16| -> Vec<String> {
+                    let read = |i| ok.then(|| read_reg(&bus, addr, from + i)).flatten();
+                    (0..n).map(|i| hex(read(i))).collect()
+                };
+                println!(
+                    "{round} 0x{addr:02X} fp={ok} [{}] fw=[{}] vendor=[{}]",
+                    fp.join(" "),
+                    regs(REG_FIRMWARE, 16).join(" "),
+                    regs(REG_VENDOR, 6).join(" ")
+                );
+            }
+            drop(bus);
+            drop(_lock);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
     }
 }
