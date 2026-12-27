@@ -55,6 +55,11 @@ const IMG_HEADSET: &[u8] = include_bytes!("../../assets/headset.webp");
 const IMG_AIO: &[u8] = include_bytes!("../../assets/aio.webp");
 const IMG_RAM: &[u8] = include_bytes!("../../assets/ram.webp");
 const IMG_LAPTOP: &[u8] = include_bytes!("../../assets/laptop.webp");
+const IMG_GPU: &[u8] = include_bytes!("../../assets/gpu.webp");
+const IMG_FAN: &[u8] = include_bytes!("../../assets/fan.webp");
+const IMG_LED_STRIP: &[u8] = include_bytes!("../../assets/led_strip.webp");
+const IMG_DISPLAY: &[u8] = include_bytes!("../../assets/display.webp");
+const IMG_MOUSEPAD: &[u8] = include_bytes!("../../assets/mousepad.webp");
 const IMG_GENERIC: &[u8] = include_bytes!("../../assets/generic_device.webp");
 
 const CSP_HEADER: &str = "default-src 'self' http://opengear.localhost https://opengear.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: http://opengear.localhost https://opengear.localhost; font-src 'self' data:; connect-src 'none'; object-src 'none'; frame-ancestors 'none'";
@@ -189,6 +194,11 @@ pub(crate) fn resolve_static_asset(path: &str) -> Option<(&'static [u8], &'stati
         "/assets/aio.webp" | "/assets/aio_silentloop3.jpg" => Some((IMG_AIO, "image/webp", false)),
         "/assets/ram.webp" => Some((IMG_RAM, "image/webp", false)),
         "/assets/laptop.webp" => Some((IMG_LAPTOP, "image/webp", false)),
+        "/assets/gpu.webp" => Some((IMG_GPU, "image/webp", false)),
+        "/assets/fan.webp" => Some((IMG_FAN, "image/webp", false)),
+        "/assets/led_strip.webp" => Some((IMG_LED_STRIP, "image/webp", false)),
+        "/assets/display.webp" => Some((IMG_DISPLAY, "image/webp", false)),
+        "/assets/mousepad.webp" => Some((IMG_MOUSEPAD, "image/webp", false)),
         "/assets/generic_device.webp" => Some((IMG_GENERIC, "image/webp", false)),
         _ => None,
     }

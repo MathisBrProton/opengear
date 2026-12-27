@@ -31,7 +31,8 @@ Copié à côté de l'exécutable par `crates/opengear-app/build.rs` depuis la c
 ## Visuels matériels (`crates/opengear-app/assets/*.webp`)
 
 Rendus 3D studio originaux et sans marque produits pour OpenGear, distribués sous la même
-licence (`MIT OR Apache-2.0`). Si G HUB ou iCUE 5 sont déjà installés localement sur la
+licence (`MIT OR Apache-2.0`). RAM, carte graphique, ventilateur, ruban LED, écran, portable, tapis
+et boîtier générique sont produits par `tools/device-renders/`. Si G HUB ou iCUE 5 sont déjà installés localement sur la
 machine de l'utilisateur, OpenGear peut lire leurs visuels locaux à la volée sans jamais les
 redistribuer.
 

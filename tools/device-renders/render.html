@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><canvas id="c"></canvas><script type="module">
+// Accumulates samples in a float buffer, then posts the raw result to render.py.
+const q = new URLSearchParams(location.search), name = q.get("scene"), spp = +q.get("spp"), W = +q.get("w"), H = +q.get("h");
+const say = (m) => fetch("/log", { method: "POST", body: m });
+try {
+  const [common, scene, tracer] = await Promise.all(["common.glsl", `scenes/${name}.glsl`, "tracer.glsl"].map((f) => fetch(f).then((r) => r.text())));
+  const cfg = JSON.parse(scene.match(/^\/\/ camera (.+)$/m)[1]);
+  const gl = c.getContext("webgl2", { powerPreference: "high-performance" });
+  if (!gl.getExtension("EXT_color_buffer_float") || !gl.getExtension("EXT_float_blend")) throw Error("float buffers unavailable");
+  const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+  await say(dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : "gpu ?");
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  const vs = sh(gl.VERTEX_SHADER, "#version 300 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}");
+  const fs = sh(gl.FRAGMENT_SHADER, common + "\n" + scene + "\n" + tracer);
+  const pr = gl.createProgram(); gl.attachShader(pr, vs); gl.attachShader(pr, fs); gl.linkProgram(pr);
+  if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw Error("shader: " + gl.getShaderInfoLog(fs) + gl.getProgramInfoLog(pr) + (gl.isContextLost() ? " context lost" : ""));
+  gl.useProgram(pr);
+  const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, W, H);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.viewport(0, 0, W, H); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  const u = (n) => gl.getUniformLocation(pr, n);
+  gl.uniform2f(u("uRes"), W, H); gl.uniform3f(u("uEye"), ...cfg.eye); gl.uniform3f(u("uAt"), ...cfg.at);
+  gl.uniform1f(u("uFov"), cfg.fov * Math.PI / 180); gl.uniform1f(u("uBound"), cfg.bound); gl.uniform1f(u("uKey"), cfg.key ?? 1); gl.uniform1f(u("uRim"), cfg.rim ?? 1);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.enable(gl.SCISSOR_TEST);
+  // Small tiles keep each draw far below the Windows GPU watchdog.
+  const T = 256, px = new Float32Array(4);
+  for (let s = 0; s < spp; s++) {
+    gl.uniform1i(u("uSample"), s);
+    for (let y = 0; y < H; y += T) for (let x = 0; x < W; x += T) { gl.scissor(x, y, T, T); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+    if (s % 4 === 3) { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, px); await new Promise((r) => setTimeout(r)); }
+  }
+  if (gl.isContextLost()) throw Error("GPU context lost");
+  const out = new Float32Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.FLOAT, out);
+  await fetch("/done", { method: "POST", body: out });
+} catch (e) { await fetch("/fail", { method: "POST", body: String(e) }); }
+</script>

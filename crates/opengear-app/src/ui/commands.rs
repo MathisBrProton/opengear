@@ -2445,6 +2445,11 @@ mod tests {
         assert!(resolve_static_asset("/assets/mouse.webp").is_some());
         assert!(resolve_static_asset("/assets/ram.webp").is_some());
         assert!(resolve_static_asset("/assets/laptop.webp").is_some());
+        assert!(resolve_static_asset("/assets/gpu.webp").is_some());
+        assert!(resolve_static_asset("/assets/fan.webp").is_some());
+        assert!(resolve_static_asset("/assets/led_strip.webp").is_some());
+        assert!(resolve_static_asset("/assets/display.webp").is_some());
+        assert!(resolve_static_asset("/assets/mousepad.webp").is_some());
         assert!(resolve_static_asset("/assets/generic_device.webp").is_some());
         assert!(resolve_static_asset("/../src/main.rs").is_none());
         assert!(resolve_static_asset("/app.js").is_none());
