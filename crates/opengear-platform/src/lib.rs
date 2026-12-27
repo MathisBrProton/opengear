@@ -5,6 +5,7 @@
 
 pub mod audio_fx;
 pub mod elevation;
+pub mod games;
 pub mod gpu_cooling;
 pub mod keyboard;
 pub mod laptop;

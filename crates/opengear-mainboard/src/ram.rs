@@ -741,6 +741,9 @@ pub(crate) mod smbus_backend {
         fn select_port(&self, bus: &Self::Bus, port: u16) -> Result<()>;
     }
 
+    /// Pauses before asking again the sticks that did not answer.
+    const RESCAN_SETTLE_MS: [u64; 4] = [40, 100, 200, 400];
+
     /// Whether a port scan probably missed ENE sticks because of transient SMBus contention.
     /// `installed` is the stick count reported by `Win32_PhysicalMemory` (0 when unknown): rescan
     /// while fewer ENE controllers than installed sticks answered. Unknown count: rescan a lone hit
@@ -799,11 +802,15 @@ pub(crate) mod smbus_backend {
                 ene::remap_from_0x77(&bus);
                 let mut modules = ene::scan(&bus, ene::ENE_RAM_ADDRESSES, port, controller.tag());
                 // If an ENE stick was missed due to transient SMBus contention on boot/resume,
-                // retry the remaining addresses once after a brief settle window. The SMBus
-                // mutex stays held on purpose: releasing it would let another program change
-                // the selected port and add the very contention we are waiting out.
-                if should_rescan_port(modules.len(), installed) {
-                    std::thread::sleep(std::time::Duration::from_millis(40));
+                // retry the remaining addresses after growing settle windows (one of 40 ms was
+                // not always enough on real hardware). The SMBus mutex stays held on purpose:
+                // releasing it would let another program change the selected port and add the
+                // very contention we are waiting out.
+                for settle_ms in RESCAN_SETTLE_MS {
+                    if !should_rescan_port(modules.len(), installed) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(settle_ms));
                     let remaining: Vec<u8> = ene::ENE_RAM_ADDRESSES
                         .iter()
                         .copied()

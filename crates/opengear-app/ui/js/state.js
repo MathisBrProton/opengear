@@ -1,4 +1,5 @@
 import { arr, clone, num, plural } from "./utils.js";
+import { t } from "./i18n.js";
 
 export let S = null;
 export const telemetryHistory = [];
@@ -21,6 +22,7 @@ export function pushTelemetrySample(tel) {
     gpuT: gpu.temp_c != null ? num(gpu.temp_c) : null,
     mbT: sensors.motherboard_temp_c != null ? num(sensors.motherboard_temp_c) : null,
     nvmeT: sensors.nvme_temp_c != null ? num(sensors.nvme_temp_c) : null,
+    ramPct: tel.ram_usage_pct != null ? num(tel.ram_usage_pct) : null,
     cpuPct: tel.cpu_usage_pct != null ? num(tel.cpu_usage_pct) : null,
     gpuPct: gpu.activity_pct != null ? num(gpu.activity_pct) : null,
     maxRpm: allRpms.length ? Math.max(...allRpms) : null,
@@ -38,6 +40,11 @@ export const local = {
   selectedMouseBtn: null,
   diagView: "health",
   selectedKeyId: "ESC",
+  // Label of the setting to point at after the next redraw (command palette).
+  flash: null,
+  // Index of the lighting layer whose keys are being chosen on the keyboard.
+  layerPick: null,
+  selectedProfile: null,
   paintMode: false,
   paintColor: "#00D4FF",
   kbViewMode: "interactive",
@@ -89,6 +96,8 @@ export function ui() {
     onboarding_done: S && S.ui ? u.onboarding_done !== false : true,
     can_undo: !!u.can_undo,
     undo_label: u.undo_label || null,
+    can_redo: !!u.can_redo,
+    redo_label: u.redo_label || null,
   };
 }
 
@@ -115,6 +124,7 @@ export function normalizeState() {
   S.laptop_battery = S.laptop_battery || {};
   S.config = S.config || {};
   S.config.profiles = arr(S.config.profiles);
+  S.config.profiles_info = arr(S.config.profiles_info);
   S.config.device_placements = S.config.device_placements || {};
   S.config.fan_calibrations = S.config.fan_calibrations || {};
   const p = (S.config.profile = S.config.profile || {});
@@ -137,6 +147,13 @@ export function syncDrafts() {
   const cd = curveDevice();
   const len = cd ? arr(cd.curves && cd.curves.channels).length : 0;
   if (local.selectedCoolingIdx >= len) local.selectedCoolingIdx = 0;
+}
+
+/** Forget the edits in progress that describe a profile which is no longer the current one. */
+export function resetDrafts() {
+  local.lightingDrafts = {};
+  local.fanRuleDrafts = {};
+  local.layerPick = null;
 }
 
 /** Primary motherboard/cooling device carrying firmware fan curves (`S.device_list[].curves`). */
@@ -197,10 +214,39 @@ export function headsetImage() {
   return { url: "/assets/headset.webp", official: false, variants: [] };
 }
 
-/** Label Windows gives the key bound to `id` (falls back to the identifier itself). */
+// Keys the current keyboard may not have, so that Windows gives them no label.
+const KEY_NAMES = {
+  VOLUME_MUTE: "Couper le son", VOLUME_DOWN: "Volume −", VOLUME_UP: "Volume +", MEDIA_NEXT: "Piste suivante", MEDIA_PREV: "Piste précédente",
+  MEDIA_STOP: "Arrêter la lecture", MEDIA_PLAY: "Lecture / pause", NUMLOCK: "Verr. num", NUM_MUL: "Pavé num. ×", NUM_ADD: "Pavé num. +",
+  NUM_SUB: "Pavé num. −", NUM_DEC: "Pavé num. .", NUM_DIV: "Pavé num. ÷",
+};
+const keyName = (id) => KEY_NAMES[id] || (/^NUM\d$/.test(id) ? `Pavé num. ${id.slice(3)}` : null);
+
+/** Label Windows gives the key bound to `id` (falls back to a common name, then the identifier). */
 export function keyLabel(id) {
   const k = S && S.keyboard ? S.keyboard.keys.find((x) => x.id === id) : null;
-  return k ? k.label : id;
+  return k ? k.label : keyName(id) || id;
+}
+
+/** Label of a key in a list, where « Maj » or « 7 » alone would name two keys. */
+export function keyListLabel(id) {
+  const name = keyName(id);
+  if (name) return name;
+  const side = /^([LR])(SHIFT|CTRL|WIN|ALT)$/.exec(id);
+  return side && id !== "RALT" ? `${keyLabel(id)} (${side[1] === "L" ? "gauche" : "droite"})` : keyLabel(id);
+}
+
+/** Identifier of the key at a physical position (W3C code), or null when it cannot be assigned. */
+export function keyIdForCode(code) {
+  const k = S.keyboard.keys.find((x) => x.code === code && x.id);
+  if (k) return k.id;
+  const media = {
+    AudioVolumeMute: "VOLUME_MUTE", AudioVolumeDown: "VOLUME_DOWN", AudioVolumeUp: "VOLUME_UP", MediaTrackNext: "MEDIA_NEXT", MediaTrackPrevious: "MEDIA_PREV",
+    MediaStop: "MEDIA_STOP", MediaPlayPause: "MEDIA_PLAY", NumLock: "NUMLOCK", NumpadMultiply: "NUM_MUL", NumpadAdd: "NUM_ADD", NumpadSubtract: "NUM_SUB",
+    NumpadDecimal: "NUM_DEC", NumpadDivide: "NUM_DIV",
+  };
+  const id = media[code] || code.replace(/^Numpad(\d)$/, "NUM$1");
+  return S.bindable_keys.includes(id) ? id : null;
 }
 
 /** Position of a lit device on the desk: the saved one, else the one its driver suggests. */
@@ -322,10 +368,10 @@ export function devicesList() {
       const cur = num(side.value);
       quick.push(qa(cur > 0 ? "Couper le retour micro" : "Activer le retour micro", "dev-set", { device: id, setting: side.id, json: cur > 0 ? 0 : 50 }));
     }
-    if (kind === "keyboard" && d.lighting) {
+    if (d.lighting) {
       const dl = (prof.device_lighting && prof.device_lighting[id]) || {};
-      const lit = dl.enabled !== false && !(dl.mode && dl.mode.mode === "off") && (dl.enabled || prof.enable_rgb !== false);
-      quick.push(qa(lit ? "Couper l'éclairage" : "Allumer l'éclairage", "rgb-enable", { id, on: lit ? "0" : "1" }));
+      const lit = !!dl.enabled && !(dl.mode && dl.mode.mode === "off");
+      quick.push(qa(lit ? "Couper l'éclairage" : dl.enabled ? "Allumer l'éclairage" : "Synchroniser l'éclairage", "rgb-enable", { id, on: lit ? "0" : "1" }));
     }
     const hwBr = findS("hw_brightness");
     if (hwBr) {
@@ -361,6 +407,7 @@ export function devicesList() {
     if (isCurveBoard) devType = plural(arr(crv.channels).length, "canal", "canaux");
     else if (kind === "motherboard" && cool) devType = plural(arr(cool.fans).length, "canal PWM", "canaux PWM");
 
+    const rpms = cool ? arr(cool.fans).map((f) => num(f.rpm)).filter((r) => r > 0) : [];
     let status;
     if (isCurveBoard) {
       status = crv.is_admin
@@ -370,6 +417,7 @@ export function devicesList() {
     else if (ptr) status = { label: `${num(ptr.dpi_x, arr(ptr.stages)[num(ptr.active_stage)] || 0)} DPI`, cls: "cyan" };
     else if (curProf) status = { label: curProf.label, cls: "emerald" };
     else if (kind === "keyboard" && pollVal) status = { label: fmtHzShort(pollVal), cls: "emerald" };
+    else if (rpms.length && !d.lighting) status = { label: `${Math.max(...rpms)} tr/min`, cls: "emerald", live: id };
     else if (kind === "headset") status = { label: "Connecté", cls: "purple" };
     else status = { label: "Connecté", cls: "emerald" };
 
@@ -437,10 +485,14 @@ export function updateChrome() {
   const ub = document.getElementById("btn-undo");
   if (ub) {
     ub.hidden = !u.can_undo;
-    ub.textContent = u.undo_label
-      ? (isEn ? `Undo: ${u.undo_label}` : `Annuler : ${u.undo_label}`)
-      : (isEn ? "Undo last change" : "Annuler la dernière modification");
-    ub.title = ub.textContent;
+    ub.textContent = t(u.undo_label ? `Annuler : ${u.undo_label}` : "Annuler la dernière modification");
+    ub.title = `${ub.textContent} (Ctrl+Z)`;
+  }
+  const rb = document.getElementById("btn-redo");
+  if (rb) {
+    rb.hidden = !u.can_redo;
+    rb.textContent = isEn ? "Redo" : "Rétablir";
+    rb.title = `${t(u.redo_label ? `Rétablir : ${u.redo_label}` : "Rétablir la dernière annulation")} (Ctrl+Y)`;
   }
 }
 

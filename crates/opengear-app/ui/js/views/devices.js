@@ -5,9 +5,9 @@ import { onboardPane } from "./input.js";
 
 export function viewDevices() {
   const devs = devicesList();
-  const header = pageHeader("Appareils", { actions: `<button type="button" class="btn btn-sm btn-ghost" data-act="rescan">${ICONS.refresh}Rechercher</button>` });
+  const header = pageHeader("Appareils", { actions: `<button type="button" class="btn btn-sm btn-ghost" data-act="rescan">${ICONS.refresh}Détecter</button>` });
   if (!devs.length) {
-    return `${header}<div class="page-body">${emptyState("Aucun appareil détecté", "Branche ton clavier, ta souris, ton casque ou le récepteur sans fil : OpenGear les détecte automatiquement.", `<button type="button" class="btn btn-primary" data-act="rescan">Relancer la recherche</button>`)}</div>`;
+    return `${header}<div class="page-body">${emptyState("Aucun appareil détecté", "Branche ton clavier, ta souris, ton casque ou le récepteur sans fil : OpenGear les détecte automatiquement.", `<button type="button" class="btn btn-primary" data-act="rescan">Relancer la détection</button>`)}</div>`;
   }
   if (!devs.some((d) => d.key === local.deviceKey)) local.deviceKey = devs[0].key;
   const d = devs.find((x) => x.key === local.deviceKey);
@@ -130,17 +130,14 @@ function eqPane(dev) {
     <div class="eq-pane">
       <div class="row-between">
         <div class="row">${arr(eq.presets).map((p) => `<button type="button" class="chip ${same(p.gains_db) ? "active" : ""}" data-act="eq-preset" data-id="${esc(id)}" data-preset="${esc(p.id)}">${esc(p.name)}</button>`).join("")}</div>
-        <div class="row">
-          <button type="button" class="btn btn-sm btn-ghost" data-act="eq-reset" data-id="${esc(id)}">Remettre à plat</button>
-          <button type="button" class="btn btn-sm btn-primary" data-act="eq-apply" data-id="${esc(id)}">Appliquer au casque</button>
-        </div>
+        <button type="button" class="btn btn-sm btn-ghost" data-act="eq-reset" data-id="${esc(id)}">Remettre à plat</button>
       </div>
       <svg class="eq-graph" data-eq-svg="${esc(id)}" role="img" aria-label="Courbe de l'égaliseur"></svg>
       <div class="eq-faders">
         ${freqs.slice(0, 5).map((f, b) => `
           <div class="eq-band">
             <span class="eq-db" id="eq-db-${domId(id)}-${b}">${num(e.gains[b]) > 0 ? "+" : ""}${num(e.gains[b])} dB</span>
-            <div class="eq-vslider-wrap"><input type="range" class="eq-vslider" min="-12" max="12" step="1" value="${num(e.gains[b])}" data-input="eq-band" data-id="${esc(id)}" data-band="${b}" aria-label="${esc(fmtF(f))}" /></div>
+            <div class="eq-vslider-wrap"><input type="range" class="eq-vslider" min="-12" max="12" step="1" value="${num(e.gains[b])}" data-input="eq-band" data-change="eq-band" data-id="${esc(id)}" data-band="${b}" aria-label="${esc(fmtF(f))}" /></div>
             <span class="eq-freq">${esc(fmtF(f))}</span>
           </div>`).join("")}
       </div>

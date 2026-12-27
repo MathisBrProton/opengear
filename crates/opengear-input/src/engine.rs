@@ -13,7 +13,9 @@ use tracing::{error, info};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{GetLastError, LPARAM, LRESULT, WPARAM};
 #[cfg(windows)]
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 #[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -25,11 +27,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-    PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 const OPENGEAR_INJECTED_TAG: usize = 0x4F47_4541;
@@ -530,6 +532,13 @@ impl EngineState {
         } else {
             None
         }
+    }
+
+    /// The tap-hold whose threshold is reached: its hold key goes down now.
+    fn take_due_tap_hold(&mut self, now: Instant) -> Option<PendingTapHold> {
+        // Windows timers are a few milliseconds loose.
+        const GRACE: Duration = Duration::from_millis(5);
+        self.pending_tap_hold.take_if(|p| now + GRACE >= p.deadline)
     }
 
     fn clear_layers_and_taphold(&mut self) {
@@ -1355,8 +1364,8 @@ fn keyboard_hook_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                             if let (Some(tap_vk), Some(hold_vk)) =
                                 (key_name_to_vk(&tap_key), key_name_to_vk(&hold_key))
                             {
-                                let deadline = now
-                                    + Duration::from_millis(threshold_ms.clamp(50, 1000) as u64);
+                                let threshold_ms = threshold_ms.clamp(50, 1000);
+                                let deadline = now + Duration::from_millis(threshold_ms as u64);
                                 if let Ok(mut st) = state_store().try_lock() {
                                     st.pending_tap_hold = Some(PendingTapHold {
                                         src_vk: vk,
@@ -1364,6 +1373,15 @@ fn keyboard_hook_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                                         hold_vk,
                                         deadline,
                                     });
+                                    // Runs on the hook thread: its message loop gets the timer.
+                                    unsafe {
+                                        SetTimer(
+                                            std::ptr::null_mut(),
+                                            0,
+                                            u32::from(threshold_ms),
+                                            None,
+                                        );
+                                    }
                                 }
                                 KEYS.mark_suppressed(vk, true);
                                 return 1;
@@ -1911,6 +1929,9 @@ impl InputEngine {
                 PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
                 let tid = GetCurrentThreadId();
                 tid_slot.store(tid, Ordering::SeqCst);
+                // Every key press of the PC waits for this thread: a game using all the cores
+                // must not delay it (Windows drops hooks that answer too late).
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
                 let kb_hook = SetWindowsHookExW(
                     WH_KEYBOARD_LL,
@@ -1961,6 +1982,19 @@ impl InputEngine {
                             UnhookWindowsHookEx(mouse_hook);
                             mouse_hook = std::ptr::null_mut();
                             info!("Bouclier Souris (WH_MOUSE_LL) détaché — 0 overhead souris");
+                        }
+                        continue;
+                    }
+                    if msg.message == WM_TIMER && msg.hwnd.is_null() {
+                        KillTimer(std::ptr::null_mut(), msg.wParam);
+                        let due = state_store()
+                            .lock()
+                            .ok()
+                            .and_then(|mut st| st.take_due_tap_hold(Instant::now()));
+                        if let Some(p) = due
+                            && send_vk(p.hold_vk, true)
+                        {
+                            KEYS.begin_remap(p.src_vk, p.hold_vk);
                         }
                         continue;
                     }
@@ -2240,6 +2274,28 @@ mod tests {
         );
         mt.clear_held();
         assert!(!mt.note_physical(1, true));
+    }
+
+    #[test]
+    fn a_held_key_becomes_its_hold_key_at_the_threshold() {
+        let now = Instant::now();
+        let mut st = EngineState {
+            pending_tap_hold: Some(PendingTapHold {
+                src_vk: 0x14,
+                tap_vk: 0x1B,
+                hold_vk: 0xA2,
+                deadline: now + Duration::from_millis(200),
+            }),
+            ..Default::default()
+        };
+        assert!(st.take_due_tap_hold(now).is_none());
+        assert!(
+            st.take_due_tap_hold(now + Duration::from_millis(150))
+                .is_none()
+        );
+        let due = st.take_due_tap_hold(now + Duration::from_millis(200));
+        assert_eq!(due.map(|p| p.hold_vk), Some(0xA2));
+        assert!(st.pending_tap_hold.is_none());
     }
 
     #[test]

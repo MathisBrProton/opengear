@@ -263,7 +263,7 @@ pub fn resolve_temp_reading(
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FanChannelConfig {
     pub header: FanHeaderKind,
     pub policy: FanPolicyMode,

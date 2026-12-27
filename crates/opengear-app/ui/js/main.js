@@ -1,15 +1,17 @@
 import { ICONS, LABEL_FMT, MACRO_PRESETS, arr, clamp, clone, devId, domId, downloadText, esc, inputVal, num, plural, safeHex, throttled, updateLabel } from "./utils.js";
-import { call, doUndo, humanError, rpc, setBusy, setStatus, toast } from "./ipc.js";
-import { modalStack, trapFocus } from "./modals.js";
-import { S, applyState, curveDevice, deviceById, devicesList, getDraftFor, getEq, local, placementOf, pushTelemetrySample, registerHooks, targetLabel, ui, updateChrome } from "./state.js";
+import { call, doRedo, doUndo, humanError, rpc, setBusy, setStatus, toast } from "./ipc.js";
+import { modalStack, openModal, trapFocus } from "./modals.js";
+import { openPalette } from "./palette.js";
+import { drawGames, drawScenes, gamesDialog, manageScenesDialog, saveSceneDialog, savedScenes } from "./dialogs.js";
+import { S, applyState, curveDevice, deviceById, devicesList, getDraftFor, getEq, keyIdForCode, keyLabel, local, placementOf, pushTelemetrySample, registerHooks, targetLabel, ui, updateChrome } from "./state.js";
 import { curLang, t, translateChrome, translateDom } from "./i18n.js";
 import { seg, updateTelemetryDom } from "./components.js";
 import { startRgbPreviewLoop } from "./rgb-preview.js";
 import { presetCard, viewHome } from "./views/home.js";
 import { viewLighting, buildOverridePayload } from "./views/lighting.js";
-import { renderFanCurve, renderSwFanCurve, getSwFanDraft, unifiedCoolingFans, viewPerformance } from "./views/performance.js";
-import { openVoiceCalibrationModal, renderVoiceEqSvg, viewVoice } from "./views/voice.js";
-import { startSocdPolling, viewInput } from "./views/input.js";
+import { renderFanCurve, renderSwFanCurve, getSwFanDraft, presetCurve, savedFanRule, unifiedCoolingFans, viewPerformance } from "./views/performance.js";
+import { openVoiceCalibrationModal, renderVoiceEqSvg, syncMicMeter, viewVoice } from "./views/voice.js";
+import { loadRule, startSocdPolling, viewInput } from "./views/input.js";
 import { viewProfiles } from "./views/profiles.js";
 import { renderEqSvg, viewDevices } from "./views/devices.js";
 import { viewSystem } from "./views/system.js";
@@ -81,12 +83,24 @@ function afterRender() {
   local.lastPreviewSig = "";
   drawGraphs();
   updateTelemetryDom(S.telemetry);
+  if (local.flash) pointAt(local.flash);
+}
+
+/** Bring a setting into view and light its line for a moment. */
+function pointAt(label) {
+  local.flash = null;
+  const el = [...document.querySelectorAll("#main-content .set-label, #main-content .field-label, #main-content .card-title")].find((x) => x.textContent.trim() === label);
+  const line = el && (el.closest(".set-row, .slider-row") || el.closest(".card"));
+  if (!line) return;
+  line.scrollIntoView({ block: "center" });
+  line.classList.add("flash");
+  setTimeout(() => line.classList.remove("flash"), 1800);
 }
 
 /** Graphs are drawn at their real size: redraw them whenever that size changes. */
 function drawGraphs() {
   renderFanCurve();
-  renderSwFanCurve();
+  renderSwFanCurve(render);
   renderVoiceEqSvg();
   document.querySelectorAll("[data-eq-svg]").forEach((svg) => renderEqSvg(svg.dataset.eqSvg));
 }
@@ -98,7 +112,9 @@ window.addEventListener("resize", () => {
 document.addEventListener("toggle", (ev) => { if (S && ev.target.matches && ev.target.matches(".curve-exact")) drawGraphs(); }, true);
 
 function go(newTab, opts = {}) {
+  local.layerPick = null;
   local.tab = newTab;
+  syncMicMeter(newTab === "voice" && !!deviceById("platform:voice-apo"));
   if (opts.sub && local.sub[newTab] !== undefined) local.sub[newTab] = opts.sub;
   if (opts.device) local.deviceKey = opts.device;
   updateChrome();
@@ -333,11 +349,20 @@ const ACT = {
   "set-mode-seg": (el) => setMode(el.dataset.val, el),
   "set-lang-seg": (el) => call("set_ui_prefs", { language: el.dataset.val }, { btn: el, ok: el.dataset.val === "en" ? "Language: English" : "Langue : Français" }),
   undo: (el) => doUndo(el),
+  redo: (el) => doRedo(el),
   rescan: (el) => call("reconnect_all", {}, { btn: el, ok: "Recherche terminée : liste des appareils actualisée." }).then(() => loadDiagnostics()),
   "open-device": (el) => { if (el.dataset.pane) local.devicePane = el.dataset.pane; go("devices", { device: el.dataset.key }); },
   "select-device": (el) => { local.deviceKey = el.dataset.key; render(); },
+  "scene-save": (el) => saveSceneDialog(el),
+  "scene-manage": () => manageScenesDialog(),
+  "scene-update": (el) => {
+    const p = savedScenes().find((x) => x.label === el.dataset.name);
+    if (p) call("scene_save", { name: p.label, parts: p.parts }, { btn: el, ok: `Ambiance mise à jour : ${p.label}` });
+  },
+  "scene-delete": (el) => call("scene_delete", { name: el.dataset.name }, { btn: el, ok: `Ambiance supprimée : ${el.dataset.name}` }).then(drawScenes),
   "apply-preset": (el) => call("apply_preset", { preset: el.dataset.preset }, { btn: el }),
   "wizard-open": () => openWizard(),
+  palette: () => openPalette(runEntry),
 
   // Lighting
   "rgb-enable": (el) => {
@@ -356,7 +381,15 @@ const ACT = {
   },
   "rgb-kind": (el) => call("set_rgb_config", { kind: el.dataset.kind, enable_rgb: true }, { btn: el, ok: `Effet : ${el.textContent.trim()}` }),
   "rgb-swatch": (el) => call("set_rgb_config", { primary: el.dataset.color, commit: true }, { btn: el, ok: "Couleur appliquée" }),
-  "paint-toggle": () => { local.paintMode = !local.paintMode; render(); },
+  "layer-pick": (el) => {
+    const idx = Number(el.dataset.idx);
+    local.layerPick = local.layerPick === idx ? null : idx;
+    local.paintMode = false;
+    local.kbViewMode = "interactive";
+    render();
+  },
+  "layer-pick-all": () => setLayerKeys(() => []),
+  "paint-toggle": () => { local.layerPick = null; local.paintMode = !local.paintMode; render(); },
   "clear-per-key": (el) => call("clear_per_key", {}, { btn: el, ok: "Peinture par touche effacée" }),
   "kb-view": (el) => { local.kbViewMode = el.dataset.val; render(); },
   "lgt-mode": (el) => {
@@ -426,16 +459,21 @@ const ACT = {
     const idx = Number(el.dataset.idx);
     const cur = clone(arr(S && S.config && S.config.profile && S.config.profile.rgb_layers));
     cur.splice(idx, 1);
+    local.layerPick = null;
     call("set_rgb_layers", { layers: cur }, { btn: el, ok: "Calque RGB supprimé" });
   },
   // Shared device model: choice buttons (`data-val`) and quick actions (`data-json`).
   "dev-set": (el) => setDeviceSetting(el, el.dataset.json !== undefined ? JSON.parse(el.dataset.json) : el.dataset.val, el),
   "kb-key": (el) => {
-    local.selectedKeyId = el.dataset.keyId;
-    if (local.tab === "lighting" && local.paintMode && el.dataset.code) {
-      call("set_per_key_color", { key_code: el.dataset.code, color: safeHex(local.paintColor) }, { silent: true });
-    } else {
+    if (local.tab !== "lighting") {
+      local.selectedKeyId = el.dataset.keyId;
+      loadRule();
       render();
+    } else if (local.layerPick != null && el.dataset.code) {
+      const code = el.dataset.code;
+      setLayerKeys((keys) => (keys.includes(code) ? keys.filter((k) => k !== code) : [...keys, code]));
+    } else if (local.paintMode && el.dataset.code) {
+      call("set_per_key_color", { key_code: el.dataset.code, color: safeHex(local.paintColor) }, { silent: true });
     }
   },
 
@@ -451,18 +489,11 @@ const ACT = {
     const v = Number(el.dataset.dpi || el.dataset.val);
     call("device_set_dpi", { device_id: devId(el), x: v, y: v }, { btn: el, ok: `Sensibilité : ${v} DPI` });
   },
-  "ptr-dpi-apply": (el) => {
-    const id = devId(el);
-    const did = domId(id);
-    const x = Number(inputVal(`pdpi-${did}`));
-    const yv = inputVal(`pdpiy-${did}`);
-    call("device_set_dpi", { device_id: id, x, y: yv != null ? Number(yv) : x }, { btn: el, ok: `Sensibilité : ${x} DPI` });
-  },
   "ptr-lod": (el) => {
     const id = devId(el);
     const dev = deviceById(id);
     if (!dev || !dev.pointer) return;
-    call("device_set_dpi", { device_id: id, x: dev.pointer.dpi_x, y: dev.pointer.dpi_y, lod: el.dataset.val }, { btn: el, ok: `Distance de décrochage : ${el.textContent.trim()}` });
+    call("device_set_dpi", { device_id: id, x: dev.pointer.dpi_x, y: dev.pointer.dpi_y, lod: el.dataset.val }, { btn: el, ok: `Distance de décollage : ${el.textContent.trim()}` });
   },
 
   // Audio Equalizer
@@ -473,13 +504,6 @@ const ACT = {
     if (!pr) return;
     local.eqDrafts[id] = { gains: arr(pr.gains_db).map((x) => num(x)), dirty: false };
     call("device_set_eq", { device_id: id, preset: pr.id }, { btn: el, ok: `Égaliseur : ${pr.name}` });
-  },
-  "eq-apply": (el) => {
-    const id = devId(el);
-    const e = local.eqDrafts[id];
-    if (!e) return;
-    const g = e.gains.slice();
-    call("device_set_eq", { device_id: id, gains: g }, { btn: el, ok: "Égaliseur appliqué" }).then((r) => { if (r && local.eqDrafts[id]) local.eqDrafts[id].dirty = false; });
   },
   "eq-reset": (el) => {
     const id = devId(el);
@@ -565,11 +589,6 @@ const ACT = {
     call("device_curve_set", { device: id, index: local.selectedCoolingIdx, policy: ch.policy, source: ch.source || "CpuBios", hysteresis_c: num(ch.hysteresis_c, 3), smoothing_secs: num(ch.smoothing_secs, 0), curve: ch.curve, apply: true }, { btn: el, ok: `${ch.short_label || ch.label} : réglage appliqué à la carte mère` });
   },
   "sio-refresh": (el) => call("device_fan_refresh", { device: el.dataset.device }, { btn: el, ok: "Vitesses actualisées" }),
-  "sio-apply": (el) => {
-    const pct = Number(inputVal(el.dataset.target) ?? 50);
-    call("device_fan_set", { device: el.dataset.device, fan: el.dataset.fan, target: pct }, { btn: el, ok: `Ventilateurs forcés à ${pct} %` });
-  },
-  "sio-auto": (el) => call("device_fan_set", { device: el.dataset.device, fan: el.dataset.fan, target: "auto" }, { btn: el, ok: "Ventilateurs rendus au BIOS" }),
   "sw-fan-ch": (el) => { local.coolingPane = "sw"; local.selectedFanKey = el.dataset.val; render(); },
   "sw-fan-sub": (el) => { local.selectedSwCurveIdx = Number(el.dataset.val) || 0; render(); },
   "sw-fan-mode": (el) => {
@@ -578,11 +597,21 @@ const ACT = {
     const draft = getSwFanDraft(fan);
     draft.mode = el.dataset.val;
     if (draft.mode === "auto") {
-      call("device_fan_rule_set", { device: fan.deviceId, fan: fan.fan.id, mode: "auto" }, { btn: el, ok: "Ventilateur rendu au BIOS" }).then((r) => { if (r) delete local.fanRuleDrafts[fan.key]; });
+      call("device_fan_rule_set", { device: fan.deviceId, fan: fan.fan.id, mode: "auto" }, { btn: el, ok: "Ventilateur rendu au BIOS" }).then((r) => { if (r) { delete local.fanRuleDrafts[fan.key]; render(); } });
     } else {
       render();
     }
   },
+  "sw-curve-preset": (el) => {
+    const fan = unifiedCoolingFans().find((x) => x.key === el.dataset.key);
+    if (!fan) return;
+    const d = getSwFanDraft(fan);
+    if (d.mode !== "mix") d.mode = "curve";
+    d[Number(el.dataset.sub) === 1 ? "mix_curve" : "curve"] = presetCurve(el.dataset.preset, num(fan.fan.min_pct, 30));
+    render();
+  },
+  "sw-fan-cancel": (el) => { delete local.fanRuleDrafts[el.dataset.key]; render(); },
+  "sw-fan-copy": (el) => copyFanRule(el),
   "sw-fan-mix-op": (el) => {
     const fan = unifiedCoolingFans().find((x) => x.key === el.dataset.key);
     if (!fan) return;
@@ -592,30 +621,8 @@ const ACT = {
   "sw-fan-apply": async (el) => {
     const fan = unifiedCoolingFans().find((x) => x.key === el.dataset.key);
     if (!fan) return;
-    const d = getSwFanDraft(fan);
-    const r = await call("device_fan_rule_set", {
-      device: fan.deviceId,
-      fan: fan.fan.id,
-      mode: d.mode,
-      fixed_pct: d.fixed_pct,
-      source: d.source,
-      custom_mix: d.custom_mix,
-      curve: d.curve,
-      hysteresis_c: d.hysteresis_c,
-      smoothing_secs: d.smoothing_secs,
-      ramp_pct_per_sec: d.ramp_pct_per_sec,
-      mix_source: d.mix_source,
-      mix_custom: d.mix_custom,
-      mix_curve: d.mix_curve,
-      mix_op: d.mix_op,
-    }, { btn: el, ok: `${fan.fan.name} : règle appliquée` });
-    if (r) delete local.fanRuleDrafts[fan.key];
-  },
-  "sw-fan-auto": async (el) => {
-    const fan = unifiedCoolingFans().find((x) => x.key === el.dataset.key);
-    if (!fan) return;
-    const r = await call("device_fan_rule_set", { device: fan.deviceId, fan: fan.fan.id, mode: "auto" }, { btn: el, ok: `${fan.fan.name} rendu au BIOS` });
-    if (r) delete local.fanRuleDrafts[fan.key];
+    const r = await call("device_fan_rule_set", { device: fan.deviceId, fan: fan.fan.id, ...getSwFanDraft(fan) }, { btn: el, ok: `${fan.fan.name} : règle appliquée` });
+    if (r) { delete local.fanRuleDrafts[fan.key]; render(); }
   },
   "sw-fan-calibrate": (el) => call("device_fan_calibrate", { device: el.dataset.device, fan: el.dataset.fan }, { btn: el, ok: "Calibration lancée…" }),
   "sw-fan-cal-cancel": (el) => call("device_fan_calibrate", { cancel: true }, { btn: el, ok: "Calibration annulée" }),
@@ -632,6 +639,9 @@ const ACT = {
   // Input / Macros
   "input-engine-on": (el) => call("input_set_enabled", { enabled: true }, { btn: el, ok: "Moteur d'entrée démarré" }),
   "input-layer": (el) => { local.activeLayer = el.dataset.val || "base"; render(); },
+  "key-capture": (el) => captureKey(el),
+  "mouse-btn": (el) => { local.selectedMouseBtn = el.dataset.id; loadRule(true); render(); },
+  "macro-del": (el) => { local.macroSteps.splice(Number(el.dataset.idx), 1); render(); },
   "key-action-tab": (el) => { local.keyActionTab = el.dataset.val || "remap"; render(); },
   "bind-remap": (el) => {
     const layer = local.activeLayer || "base";
@@ -682,13 +692,6 @@ const ACT = {
       setBusy(el, false);
     }
   },
-  "macro-add": () => {
-    const k = inputVal("mac-step-key");
-    const ms = Math.max(0, Number(inputVal("mac-step-ms")) || 15);
-    if (!k) return;
-    local.macroSteps.push({ key: k, down: true, delay_ms: ms }, { key: k, down: false, delay_ms: ms });
-    render();
-  },
   "macro-clear": () => { local.macroSteps = []; render(); },
   "bind-macro": (el) => {
     if (!local.macroSteps.length) { toast("La macro est vide : ajoute ou enregistre des étapes.", "err"); return; }
@@ -738,10 +741,12 @@ const ACT = {
     const cmd = layer === "base" ? "input_remove_mouse_binding" : "input_remove_mouse_layer_binding";
     call(cmd, { ...(layer !== "base" ? { layer } : {}), button: el.dataset.button }, { btn: el, ok: `Règle ${targetLabel(el.dataset.button)} supprimée` });
   },
-  "socd-blocked": (el) => {
-    const list = String(inputVal("socd-blocked") || "").split(",").map((s) => s.trim()).filter(Boolean);
-    call("input_set_esports", { blocked_apps: list }, { btn: el, ok: `Jeux protégés : ${list.join(", ") || "aucun"}` });
+  "socd-app": () => {
+    const cur = arr((S.config.profile.socd || {}).blocked_apps);
+    const app = programName(inputVal("socd-app"));
+    if (app && !cur.includes(app)) call("input_set_esports", { blocked_apps: [...cur, app] }, { ok: `Contre-déplacement en pause dans ${app}` });
   },
+  "socd-app-del": (el) => call("input_set_esports", { blocked_apps: arr((S.config.profile.socd || {}).blocked_apps).filter((a) => a !== el.dataset.app) }, { btn: el, ok: `${el.dataset.app} retiré` }),
   "click-test": () => {
     const res = document.getElementById("es-click-res");
     const now = performance.now();
@@ -759,18 +764,36 @@ const ACT = {
   },
 
   // Profiles
-  "save-config": (el) => call("save_config", {}, { btn: el, ok: "Configuration enregistrée" }),
   "switch-profile": (el) => call("switch_profile", { name: el.dataset.name }, { btn: el, ok: `Profil « ${el.dataset.name} » activé` }),
   "create-profile": (el) => {
     const name = String(inputVal("new-profile") || "").trim();
     if (!name) { toast("Donne un nom au nouveau profil.", "err"); return; }
-    if (S.config.profiles.includes(name)) { toast("Un profil porte déjà ce nom.", "err"); return; }
-    call("create_profile", { name }, { btn: el, ok: `Profil « ${name} » créé` });
+    call("create_profile", { name }, { btn: el, ok: `Profil « ${name} » créé` }).then((r) => { if (r) { local.selectedProfile = name; render(); } });
   },
+  games: (el) => gamesDialog(el.dataset.mode),
+  "game-link": (el) => linkApps((apps) => [...apps, el.dataset.exe], `${el.dataset.exe} lié au profil`, el).then(drawGames),
+  // A profile that already has the name of the game is linked to it instead of being copied.
+  "game-profile": async (el) => {
+    const { name, exe } = el.dataset;
+    const known = S.config.profiles_info.find((p) => p.name.toLowerCase() === name.toLowerCase());
+    local.selectedProfile = known ? known.name : name.slice(0, 60);
+    if (known) await linkApps((apps) => [...apps, exe], `${exe} lié au profil`, el);
+    else await call("create_profile", { name: local.selectedProfile, apps: [exe], activate: false }, { btn: el, ok: `Profil « ${local.selectedProfile} » créé : il s'activera avec le jeu` });
+    drawGames();
+  },
+  "duplicate-profile": (el) => {
+    const base = el.dataset.name.replace(/ \d+$/, "");
+    const used = S.config.profiles.map((n) => n.toLowerCase());
+    let n = 2;
+    while (used.includes(`${base} ${n}`.toLowerCase())) n += 1;
+    const name = `${base} ${n}`;
+    call("create_profile", { name, from: el.dataset.name }, { btn: el, ok: `Profil « ${name} » créé` }).then((r) => { if (r) { local.selectedProfile = name; render(); } });
+  },
+  "delete-profile": (el) => call("delete_profile", { name: el.dataset.name }, { btn: el, ok: `Profil « ${el.dataset.name} » supprimé` }),
   "export-profile": async (el) => {
     setBusy(el, true);
     try {
-      const res = await rpc("profile_export_json", {});
+      const res = await rpc("profile_export_json", el.dataset.name ? { name: el.dataset.name } : {});
       downloadText(`opengear-profil-${String(res.name || "profil").toLowerCase().replace(/[^a-z0-9_-]/g, "_")}.json`, res.json || "{}");
       toast(`Profil « ${res.name} » exporté`, "ok");
     } catch (e) {
@@ -801,15 +824,12 @@ const ACT = {
     };
     inp.click();
   },
-  "linked-save": (el) => {
-    const apps = String(inputVal("linked-apps") || "").split(",").map((s) => s.trim()).filter(Boolean);
-    call("profile_set_linked_apps", { apps }, { btn: el, ok: `${plural(apps.length, "programme lié", "programmes liés")} au profil` });
+  "linked-add": () => {
+    const app = programName(inputVal("linked-app"));
+    if (app) linkApps((cur) => [...cur, app], `${app} lié au profil`);
   },
-  "link-app": (el) => {
-    const cur = arr(S.config.profile.linked_apps).slice();
-    if (!cur.includes(el.dataset.app)) cur.push(el.dataset.app);
-    call("profile_set_linked_apps", { apps: cur }, { btn: el, ok: `${el.dataset.app} lié au profil` });
-  },
+  "link-app": (el) => linkApps((cur) => [...cur, programName(el.dataset.app)], `${el.dataset.app} lié au profil`, el),
+  "unlink-app": (el) => linkApps((cur) => cur.filter((a) => a !== el.dataset.app), `${el.dataset.app} retiré`, el),
 
   // Audio
   "wa-mute": (el) => {
@@ -877,6 +897,90 @@ const ACT = {
   },
 };
 
+/** Name of a program as Windows reports it: « Valorant » means valorant.exe. */
+function programName(raw) {
+  const name = String(raw || "").trim().toLowerCase();
+  return name && !/\.[a-z0-9]+$/.test(name) ? `${name}.exe` : name;
+}
+
+/** Edit the programs that activate the profile shown on the Profils page. */
+function linkApps(edit, ok, btn = null) {
+  const p = S.config.profiles_info.find((x) => x.name === local.selectedProfile);
+  if (!p) return Promise.resolve(null);
+  const apps = [...new Set(edit(arr(p.linked_apps)))];
+  return call("profile_set_linked_apps", { profile: p.name, apps }, { btn, ok });
+}
+
+/** Edit the keys the lighting layer being picked applies to. */
+function setLayerKeys(edit) {
+  const layers = clone(arr(S.config.profile.rgb_layers));
+  const layer = layers[local.layerPick];
+  if (!layer) return;
+  layer.key_filter = edit(arr(layer.key_filter));
+  call("set_rgb_layers", { layers }, { silent: true });
+}
+
+/** Next key pressed fills the list `data-for`. Escape is a key like any other: a click cancels. */
+function captureKey(btn) {
+  if (btn.classList.contains("listening")) return;
+  const label = btn.querySelector("span");
+  const idle = label.textContent;
+  btn.classList.add("listening");
+  label.textContent = t("Appuie…");
+  const stop = () => {
+    document.removeEventListener("keydown", onKey, true);
+    document.removeEventListener("pointerdown", stop, true);
+    btn.classList.remove("listening");
+    label.textContent = idle;
+  };
+  const onKey = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const select = document.getElementById(btn.dataset.for);
+    const id = keyIdForCode(ev.code);
+    stop();
+    if (id && select) { select.value = id; setStatus(`Touche choisie : ${keyLabel(id)}`); } else toast("Touche non reconnue : choisis-la dans la liste.", "err");
+  };
+  document.addEventListener("keydown", onKey, true);
+  document.addEventListener("pointerdown", stop, true);
+}
+
+/** Give the rule of one fan to others, chosen one by one (pumps are never ticked for you). */
+async function copyFanRule(btn) {
+  const fans = unifiedCoolingFans();
+  const from = fans.find((x) => x.key === btn.dataset.key);
+  if (!from) return;
+  const floor = num(from.fan.min_pct, 30);
+  const targets = fans.filter((x) => x !== from);
+  const picked = await openModal({
+    title: "Copier ce réglage",
+    html: `
+      <p class="modal-text">Le réglage de « ${esc(from.fan.name)} » remplacera celui des ventilateurs cochés. Le plancher de sécurité de chacun reste appliqué.</p>
+      <div class="check-list">${targets.map((x) => `<label><input type="checkbox" class="accent-cyan-ctl" value="${esc(x.key)}" ${num(x.fan.min_pct, 30) <= floor ? "checked" : ""} /><span class="grow">${esc(x.fan.name)}</span><span class="muted small">${x.fan.rpm != null ? `${num(x.fan.rpm)} tr/min` : ""}</span></label>`).join("")}</div>`,
+    actions: [
+      { label: "Copier", cls: "btn-primary", value: (back) => [...back.querySelectorAll(".check-list input:checked")].map((i) => i.value) },
+      { label: "Annuler", value: null, autofocus: true },
+    ],
+  });
+  if (!picked || !picked.length) return;
+  const rule = savedFanRule(from);
+  let done = 0;
+  for (const x of targets.filter((y) => picked.includes(y.key))) {
+    const r = await call("device_fan_rule_set", { device: x.deviceId, fan: x.fan.id, ...rule }, { silent: true, rerender: false });
+    if (r) { done += 1; delete local.fanRuleDrafts[x.key]; }
+  }
+  render();
+  if (done) toast(`Réglage copié sur ${plural(done, "ventilateur", "ventilateurs")}`, "ok");
+}
+
+/** Carry out a search result exactly like the button it stands for. */
+function runEntry(entry) {
+  const el = document.createElement("button");
+  Object.entries(entry.data).forEach(([k, v]) => { el.dataset[k] = v; });
+  el.textContent = entry.label;
+  ACT[entry.act](el);
+}
+
 /** Apply one setting of the shared device model. */
 async function setDeviceSetting(el, value, btn = null) {
   const r = await call("device_set", { device: el.dataset.device, setting: el.dataset.setting, value }, { btn, ok: "Réglage appliqué" });
@@ -886,7 +990,37 @@ async function setDeviceSetting(el, value, btn = null) {
 }
 
 const CHANGE = {
-  "linked-apps-change": (el) => ACT["linked-save"](el),
+  "macro-add": (el) => {
+    const ms = Math.max(0, Number(inputVal("mac-step-ms")) || 15);
+    if (!el.value) return;
+    local.macroSteps.push({ key: el.value, down: true, delay_ms: ms }, { key: el.value, down: false, delay_ms: ms });
+    render();
+  },
+  "scene-rename": async (el) => {
+    const { name } = el.dataset;
+    const next = el.value.trim();
+    if (next && next !== name) await call("scene_rename", { name, new_name: next }, { ok: `Ambiance renommée « ${next} »` });
+    drawScenes();
+  },
+  "profile-power": (el) => call("profile_set_power_plan", { profile: el.dataset.profile, guid: el.value || null }, { ok: "Mode d'alimentation du profil enregistré" }),
+  "fan-rename": (el) => {
+    const { device, fan, name } = el.dataset;
+    const next = el.value.trim();
+    if (next === name) { el.value = name; return; }
+    call("device_fan_rename", { device, fan, name: next }, { ok: `Ventilateur renommé « ${next || el.placeholder} »` });
+  },
+  "rename-profile": (el) => {
+    const name = el.dataset.name;
+    const next = el.value.trim();
+    if (!next || next === name) { el.value = name; return; }
+    local.selectedProfile = next;
+    call("rename_profile", { name, new_name: next }, { ok: `Profil renommé « ${next} »` }).then((r) => { if (r === null) { local.selectedProfile = name; render(); } });
+  },
+  "eq-band": (el) => {
+    const id = devId(el);
+    const e = local.eqDrafts[id];
+    if (e) call("device_set_eq", { device_id: id, gains: e.gains.slice() }, { silent: true, rerender: false }).then((r) => { if (r) { e.dirty = false; setStatus("Égaliseur appliqué"); softRender(); } });
+  },
   "ptr-stage-input": (el) => ACT["ptr-stage-save"](el),
   "exp-driver": (el) => call("set_experimental_driver", { name: el.dataset.name, enabled: el.checked }, { ok: el.checked ? "Pilote expérimental activé" : "Pilote expérimental désactivé" }).then((r) => { if (r === null) el.checked = !el.checked; }),
   "ptr-dpi-slider": (el) => {
@@ -959,14 +1093,6 @@ const CHANGE = {
     const cur = clone(arr(S && S.config && S.config.profile && S.config.profile.rgb_layers));
     if (cur[idx]) { cur[idx].effect[el.dataset.field] = safeHex(el.value); call("set_rgb_layers", { layers: cur }, { silent: true }); }
   },
-  "rgb-layer-keys": (el) => {
-    const idx = Number(el.dataset.idx);
-    const cur = clone(arr(S && S.config && S.config.profile && S.config.profile.rgb_layers));
-    if (cur[idx]) {
-      cur[idx].key_filter = String(el.value || "").split(",").map((s) => s.trim()).filter(Boolean);
-      call("set_rgb_layers", { layers: cur }, { silent: true });
-    }
-  },
   "rgb-layer-opacity": (el) => {
     const idx = Number(el.dataset.idx);
     const cur = clone(arr(S && S.config && S.config.profile && S.config.profile.rgb_layers));
@@ -1026,7 +1152,7 @@ const CHANGE = {
   },
   "sw-fan-fixed": (el) => {
     const fan = unifiedCoolingFans().find((x) => x.key === el.dataset.key);
-    if (fan) getSwFanDraft(fan).fixed_pct = Number(el.value);
+    if (fan) { getSwFanDraft(fan).fixed_pct = Number(el.value); render(); }
   },
   "sw-fan-src": (el) => {
     const fan = unifiedCoolingFans().find((x) => x.key === el.dataset.key);
@@ -1042,18 +1168,19 @@ const CHANGE = {
     const d = getSwFanDraft(fan);
     const target = Number(el.dataset.sub) === 1 ? (d.mix_custom = d.mix_custom || { op: "max", a: "cpu", b: "gpu_edge" }) : (d.custom_mix = d.custom_mix || { op: "max", a: "cpu", b: "gpu_edge" });
     target[el.dataset.part] = el.value;
+    render();
   },
   "sw-fan-hyst": (el) => {
     const fan = unifiedCoolingFans().find((x) => x.key === el.dataset.key);
-    if (fan) getSwFanDraft(fan).hysteresis_c = Number(el.value);
+    if (fan) { getSwFanDraft(fan).hysteresis_c = Number(el.value); render(); }
   },
   "sw-fan-smooth": (el) => {
     const fan = unifiedCoolingFans().find((x) => x.key === el.dataset.key);
-    if (fan) getSwFanDraft(fan).smoothing_secs = Number(el.value);
+    if (fan) { getSwFanDraft(fan).smoothing_secs = Number(el.value); render(); }
   },
   "sw-fan-ramp": (el) => {
     const fan = unifiedCoolingFans().find((x) => x.key === el.dataset.key);
-    if (fan) getSwFanDraft(fan).ramp_pct_per_sec = Number(el.value);
+    if (fan) { getSwFanDraft(fan).ramp_pct_per_sec = Number(el.value); render(); }
   },
   "sw-curve-pt": (el) => {
     const fan = unifiedCoolingFans().find((x) => x.key === el.dataset.key);
@@ -1180,7 +1307,6 @@ window.addEventListener("pointercancel", clearPointerDown);
 document.addEventListener("click", (ev) => {
   const el = ev.target.closest("[data-act]");
   if (!el || el.closest("#wizard")) return;
-  if (el.closest(".modal-backdrop")) return;
   if (el.disabled || el.getAttribute("aria-busy") === "true") return;
   const fn = ACT[el.dataset.act];
   if (fn) {
@@ -1206,12 +1332,32 @@ document.addEventListener("input", (ev) => {
 
 document.addEventListener("keydown", (ev) => {
   if (ev.key !== "Enter" || !ev.target || ev.target.tagName !== "INPUT") return;
-  const map = { "new-profile": "create-profile", "linked-apps": "linked-save", "socd-blocked": "socd-blocked", "mac-text": "bind-text", "m-bind-text": "m-bind-text" };
-  const act = map[ev.target.id];
+  const field = ev.target;
+  if (field.classList.contains("title-input")) { ev.preventDefault(); field.blur(); return; }
+  // Fields whose Enter adds an entry, without a button of their own.
+  const add = { "linked-app": "linked-add", "socd-app": "socd-app" }[field.id];
+  if (add) { ev.preventDefault(); ACT[add](field); return; }
+  const act = { "new-profile": "create-profile", "mac-text": "bind-text", "m-bind-text": "m-bind-text" }[field.id];
   if (act) {
     const b = document.querySelector(`[data-act="${act}"]`);
     if (b) { ev.preventDefault(); b.click(); }
   }
+});
+
+// App-wide shortcuts. Digits go by position, so that they also work on an AZERTY board.
+document.addEventListener("keydown", (ev) => {
+  if (!ev.ctrlKey || ev.altKey || ev.metaKey || !S || modalStack.length) return;
+  if (S.system_prefs.macro_recording) return;
+  const digit = /^Digit([1-8])$/.exec(ev.code);
+  const typing = /^(INPUT|TEXTAREA)$/.test(ev.target.tagName) && !["range", "checkbox", "color", "radio"].includes(ev.target.type);
+  const key = ev.key.toLowerCase();
+  if (!typing && ui().can_redo && (ev.shiftKey ? key === "z" : key === "y")) doRedo();
+  else if (ev.shiftKey) return;
+  else if (key === "k") openPalette(runEntry);
+  else if (digit) go(document.querySelectorAll(".nav-item")[Number(digit[1]) - 1].dataset.tab);
+  else if (key === "z" && !typing && ui().can_undo) doUndo();
+  else return;
+  ev.preventDefault();
 });
 
 function isEditing() {
@@ -1283,6 +1429,7 @@ window.__ogTelemetry = (tel) => {
   S.telemetry = tel;
   pushTelemetrySample(tel);
   updateTelemetryDom(tel);
+  syncMicMeter(local.tab === "voice");
 };
 
 window.__ogHotplug = (st) => {

@@ -17,8 +17,8 @@ export const CONFIG_CMDS = new Set([
   "input_set_binding", "input_remove_binding", "input_set_layer_binding", "input_remove_layer_binding",
   "input_set_mouse_binding", "input_remove_mouse_binding", "input_set_mouse_layer_binding", "input_remove_mouse_layer_binding",
   "input_set_esports", "input_set_winlock",
-  "apply_preset", "switch_profile", "create_profile", "profile_set_linked_apps", "profile_import_json",
-  "device_fan_rule_set",
+  "apply_preset", "switch_profile", "create_profile", "rename_profile", "delete_profile", "profile_set_linked_apps", "profile_import_json",
+  "device_fan_rule_set", "device_fan_rename", "profile_set_power_plan", "scene_save", "scene_rename", "scene_delete",
 ]);
 
 export const SVG = (inner, vb = "0 0 20 20") =>
@@ -42,7 +42,17 @@ export const ICONS = {
   ram: SVG('<rect x="2" y="6" width="16" height="8" rx="1.5"/><path d="M5 9v2M8 9v2M11 9v2M14 9v2M4 14v2.5M16 14v2.5"/>'),
   laptop: SVG('<rect x="3" y="4" width="14" height="9" rx="1.5"/><path d="M1.5 15.5h17l-1.5-2.5H3l-1.5 2.5z"/>'),
   chip: SVG('<rect x="4.5" y="4.5" width="11" height="11" rx="2"/><path d="M7.5 2v2.5M12.5 2v2.5M7.5 15.5V18M12.5 15.5V18M2 7.5h2.5M2 12.5h2.5M15.5 7.5H18M15.5 12.5H18"/>'),
+  redo: SVG('<path d="M13 5l3.5 3.5L13 12"/><path d="M16.5 8.5H8a4.5 4.5 0 0 0 0 9h3"/>'),
+  more: SVG('<path d="M5 10h.01M10 10h.01M15 10h.01" stroke-width="2.6"/>'),
+  plus: SVG('<path d="M10 4.5v11M4.5 10h11"/>'),
   undo: SVG('<path d="M7 5L3.5 8.5 7 12"/><path d="M3.5 8.5H12a4.5 4.5 0 0 1 0 9H9"/>'),
+  search: SVG('<circle cx="9" cy="9" r="5.5"/><path d="M13.2 13.2L17 17"/>'),
+  page: SVG('<rect x="3" y="3.5" width="14" height="13" rx="2"/><path d="M3 7.5h14"/>'),
+  slider: SVG('<path d="M3 6.5h7M14 6.5h3M3 13.5h3M10 13.5h7"/><circle cx="12" cy="6.5" r="2"/><circle cx="8" cy="13.5" r="2"/>'),
+  layers: SVG('<rect x="3" y="3" width="14" height="4" rx="1.2"/><rect x="3" y="8.5" width="14" height="4" rx="1.2"/><rect x="3" y="14" width="9" height="3" rx="1.2"/>'),
+  bulb: SVG('<path d="M10 2.5a5 5 0 0 0-3 9v2h6v-2a5 5 0 0 0-3-9z"/><path d="M7.5 16h5"/>'),
+  copy: SVG('<rect x="7" y="7" width="10" height="10" rx="2"/><path d="M13 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/>'),
+  target: SVG('<rect x="3" y="3" width="14" height="14" rx="3"/><path d="M7 13V8l3 3 3-3v5"/>'),
   spark: SVG('<path d="M10 2.5l1.8 5.7 5.7 1.8-5.7 1.8L10 17.5l-1.8-5.7L2.5 10l5.7-1.8L10 2.5z"/>'),
 };
 
@@ -57,6 +67,7 @@ export const LABEL_FMT = {
   pct: (v) => `${Math.round(Number(v) * 100)} %`,
   x: (v) => `${Number(v).toFixed(1)}×`,
   pct100: (v) => `${v} %`,
+  strict: (v) => `${Math.round((Number(v) / 24) * 100)} %`,
   leds: (v) => `${v} LEDs`,
   dpi: (v) => `${v} DPI`,
   deg: (v) => `${v} °C`,
@@ -177,11 +188,6 @@ export const plural = (n, one, many) => `${n} ${n > 1 ? many : one}`;
 export function setTxt(id, txt) {
   const el = document.getElementById(id);
   if (el) el.textContent = txt;
-}
-
-export function setBar(id, pct) {
-  const el = document.getElementById(id);
-  if (el) el.style.width = `${clamp(num(pct), 0, 100)}%`;
 }
 
 export function updateLabel(el) {

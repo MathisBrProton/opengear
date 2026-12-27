@@ -119,7 +119,7 @@
         is_admin: true,
         available: true,
         message: "Interface BIOS/EC ASUSManagement WMI active.",
-        channels: [["CpuFan", "Ventilateur CPU", "CPU_FAN"], ["AioPump", "Pompe AIO", "AIO_PUMP"], ["Cha1", "Châssis 1", "CHA_FAN1"], ["Cha2", "Châssis 2", "CHA_FAN2"]].map(([header, label, short_label], index) => ({ index, header, label, short_label, is_pump: header === "AioPump", policy: index === 1 ? "Manual" : "Standard", source: index === 1 ? "MaxCpuGpu" : "CpuBios", hysteresis_c: 3, smoothing_secs: index === 1 ? 2 : 0, curve: makeCurve() })),
+        channels: [["CpuFan", "Ventilateur CPU", "CPU_FAN"], ["AioPump", "Pompe AIO", "AIO_PUMP"], ["Cha1", "Châssis 1", "CHA_FAN1"], ["Cha2", "Châssis 2", "CHA_FAN2"]].map(([header, label, short_label], index) => ({ index, header, fan: header.toLowerCase(), label, short_label, is_pump: header === "AioPump", policy: index === 1 ? "Manual" : "Standard", source: index === 1 ? "MaxCpuGpu" : "CpuBios", hysteresis_c: 3, smoothing_secs: index === 1 ? 2 : 0, curve: makeCurve() })),
       },
     },
     {
@@ -197,7 +197,8 @@
     ok("autostart", "Démarrage avec Windows", "Désactivé par ton choix."),
     ok("webview", "Moteur d'affichage", "WebView2 131.0."),
   ];
-  const effect = [["Static", "Statique"], ["PerKey", "Couleur par touche"], ["RainbowWave", "Vague Arc-en-ciel"], ["SpiralRainbow", "Spirale Arc-en-ciel"], ["SpectrumCycle", "Cycle de spectre"], ["Breathing", "Respiration"], ["ColorWave", "Vague 2 couleurs"], ["Visor", "Visière (K2000)"], ["Rain", "Pluie néon"], ["Gradient", "Dégradé 2 couleurs"], ["Ambilight", "Ambilight (Écran live)"], ["ReactiveTyping", "Frappe Réactive (Ripple)"], ["AudioVisualizer", "Visualiseur Audio (WASAPI)"], ["Thermal", "Température (CPU / GPU)"], ["Off", "Éteint"]];
+  // Labels and parameters of `opengear_core::EffectKind` (p = primary, s = secondary, v = speed, r = reverse).
+  const effect = [["Static", "Statique", "p"], ["PerKey", "Couleur par touche", "p"], ["RainbowWave", "Vague arc-en-ciel", "vr"], ["SpiralRainbow", "Spirale arc-en-ciel", "vr"], ["SpectrumCycle", "Cycle de couleurs", "v"], ["Breathing", "Respiration", "psv"], ["ColorWave", "Vague bicolore", "psvr"], ["Visor", "Balayage", "psv"], ["Rain", "Pluie", "psv"], ["Gradient", "Dégradé", "psr"], ["Ambilight", "Couleurs de l'écran", ""], ["ReactiveTyping", "Onde à la frappe", "psv"], ["AudioVisualizer", "Rythme du son", "ps"], ["Thermal", "Température", ""], ["Off", "Éteint", ""]];
 
   const STATE = {
     static_info: { manufacturer: "ASUS", model: "ROG STRIX B650E", motherboard: "ROG STRIX B650E-F", bios_version: "3057", cpu_name: "AMD Ryzen 7 7800X3D", gpu_name: "AMD Radeon RX 7900 XT" },
@@ -215,7 +216,7 @@
     telemetry: { cpu_usage_pct: 14, ram_used_gb: 11.4, ram_total_gb: 31.7, ram_usage_pct: 36, gpu: { available: true, temp_c: 44, power_watts: 38, activity_pct: 8 }, sensors: { available: true, source: "PawnIO + ADL2", cpu_temp_c: 48, motherboard_temp_c: 34, nvme_temp_c: 39, aio_pump_rpm: 2850, fans: [{ name: "CPU", rpm: 980 }, { name: "Châssis 1", rpm: 1120 }, { name: "Châssis 2", rpm: 1054 }] }, audio: { available: true, output_volume_pct: 25, output_muted: false, mic_available: true, mic_volume_pct: 80, mic_muted: false } },
     config: { active_profile: "Default", profiles: ["Default", "Gaming", "Travail", "Montage", "Nuit"], device_placements: {}, fan_calibrations: { "superio:mainboard::fan_0": { min_spinning_pct: 30, zero_rpm_supported: false, max_rpm: 1850, samples: [[30, 520], [50, 910], [80, 1480], [100, 1850]] } }, profile: {
       name: "Default", enable_rgb: true, win_lock: false,
-      bindings: { ESC: { type: "Remap", target: "F13" }, CAPSLOCK: { type: "TapHold", tap_key: "ESC", hold_key: "LCTRL", threshold_ms: 200 }, F9: { type: "Text", text: "gg wp" }, F10: { type: "Macro", name: "Copier", mode: "once", steps: [1, 2, 3, 4] }, RWIN: { type: "Disable" }, MENU: { type: "LayerHold", layer: "fn" } },
+      bindings: { ESC: { type: "Remap", target: "F13" }, CAPSLOCK: { type: "TapHold", tap_key: "ESC", hold_key: "LCTRL", threshold_ms: 200 }, F9: { type: "Text", text: "gg wp" }, F10: { type: "Macro", name: "Copier", mode: "once", steps: [["LCTRL", true], ["C", true], ["C", false], ["LCTRL", false]].map(([key, down]) => ({ key, down, delay_ms: 12 })) }, RWIN: { type: "Disable" }, MENU: { type: "LayerHold", layer: "fn" } },
       mouse_bindings: { Back: { type: "Remap", target: "F13" } }, layers: {}, mouse_layers: {},
       socd: { enabled: true, pairs: [1, 2], blocked_apps: ["cs2.exe"] }, key_chatter_ms: 0, mouse_debounce_ms: 0, linked_apps: ["valorant.exe"], device_lighting: { "corsair:k70": { enabled: true, mode: null, zones: {}, zone_led_counts: {} } }, fan_rules: {},
       rgb_layers: [{ name: "Calque 1", enabled: true, blend: "Add", opacity: 0.85, key_filter: [], effect: { kind: "ReactiveTyping", primary: "#FF3D63", secondary: "#00D4FF", speed: 1.2, brightness: 1, reverse: false } }],
@@ -226,7 +227,7 @@
     bindable_mouse_buttons: [{ id: "Middle", label: "Clic molette (M3)" }, { id: "Back", label: "Précédent (M4)" }, { id: "Forward", label: "Suivant (M5)" }, { id: "WheelUp", label: "Molette vers le haut" }, { id: "WheelDown", label: "Molette vers le bas" }],
     bindable_mouse_targets: [{ id: "MouseLeft", label: "Clic gauche (M1)" }, { id: "VolumeUp", label: "Volume +" }],
     keyboard: scen === "empty" ? { keys: [], os_layout: {}, form_factors: [] } : { width: 18.25, height: 6.5, standard: "iso", device_name: qs.get("kb") === "generic" ? null : "CORSAIR K70 RGB TKL", form_factor: "tkl", form_factor_auto: true, standard_auto: true, os_layout: { top_row: "AZERTY", lang_id: "040C" }, form_factors: [{ id: "tkl", label: "TKL" }], keys: KEYS },
-    effects: effect.map(([id, label]) => ({ id, label })),
+    effects: effect.map(([id, label, p]) => ({ id, label, params: { primary: p.includes("p"), secondary: p.includes("s"), speed: p.includes("v"), reverse: p.includes("r"), brightness: id !== "Off" } })),
     blend_modes: [{ id: "Normal", label: "Normal" }, { id: "Add", label: "Addition" }],
     sensor_kinds: [{ id: "Cpu", label: "Processeur" }, { id: "GpuEdge", label: "GPU cœur" }],
     power_plans: [{ guid: "1", name: "Usage normal", active: true }, { guid: "2", name: "Performances élevées", active: false }, { guid: "3", name: "Économie d'énergie", active: false }],
@@ -235,8 +236,46 @@
     experimental_drivers: [["razer", "Razer"], ["steelseries", "SteelSeries"], ["hyperx", "HyperX"], ["openrgb", "OpenRGB (client)"]].map(([name, label]) => ({ name, label, enabled: false })),
   };
 
+  const profileInfo = (name, extra = {}) => ({ name, linked_apps: [], effect: "Statique", primary: "#00D4FF", keys: 0, mouse_buttons: 0, fan_rules: 0, socd: false, ...extra });
+  STATE.config.profiles_info = [
+    profileInfo("Default", { linked_apps: ["valorant.exe"], effect: "Vague arc-en-ciel", keys: 6, mouse_buttons: 1, socd: true }),
+    profileInfo("Gaming", { linked_apps: ["cs2.exe"], effect: "Onde à la frappe", keys: 3, fan_rules: 5 }),
+    profileInfo("Travail"), profileInfo("Montage", { keys: 14 }), profileInfo("Nuit", { effect: "Éteint" }),
+  ];
+  const syncNames = () => { STATE.config.profiles = STATE.config.profiles_info.map((x) => x.name); };
+
   // Enough of the backend to see a control change under the finger.
   const HANDLERS = {
+    create_profile(p) {
+      const from = STATE.config.profiles_info.find((x) => x.name === (p.from || STATE.config.active_profile));
+      STATE.config.profiles_info.push({ ...from, name: p.name, linked_apps: p.apps || [] });
+      if (p.activate !== false) STATE.config.active_profile = p.name;
+      syncNames();
+    },
+    rename_profile(p) {
+      STATE.config.profiles_info.find((x) => x.name === p.name).name = p.new_name;
+      if (STATE.config.active_profile === p.name) STATE.config.active_profile = p.new_name;
+      syncNames();
+    },
+    delete_profile(p) {
+      STATE.config.profiles_info = STATE.config.profiles_info.filter((x) => x.name !== p.name);
+      syncNames();
+      if (STATE.config.active_profile === p.name) STATE.config.active_profile = STATE.config.profiles[0];
+    },
+    profile_set_linked_apps(p) {
+      STATE.config.profiles_info.forEach((x) => { x.linked_apps = x.name === p.profile ? p.apps : x.linked_apps.filter((a) => !p.apps.includes(a)); });
+    },
+    set_rgb_layers(p) { STATE.config.profile.rgb_layers = p.layers; },
+    input_set_esports(p) { if (p.blocked_apps) STATE.config.profile.socd.blocked_apps = p.blocked_apps; },
+    input_set_binding(p) {
+      const kinds = { remap: { type: "Remap", target: p.target }, disable: { type: "Disable" }, text: { type: "Text", text: p.text }, tap_hold: { type: "TapHold", tap_key: p.tap, hold_key: p.hold, threshold_ms: p.tap_ms }, macro: { type: "Macro", name: p.name, mode: p.mode, steps: p.steps }, layer_hold: { type: "LayerHold", layer: p.layer }, layer_toggle: { type: "LayerToggle", layer: p.layer } };
+      STATE.config.profile.bindings[p.key] = kinds[p.kind];
+    },
+    input_remove_binding(p) { delete STATE.config.profile.bindings[p.key]; },
+    device_fan_rule_set(p) {
+      const key = `${p.device}::${p.fan}`;
+      if (p.mode === "auto") delete STATE.config.profile.fan_rules[key]; else STATE.config.profile.fan_rules[key] = { ...p };
+    },
     set_ui_prefs(p) {
       if (p.ui_mode) STATE.ui.mode = p.ui_mode;
       if (p.language) STATE.ui.language = p.language;
@@ -257,7 +296,67 @@
       else if (p.override) c.mode = p.override;
     },
     switch_profile(p) { STATE.config.active_profile = p.name; },
+    scene_save(p) {
+      const words = { lighting: "Éclairage", fans: "Ventilation", sound: "Son", power: "Alimentation" };
+      const scene = { id: `scene:${p.name}`, label: p.name, description: p.parts.map((x) => words[x]).join(" · "), parts: p.parts, custom: true };
+      const i = STATE.presets.findIndex((x) => x.id === scene.id);
+      if (i < 0) STATE.presets.push(scene); else STATE.presets[i] = scene;
+    },
+    scene_rename(p) { Object.assign(STATE.presets.find((x) => x.label === p.name && x.custom), { id: `scene:${p.new_name}`, label: p.new_name }); },
+    scene_delete(p) { STATE.presets = STATE.presets.filter((x) => !(x.custom && x.label === p.name)); },
+    profile_set_power_plan(p) { STATE.config.profiles_info.find((x) => x.name === p.profile).power_plan = p.guid; },
+    device_fan_rename(p) {
+      const d = STATE.device_list.find((x) => x.info.id === p.device);
+      const live = (STATE.telemetry.device_fans || {})[p.device];
+      [...((d.cooling || {}).fans || []), ...((live || {}).fans || [])].filter((f) => f.id === p.fan).forEach((f) => {
+        f.default_name = f.default_name || f.name;
+        f.name = p.name || f.default_name;
+      });
+      ((d.curves || {}).channels || []).filter((c) => c.fan === p.fan).forEach((c) => {
+        c.default_name = c.default_name || c.label;
+        c.label = p.name || c.default_name;
+      });
+    },
   };
+
+  // Undo and redo, with whole snapshots.
+  const UNDOABLE = { create_profile: "Création de profil", rename_profile: "Nom du profil", delete_profile: "Suppression de profil", switch_profile: "Changement de profil", scene_save: "Enregistrement d'une ambiance", scene_rename: "Nom d'une ambiance", scene_delete: "Suppression d'une ambiance", apply_preset: "Ambiance", device_fan_rename: "Nom d'un ventilateur", profile_set_power_plan: "Alimentation du profil", set_rgb_config: "Réglage de l'éclairage" };
+  const past = [], future = [];
+  const snapshot = (label) => ({ label, data: JSON.stringify([STATE.config, STATE.presets, STATE.device_list]) });
+  const history = (from, to, word) => {
+    const e = from.pop();
+    if (!e) return;
+    to.push(snapshot(e.label));
+    [STATE.config, STATE.presets, STATE.device_list] = JSON.parse(e.data);
+    STATE.last_action_msg = `${word} : ${e.label}`;
+  };
+  HANDLERS.undo_last = () => history(past, future, "Annulé");
+  HANDLERS.redo_last = () => history(future, past, "Rétabli");
+  const syncHistory = () => {
+    const top = (l) => (l.length ? l[l.length - 1].label : null);
+    Object.assign(STATE.ui, { can_undo: !!past.length, undo_label: top(past), can_redo: !!future.length, redo_label: top(future) });
+  };
+
+  // Someone talking now and then.
+  let meter = null;
+  const speak = () => {
+    const talking = Math.sin(Date.now() / 1700) > -0.3;
+    const rms = talking ? -19 + 6 * Math.random() - 4 * Math.random() : -72 + 4 * Math.random();
+    if (window.__ogMicLevel) window.__ogMicLevel(Math.min(-1, rms + 9), rms);
+  };
+  HANDLERS.mic_meter = (p) => { clearInterval(meter); meter = p.on ? setInterval(speak, 50) : null; };
+
+  // A live PC: the values move, as on the real one.
+  setInterval(() => {
+    if (!window.__ogTelemetry || scen === "empty" || scen === "error") return;
+    const tel = STATE.telemetry;
+    const drift = (v, by, lo, hi) => Math.min(hi, Math.max(lo, v + (Math.random() - 0.5) * by));
+    tel.cpu_usage_pct = drift(tel.cpu_usage_pct, 9, 4, 60);
+    tel.ram_usage_pct = drift(tel.ram_usage_pct, 0.6, 33, 40);
+    if (tel.gpu) tel.gpu.temp_c = drift(tel.gpu.temp_c, 2, 40, 62);
+    if (tel.sensors && tel.sensors.cpu_temp_c != null) tel.sensors.cpu_temp_c = drift(tel.sensors.cpu_temp_c, 3, 42, 70);
+    window.__ogTelemetry(tel);
+  }, 500);
 
   window.__mockCalls = [];
   window.ipc = {
@@ -274,9 +373,14 @@
           reply({ backups: scen === "empty" ? [] : Array.from({ length: 14 }, (_, i) => ({ created_ms: 1765000000000 + i * 86400000, device_id: "logitech:prox", device_model: "PRO X SUPERLIGHT 2", tag: ["profil", "macro", "repertoire"][i % 3], sector_hex: `0x0${(i % 3) + 1}00`, size: 255, file: `b${i}.bin` })) });
         } else if (cmd === "input_socd_live") {
           reply({ engine_running: true, left: false, right: true, forward: false, back: false });
+        } else if (cmd === "installed_games") {
+          reply({ games: scen === "empty" ? [] : [["Counter-Strike 2", "Steam", "cs2.exe"], ["ELDEN RING", "Steam", "eldenring.exe"], ["Hogwarts Legacy", "Steam", "hogwartslegacy.exe"], ["League of Legends", "Riot Games", "league of legends.exe"], ["Palworld", "Steam", "palworld-win64-shipping.exe"], ["Subnautica", "Epic Games", "subnautica.exe"], ["The Witcher 3: Wild Hunt", "Steam", "witcher3.exe"], ["VALORANT", "Riot Games", "valorant-win64-shipping.exe"]].map(([name, store, exe]) => ({ name, store, exe })) });
         } else {
+          delete STATE.last_action_msg;
+          if (UNDOABLE[cmd]) { past.push(snapshot(UNDOABLE[cmd])); future.length = 0; }
           if (HANDLERS[cmd]) HANDLERS[cmd](payload || {});
-          reply(STATE);
+          syncHistory();
+          reply(cmd === "mic_meter" ? {} : STATE);
         }
       }, 20);
     },

@@ -1,3 +1,4 @@
+use super::scenes::HistoryEntry;
 use super::{
     BackendMsg, SHUTDOWN_REQUESTED, SMART_FAN_ACTIVE, THERMAL_RGB_ACTIVE, UI_VISIBLE, UserEvent,
     send_reply,
@@ -91,7 +92,10 @@ pub(crate) struct BackendEngine {
     pub last_device_frames: HashMap<String, Vec<Rgb>>,
     pub live_active_devices: HashSet<String>,
     pub last_selftest: Option<SelfTestReport>,
-    pub undo_stack: Vec<(String, AppConfig)>,
+    pub undo_stack: Vec<HistoryEntry>,
+    pub redo_stack: Vec<HistoryEntry>,
+    /// Live microphone level, while the voice screen is shown.
+    pub mic_meter: Option<opengear_platform::mic_monitor::MicMeter>,
     pub visible_apps_cache: Option<(Instant, Vec<String>)>,
     pub watchdog_spawned: bool,
     /// Crash marker file (`None` = no marker at all: headless audits must never touch the
@@ -330,6 +334,8 @@ impl BackendEngine {
             live_active_devices: HashSet::new(),
             last_selftest: None,
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            mic_meter: None,
             visible_apps_cache: None,
             watchdog_spawned: false,
             fan_marker_path: Some(fan_watchdog::marker_path()),
@@ -369,6 +375,8 @@ impl BackendEngine {
             let _ = eng.input_engine.start();
         }
         eng.sync_openrgb_server();
+        eng.apply_profile_power_plan();
+        eng.persist_config();
         eng.sync_tray_state();
         eng
     }
@@ -410,6 +418,8 @@ impl BackendEngine {
             live_active_devices: HashSet::new(),
             last_selftest: None,
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            mic_meter: None,
             visible_apps_cache: None,
             watchdog_spawned: false,
             fan_marker_path: None,
@@ -482,6 +492,13 @@ impl BackendEngine {
                 .iter()
                 .map(|p| p.name.clone())
                 .collect(),
+            presets: self
+                .presets_json()
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| Some((p["id"].as_str()?.into(), p["label"].as_str()?.into())))
+                .collect(),
             socd_enabled: prof.socd.enabled,
             sync_rgb_enabled: sync_rgb,
             status_line: parts.join(" · "),
@@ -490,7 +507,16 @@ impl BackendEngine {
     }
 
     pub(crate) fn persist_config(&mut self) {
-        if let Err(e) = self.config.save(&self.config_path) {
+        // The profile brought up by a game is not the one the user chose: a restart must not
+        // start on it.
+        let saved = if self.auto_switched {
+            let mut c = self.config.clone();
+            c.active_profile = self.manual_profile_name.clone();
+            c.save(&self.config_path)
+        } else {
+            self.config.save(&self.config_path)
+        };
+        if let Err(e) = saved {
             error!("Sauvegarde des profils impossible : {e:#}");
         }
     }
@@ -712,8 +738,13 @@ impl BackendEngine {
         self.sync_cooling_marker();
     }
 
+    /// Temperatures the fan curves follow. A frozen reading counts as missing, which sends the
+    /// fans to their fail-safe speed instead of leaving them on an old temperature.
     pub(crate) fn sensor_readings(&self) -> SensorReadings {
-        let sensors = self.latest_sensors();
+        let mut sensors = self.latest_sensors();
+        if sensors.is_stale(Instant::now()) {
+            sensors = HardwareSensorsSnapshot::default();
+        }
         SensorReadings {
             cpu: sensors.cpu_temp_c,
             gpu_edge: self
@@ -868,6 +899,12 @@ impl BackendEngine {
                 .ok_or_else(|| format!("Ventilateur introuvable : {fan_id}"))?;
             (fan.name, fan.min_pct.min(100))
         };
+        let fan_name = self
+            .config
+            .fan_names
+            .get(&fan_rule_key(device_id, fan_id))
+            .cloned()
+            .unwrap_or(fan_name);
         let mut steps: Vec<u8> = [100u8, 80, 65, 50, 40, 30, 20, 10, 0]
             .into_iter()
             .filter(|&p| p >= min_pct)
@@ -966,6 +1003,8 @@ impl BackendEngine {
     }
 
     pub(crate) fn restore_hardware_on_exit(&mut self) {
+        self.mic_meter = None;
+        self.restore_power_plan();
         self.openrgb_server = None;
         self.input_engine.stop();
         reset_held_state();
@@ -1120,44 +1159,8 @@ impl BackendEngine {
                 let fg = get_foreground_exe_name();
                 if fg != self.foreground_app {
                     self.foreground_app = fg.clone();
-                    let mut state_changed = false;
-
-                    if self.config.auto_profile_switch
-                        && let Some(ref exe) = fg
-                        && exe != "opengear.exe"
-                    {
-                        let matched = self
-                            .config
-                            .profiles
-                            .iter()
-                            .find(|pr| pr.linked_apps.iter().any(|a| a.eq_ignore_ascii_case(exe)))
-                            .map(|pr| pr.name.clone());
-
-                        if let Some(target_prof) = matched {
-                            if self.config.active_profile != target_prof {
-                                if !self.auto_switched {
-                                    self.manual_profile_name = self.config.active_profile.clone();
-                                }
-                                self.config.active_profile = target_prof;
-                                self.auto_switched = true;
-                                self.sync_input_rules();
-                                self.apply_profile_fan_rules();
-                                state_changed = true;
-                            }
-                        } else if self.auto_switched
-                            && self
-                                .config
-                                .profiles
-                                .iter()
-                                .any(|pr| pr.name == self.manual_profile_name)
-                        {
-                            self.config.active_profile = self.manual_profile_name.clone();
-                            self.auto_switched = false;
-                            self.sync_input_rules();
-                            self.apply_profile_fan_rules();
-                            state_changed = true;
-                        }
-                    }
+                    let mut state_changed = self.config.auto_profile_switch
+                        && self.follow_foreground_app(fg.as_deref());
 
                     let blocked = {
                         let prof = self.config.active_profile_mut();
@@ -1473,6 +1476,7 @@ impl BackendEngine {
                     send_reply(proxy, id, Ok(st));
                 }
             }
+            BackendMsg::WorkerReply { id, result } => send_reply(proxy, id, result),
             BackendMsg::VoiceCalibrationDone {
                 id,
                 result,
@@ -1503,6 +1507,8 @@ impl BackendEngine {
                     && matches!(req.payload["phase"].as_str(), Some("noise" | "voice"));
                 if req.cmd == "pawnio_install" || req.cmd == "run_selftest" {
                     self.spawn_async_job(req.id, &req.cmd, backend_tx.clone());
+                } else if req.cmd == "installed_games" {
+                    self.spawn_game_scan(req.id, backend_tx.clone());
                 } else if long_calibration {
                     self.spawn_voice_calibration(req.id, &req.payload, backend_tx.clone());
                 } else {
@@ -2061,7 +2067,37 @@ impl BackendEngine {
         }
         self.reapply_runtime_state();
         self.apply_profile_fan_rules();
+        self.apply_profile_power_plan();
         self.persist_config();
+    }
+
+    /// Bring up the profile linked to the program in the foreground, or go back to the profile
+    /// chosen by the user. Returns whether the active profile changed.
+    pub(crate) fn follow_foreground_app(&mut self, exe: Option<&str>) -> bool {
+        let Some(exe) = exe.filter(|e| *e != "opengear.exe") else {
+            return false;
+        };
+        let exists = |cfg: &AppConfig, n: &str| cfg.profiles.iter().any(|p| p.name == n);
+        let linked = self
+            .config
+            .profiles
+            .iter()
+            .find(|p| p.linked_apps.iter().any(|a| a.eq_ignore_ascii_case(exe)))
+            .map(|p| p.name.clone());
+        let target = match linked {
+            Some(name) if name != self.config.active_profile => name,
+            None if self.auto_switched && exists(&self.config, &self.manual_profile_name) => {
+                self.manual_profile_name.clone()
+            }
+            _ => return false,
+        };
+        if !self.auto_switched {
+            self.manual_profile_name = self.config.active_profile.clone();
+        }
+        self.auto_switched = target != self.manual_profile_name;
+        self.config.active_profile = target;
+        self.apply_restored_config();
+        true
     }
 
     pub(crate) fn push_blackout_frame(&mut self) {
@@ -2596,6 +2632,25 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn fans_do_not_follow_a_frozen_temperature() {
+        let engine = BackendEngine::new_headless(
+            std::env::temp_dir().join("opengear-frozen-sensor-test.toml"),
+            AppConfig::default(),
+            Vec::new(),
+        );
+        let set = |age: u64| {
+            *engine.shared_sensors.lock().unwrap() = HardwareSensorsSnapshot {
+                cpu_temp_c: Some(45.0),
+                read_at: Instant::now().checked_sub(Duration::from_secs(age)),
+                ..Default::default()
+            };
+            engine.sensor_readings().cpu
+        };
+        assert_eq!(set(3), Some(45.0));
+        assert_eq!(set(60), None);
     }
 
     #[test]

@@ -72,16 +72,33 @@ function sampleEffect(rgb, keyCode, nx, ny, t) {
   return `rgb(${Math.round(c[0] * br)},${Math.round(c[1] * br)},${Math.round(c[2] * br)})`;
 }
 
+/** Still picture of an effect, for its button: time runs from left to right when it is uniform. */
+export function effectSwatch(kind, primary, secondary) {
+  const strip = {
+    Ambilight: "linear-gradient(90deg,#1d6fd8,#35c2a0,#f0b64a,#d9534f)",
+    Thermal: "linear-gradient(90deg,#00d0ff,#00e996,#ffb91e,#ff1e46)",
+    Off: "#1c1c1f",
+    AudioVisualizer: `linear-gradient(90deg,${[30, 70, 45, 95, 60, 35, 80, 50].map((h, i) => `${i % 2 ? primary : secondary} ${i * 12.5}% ${i * 12.5 + 9}%,#1c1c1f ${i * 12.5 + 9}% ${(i + 1) * 12.5}%`).join(",")})`,
+    ReactiveTyping: `radial-gradient(circle at 50% 50%,${primary} 0 12%,#1c1c1f 24% 38%,${primary} 50%,#1c1c1f 64%)`,
+    PerKey: `linear-gradient(90deg,${["#ff1848", "#ffc400", "#00eb91", "#00d4ff", "#9b3cff"].map((c, i) => `${c} ${i * 20}% ${i * 20 + 17}%,#1c1c1f ${i * 20 + 17}% ${(i + 1) * 20}%`).join(",")})`,
+  }[kind];
+  if (strip) return strip;
+  const cfg = { kind, primary, secondary, speed: 1, brightness: 1, reverse: false };
+  const span = { SpectrumCycle: 8, Breathing: Math.PI }[kind];
+  const at = (x) => (span ? sampleEffect(cfg, "", 0.5, 0.5, x * span + (kind === "Breathing" ? -Math.PI / 4 : 0)) : sampleEffect(cfg, "", x, 0.5, 0.9));
+  return `linear-gradient(90deg,${Array.from({ length: 13 }, (_, i) => at(i / 12)).join(",")})`;
+}
+
 let lastStepMs = 0;
 
 function stepPreview(nowMs) {
   requestAnimationFrame(stepPreview);
   if (document.visibilityState !== "visible" || !S) return;
-  if (local.tab !== "lighting" && local.tab !== "input") return;
+  if (local.tab !== "lighting") return;
   if (nowMs - lastStepMs < 85) return;
   lastStepMs = nowMs;
 
-  const keys = document.querySelectorAll(".kb-key");
+  const keys = document.querySelectorAll("[data-live] .kb-key");
   const canvasLeds = document.querySelectorAll(".canvas-led");
   if (!keys.length && !canvasLeds.length) return;
 

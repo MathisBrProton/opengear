@@ -3,6 +3,7 @@ pub(crate) mod commands;
 pub(crate) mod devices;
 pub(crate) mod endpoint_tests;
 pub(crate) mod keyboard_view;
+pub(crate) mod scenes;
 pub(crate) mod state;
 
 use crate::fan_watchdog;
@@ -38,6 +39,8 @@ const JS_MODALS: &[u8] = include_bytes!("../../ui/js/modals.js");
 const JS_STATE: &[u8] = include_bytes!("../../ui/js/state.js");
 const JS_COMPONENTS: &[u8] = include_bytes!("../../ui/js/components.js");
 const JS_RGB_PREVIEW: &[u8] = include_bytes!("../../ui/js/rgb-preview.js");
+const JS_PALETTE: &[u8] = include_bytes!("../../ui/js/palette.js");
+const JS_DIALOGS: &[u8] = include_bytes!("../../ui/js/dialogs.js");
 const JS_VIEW_HOME: &[u8] = include_bytes!("../../ui/js/views/home.js");
 const JS_VIEW_LIGHTING: &[u8] = include_bytes!("../../ui/js/views/lighting.js");
 const JS_VIEW_PERFORMANCE: &[u8] = include_bytes!("../../ui/js/views/performance.js");
@@ -92,6 +95,11 @@ pub(crate) enum BackendMsg {
         refresh_hw: bool,
         error: Option<String>,
     },
+    /// Answer of a worker thread that changes nothing in the engine.
+    WorkerReply {
+        id: u64,
+        result: std::result::Result<Value, String>,
+    },
     /// A voice calibration phase finished on its worker thread.
     VoiceCalibrationDone {
         id: u64,
@@ -140,6 +148,8 @@ pub(crate) fn resolve_static_asset(path: &str) -> Option<(&'static [u8], &'stati
             "application/javascript; charset=utf-8",
             false,
         )),
+        "/js/dialogs.js" => Some((JS_DIALOGS, "application/javascript; charset=utf-8", false)),
+        "/js/palette.js" => Some((JS_PALETTE, "application/javascript; charset=utf-8", false)),
         "/js/views/home.js" => Some((JS_VIEW_HOME, "application/javascript; charset=utf-8", false)),
         "/js/views/lighting.js" => Some((
             JS_VIEW_LIGHTING,
@@ -343,7 +353,8 @@ pub fn run_gui(cli_minimized: bool) -> Result<()> {
                         Duration::from_secs(60)
                     };
                     if last_probe.is_none_or(|t| t.elapsed() >= interval) {
-                        let snap = read_hardware_sensors();
+                        let mut snap = read_hardware_sensors();
+                        snap.read_at = Some(Instant::now());
                         last_available = snap.available;
                         last_probe = Some(Instant::now());
                         if let Ok(mut g) = sensors_bg.lock() {

@@ -9,6 +9,7 @@ description = "Vendor-neutral Windows services: COM WMI client, UAC elevation, p
 anyhow.workspace = true
 opengear-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 libloading.workspace = true
 libc.workspace = true

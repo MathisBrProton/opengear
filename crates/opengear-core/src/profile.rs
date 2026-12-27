@@ -3,6 +3,7 @@ use crate::cooling::{FanCalibration, SoftwareFanRule};
 use crate::device::{KeyboardLayout, PollingRate};
 use crate::keyboard::FormFactor;
 use crate::lighting::{DeviceLightingConfig, Placement};
+use crate::scene::Scene;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -170,6 +171,9 @@ pub struct KeyboardProfile {
     /// Per-fan universal software cooling rules keyed by `"{device_id}::{fan_id}"`.
     #[serde(default)]
     pub fan_rules: BTreeMap<String, SoftwareFanRule>,
+    /// Windows power plan (GUID) in force while this profile is active (`None` = left alone).
+    #[serde(default)]
+    pub power_plan: Option<String>,
 }
 
 impl Default for KeyboardProfile {
@@ -197,6 +201,7 @@ impl Default for KeyboardProfile {
             device_lighting: BTreeMap::new(),
             lighting_migrated: true,
             fan_rules: BTreeMap::new(),
+            power_plan: None,
         }
     }
 }
@@ -212,6 +217,14 @@ fn default_omen_zones() -> [String; 4] {
         "#00D4FF".to_string(),
         "#00D4FF".to_string(),
     ]
+}
+
+/// Power plans (GUID) while a profile imposes its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerPlanOverride {
+    /// In force before the profile, given back afterwards.
+    pub before: String,
+    pub set: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,6 +281,16 @@ pub struct AppConfig {
     /// Measured fan calibrations keyed by `"{device_id}::{fan_id}"`.
     #[serde(default)]
     pub fan_calibrations: BTreeMap<String, FanCalibration>,
+    /// Names given to fans by the user, keyed by `"{device_id}::{fan_id}"`.
+    #[serde(default)]
+    pub fan_names: BTreeMap<String, String>,
+    /// Scenes saved by the user.
+    #[serde(default)]
+    pub scenes: Vec<Scene>,
+    /// Set while a profile replaces the Windows power plan. On disk so that a crash during a
+    /// game does not lose the plan to go back to.
+    #[serde(default)]
+    pub power_plan_override: Option<PowerPlanOverride>,
     pub profiles: Vec<KeyboardProfile>,
 }
 
@@ -301,6 +324,9 @@ impl Default for AppConfig {
             device_placements: BTreeMap::new(),
             experimental_drivers: BTreeSet::new(),
             fan_calibrations: BTreeMap::new(),
+            fan_names: BTreeMap::new(),
+            scenes: Vec::new(),
+            power_plan_override: None,
             profiles: vec![KeyboardProfile::default()],
         }
     }
@@ -453,6 +479,18 @@ impl AppConfig {
         );
     }
 
+    /// Go back to the undoable part of `snapshot`. App preferences (language, start-up, drivers…)
+    /// are not undoable: undoing a colour must never switch the language back.
+    pub fn restore_undoable(&mut self, snapshot: Self) {
+        self.active_profile = snapshot.active_profile;
+        self.keyboard_form_factor = snapshot.keyboard_form_factor;
+        self.keyboard_standard = snapshot.keyboard_standard;
+        self.device_placements = snapshot.device_placements;
+        self.fan_names = snapshot.fan_names;
+        self.scenes = snapshot.scenes;
+        self.profiles = snapshot.profiles;
+    }
+
     pub fn active_profile_mut(&mut self) -> &mut KeyboardProfile {
         let idx = self
             .profiles
@@ -470,6 +508,62 @@ impl AppConfig {
 mod tests {
     use super::*;
     use crate::color::{EffectKind, Rgb};
+
+    #[test]
+    fn undo_leaves_app_preferences_alone() {
+        let before = AppConfig::default();
+        let mut now = before.clone();
+        now.language = "en".into();
+        now.battery_alerts = false;
+        now.fan_names.insert("d::f".into(), "Façade".into());
+        now.profiles[0].name = "Jeu".into();
+        now.restore_undoable(before);
+        assert_eq!(now.language, "en");
+        assert!(!now.battery_alerts);
+        assert!(now.fan_names.is_empty());
+        assert_eq!(now.profiles[0].name, "Default");
+    }
+
+    #[test]
+    fn scenes_and_fan_names_survive_the_file() {
+        let dir = temp_dir("scenes");
+        let path = dir.join("p.toml");
+        let mut cfg = AppConfig::default();
+        cfg.profiles[0].power_plan = Some("381b4222-f694-41f0-9685-ff5bb260df2e".into());
+        cfg.fan_names
+            .insert("superio:mainboard::fan_0".into(), "Façade".into());
+        cfg.scenes.push(Scene {
+            name: "Cinéma".into(),
+            lighting: Some(crate::scene::SceneLighting::of(&cfg.profiles[0])),
+            fan_rules: Some([("d::f".into(), SoftwareFanRule::default())].into()),
+            live: crate::scene::LiveScene {
+                fan_curves: [(
+                    "d::cpu".into(),
+                    crate::cooling::FanChannelConfig::default_for(
+                        crate::cooling::FanHeaderKind::CpuFan,
+                    ),
+                )]
+                .into(),
+                settings: [
+                    ("l::perf".into(), crate::driver::Value::Text("quiet".into())),
+                    ("l::backlight".into(), crate::driver::Value::Bool(true)),
+                ]
+                .into(),
+                equalizers: [("h".into(), vec![-3, 0, 4])].into(),
+                output_volume_pct: Some(35),
+                ..Default::default()
+            },
+        });
+        cfg.save(&path).unwrap();
+        let back = AppConfig::load(&path).unwrap();
+        assert_eq!(back.fan_names, cfg.fan_names);
+        assert_eq!(back.profiles[0].power_plan, cfg.profiles[0].power_plan);
+        assert_eq!(back.scenes[0].name, "Cinéma");
+        assert_eq!(back.scenes[0].live, cfg.scenes[0].live);
+        assert!(back.scenes[0].lighting.is_some());
+        assert_eq!(back.scenes[0].fan_rules.as_ref().map(|r| r.len()), Some(1));
+        let _ = fs::remove_dir_all(dir);
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

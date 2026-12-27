@@ -1019,6 +1019,72 @@ pub(crate) fn run_all_endpoint_checks() -> Vec<EndpointCheckResult> {
             if prof.linked_apps != vec!["notepad.exe".to_string()] {
                 return Err("linked_apps non normalisé".into());
             }
+
+            // Same name in another case: refused, on creation as on renaming.
+            cmd_err(&mut eng, "create_profile", json!({ "name": "auditPROFIL" }))?;
+            cmd_ok(
+                &mut eng,
+                "create_profile",
+                json!({ "name": "Copie", "from": "AuditProfil" }),
+            )?;
+            if !eng.config.active_profile_mut().linked_apps.is_empty() {
+                return Err("la copie reprend les programmes liés".into());
+            }
+            cmd_err(
+                &mut eng,
+                "rename_profile",
+                json!({ "name": "Copie", "new_name": "AuditProfil" }),
+            )?;
+            cmd_ok(
+                &mut eng,
+                "rename_profile",
+                json!({ "name": "Copie", "new_name": "Copie 2" }),
+            )?;
+            if eng.config.active_profile != "Copie 2" || eng.manual_profile_name != "Copie 2" {
+                return Err("profil actif perdu au renommage".into());
+            }
+            // Linking a program moves it: two profiles never claim the same one.
+            cmd_ok(
+                &mut eng,
+                "profile_set_linked_apps",
+                json!({ "profile": "Copie 2", "apps": ["notepad.exe"] }),
+            )?;
+            let owners = |eng: &BackendEngine| {
+                eng.config
+                    .profiles
+                    .iter()
+                    .filter(|pr| pr.linked_apps.iter().any(|a| a == "notepad.exe"))
+                    .map(|pr| pr.name.clone())
+                    .collect::<Vec<_>>()
+            };
+            if owners(&eng) != ["Copie 2"] {
+                return Err(format!("programme lié à {:?}", owners(&eng)));
+            }
+            let count = eng.config.profiles.len();
+            cmd_ok(&mut eng, "delete_profile", json!({ "name": "Copie 2" }))?;
+            if eng.config.profiles.len() != count - 1
+                || eng.config.active_profile == "Copie 2"
+                || eng.manual_profile_name == "Copie 2"
+            {
+                return Err("profil supprimé encore référencé".into());
+            }
+            cmd_err(&mut eng, "delete_profile", json!({ "name": "Copie 2" }))?;
+            cmd_ok(&mut eng, "undo_last", json!({}))?;
+            if eng.config.active_profile != "Copie 2" {
+                return Err("suppression de profil non annulable".into());
+            }
+            cmd_ok(&mut eng, "switch_profile", json!({ "name": "AuditProfil" }))?;
+            for name in eng
+                .config
+                .profiles
+                .iter()
+                .map(|pr| pr.name.clone())
+                .filter(|n| n != "AuditProfil")
+                .collect::<Vec<_>>()
+            {
+                cmd_ok(&mut eng, "delete_profile", json!({ "name": name }))?;
+            }
+            cmd_err(&mut eng, "delete_profile", json!({ "name": "AuditProfil" }))?;
             Ok("Roundtrip profil + rejet JSON invalide/nom vide OK".into())
         },
     );
@@ -1031,6 +1097,80 @@ pub(crate) fn run_all_endpoint_checks() -> Vec<EndpointCheckResult> {
         cmd_ok(&mut eng, "undo_last", json!({}))?;
         Ok("4 préréglages + annulation undo OK".into())
     });
+
+    check(&mut results, "scene_* + undo of device settings", || {
+        let eq = |eng: &mut BackendEngine| eng.live_scene().equalizers.clone();
+        cmd_ok(
+            &mut eng,
+            "scene_save",
+            json!({ "name": "Audit", "parts": ["lighting", "fans", "sound", "power"] }),
+        )?;
+        let saved = eq(&mut eng);
+        let Some((dev, gains)) = saved.iter().next().map(|(d, g)| (d.clone(), g.clone())) else {
+            return Err("Aucun égaliseur dans l'ambiance".into());
+        };
+        let flat = vec![-2i8; gains.len()];
+        cmd_ok(
+            &mut eng,
+            "device_set_eq",
+            json!({ "device_id": dev, "gains": flat }),
+        )?;
+        cmd_ok(&mut eng, "apply_preset", json!({ "preset": "scene:Audit" }))?;
+        if eq(&mut eng) != saved {
+            return Err("L'ambiance n'a pas rétabli l'égaliseur".into());
+        }
+        cmd_ok(&mut eng, "undo_last", json!({}))?;
+        if eq(&mut eng)[&dev] != flat {
+            return Err("L'annulation n'a pas rendu l'égaliseur précédent".into());
+        }
+        cmd_ok(&mut eng, "redo_last", json!({}))?;
+        if eq(&mut eng) != saved {
+            return Err("Le rétablissement n'a pas remis l'ambiance".into());
+        }
+        cmd_ok(
+            &mut eng,
+            "scene_rename",
+            json!({ "name": "Audit", "new_name": "Audit 2" }),
+        )?;
+        cmd_ok(&mut eng, "scene_delete", json!({ "name": "Audit 2" }))?;
+        cmd_err(&mut eng, "apply_preset", json!({ "preset": "scene:Audit" }))?;
+        Ok("Enregistrer, appliquer, annuler, rétablir, renommer, supprimer OK".into())
+    });
+
+    check(
+        &mut results,
+        "device_fan_rename + profile_set_power_plan",
+        || {
+            let st = cmd_ok(&mut eng, "get_state", json!({}))?;
+            let fans = st["telemetry"]["device_fans"]
+                .as_object()
+                .and_then(|m| m.iter().find(|(_, c)| c["fans"][0]["id"].is_string()))
+                .ok_or("Aucun ventilateur simulé")?;
+            let (dev, fan) = (fans.0.clone(), fans.1["fans"][0].clone());
+            let rename = |name: &str| json!({ "device": dev, "fan": fan["id"], "name": name });
+            let st = cmd_ok(&mut eng, "device_fan_rename", rename(" Façade "))?;
+            let now = &st["telemetry"]["device_fans"][&dev]["fans"][0];
+            if now["name"] != "Façade" || now["default_name"] != fan["name"] {
+                return Err(format!("Nom non appliqué : {now}"));
+            }
+            let st = cmd_ok(&mut eng, "device_fan_rename", rename(""))?;
+            if st["telemetry"]["device_fans"][&dev]["fans"][0] != fan {
+                return Err("Nom d'origine non rendu".into());
+            }
+            cmd_err(
+                &mut eng,
+                "device_fan_rename",
+                json!({ "device": dev, "fan": "inconnu", "name": "X" }),
+            )?;
+            cmd_err(
+                &mut eng,
+                "profile_set_power_plan",
+                json!({ "guid": "pas-un-guid" }),
+            )?;
+            cmd_err(&mut eng, "mic_meter", json!({ "on": true }))?;
+            Ok("Nom posé puis rendu, entrées invalides refusées".into())
+        },
+    );
 
     // 4. Lighting & RGB endpoints + mixed Hardware/Global render verification
     check(&mut results, "lighting_* & rgb_* & live_frame", || {

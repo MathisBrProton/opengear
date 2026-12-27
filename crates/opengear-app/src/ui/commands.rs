@@ -1,10 +1,8 @@
-use super::backend::{
-    BackendEngine, apply_validated_hw_effect, migrate_legacy_profiles, release_device_lighting,
-    seed_and_resize_device_lighting,
-};
+use super::backend::{BackendEngine, apply_validated_hw_effect, release_device_lighting};
 #[cfg(test)]
 use super::backend::{battery_alert_step, changed_vendors};
-use super::{BackendMsg, MINIMIZE_TO_TRAY, UserEvent};
+use super::scenes::HistoryEntry;
+use super::{BackendMsg, MINIMIZE_TO_TRAY, UI_VISIBLE, UserEvent};
 use crate::audio_ext::{set_endpoint_mute, set_endpoint_volume};
 use crate::selftest::run_full_selftest;
 use crate::system_ext::idle_duration;
@@ -24,8 +22,9 @@ use opengear_core::{
     RgbLayer, SocdPair, scan_hid_devices,
 };
 use opengear_input::movement_keys_effective;
+use opengear_platform::mic_monitor::{MicMeter, NoiseSample};
 use opengear_platform::pawnio::install_official_pawnio;
-use opengear_platform::{is_elevated, list_power_plans, relaunch_as_admin, set_active_power_plan};
+use opengear_platform::{is_elevated, relaunch_as_admin};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -33,7 +32,6 @@ use std::sync::mpsc;
 use tao::event_loop::EventLoopProxy;
 
 const MAX_PROFILE_IMPORT_BYTES: usize = 2 * 1024 * 1024;
-const UNDO_DEPTH: usize = 20;
 const POWER_PLAN_BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 const POWER_PLAN_HIGH_PERF: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
 const POWER_PLAN_ULTIMATE: &str = "e9a42b02-d5df-448d-aa00-03f14749eb61";
@@ -60,6 +58,8 @@ fn undo_label_for(cmd: &str) -> Option<&'static str> {
         "set_rgb_layers" => "Calques RGB",
         "switch_profile" => "Changement de profil",
         "create_profile" => "Création de profil",
+        "rename_profile" => "Nom du profil",
+        "delete_profile" => "Suppression de profil",
         "set_keyboard_layout" => "Format du clavier",
         "input_set_winlock" => "Verrou de la touche Windows",
         "input_set_binding" => "Assignation de touche",
@@ -73,7 +73,12 @@ fn undo_label_for(cmd: &str) -> Option<&'static str> {
         "input_set_esports" => "Réglages e-sport",
         "profile_set_linked_apps" => "Applications liées au profil",
         "profile_import_json" => "Import de profil",
-        "apply_preset" => "Préréglage",
+        "apply_preset" => "Ambiance",
+        "scene_save" => "Enregistrement d'une ambiance",
+        "scene_rename" => "Nom d'une ambiance",
+        "scene_delete" => "Suppression d'une ambiance",
+        "profile_set_power_plan" => "Alimentation du profil",
+        "device_fan_rename" => "Nom d'un ventilateur",
         "device_fan_rule_set" => "Règle de ventilation",
         _ => return None,
     })
@@ -156,10 +161,21 @@ pub(crate) fn is_valid_power_guid(s: &str) -> bool {
         .all(|(p, len)| p.len() == len && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Program names of a request, as compared with the foreground program.
+fn parse_apps(p: &Value) -> Vec<String> {
+    p["apps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 pub(crate) fn normalize_profile_name(raw: &str) -> std::result::Result<String, String> {
     let name = raw.trim().to_string();
     if name.is_empty() {
-        return Err("Nom de profil manquant dans le JSON".into());
+        return Err("Nom de profil vide".into());
     }
     Ok(name)
 }
@@ -173,7 +189,7 @@ pub(crate) fn check_import_size(raw: &str) -> std::result::Result<(), String> {
 
 /// One guided-calibration phase, run on a worker thread. Returns the reply and whether new
 /// settings were applied (the backend then reloads the voice device).
-fn run_voice_calibration_phase(phase: &str, noise_peak_db: f32) -> (Result<Value, String>, bool) {
+fn run_voice_calibration_phase(phase: &str, noise: NoiseSample) -> (Result<Value, String>, bool) {
     use opengear_platform::{mic_monitor, voice_apo};
     match phase {
         "noise" => {
@@ -194,7 +210,7 @@ fn run_voice_calibration_phase(phase: &str, noise_peak_db: f32) -> (Result<Value
             }
         }
         "voice" => {
-            let summary = match mic_monitor::measure_voice_step(noise_peak_db, 5000) {
+            let summary = match mic_monitor::measure_voice_step(noise, 5000) {
                 Ok(s) => s,
                 Err(e) => {
                     // Failed: the user's previous settings (and on/off state) go live again.
@@ -236,12 +252,15 @@ impl BackendEngine {
     /// also drives fan curves and live lighting.
     pub(crate) fn spawn_voice_calibration(&self, id: u64, p: &Value, tx: mpsc::Sender<BackendMsg>) {
         let phase = p["phase"].as_str().unwrap_or("").to_string();
-        let noise_peak_db = p["noise_peak_db"].as_f64().unwrap_or(-45.0) as f32;
+        let noise = NoiseSample {
+            noise_peak_db: p["noise_peak_db"].as_f64().unwrap_or(-45.0) as f32,
+            noise_rms_db: p["noise_rms_db"].as_f64().unwrap_or(-60.0) as f32,
+        };
         let worker_tx = tx.clone();
         let spawned = std::thread::Builder::new()
             .name("opengear-voice-calibration".into())
             .spawn(move || {
-                let (result, applied) = run_voice_calibration_phase(&phase, noise_peak_db);
+                let (result, applied) = run_voice_calibration_phase(&phase, noise);
                 let _ = worker_tx.send(BackendMsg::VoiceCalibrationDone {
                     id,
                     result,
@@ -253,6 +272,26 @@ impl BackendEngine {
                 id,
                 result: Err(format!("Calibration impossible : {e}")),
                 applied: false,
+            });
+        }
+    }
+
+    /// Look for installed games on a worker thread (hundreds of folders to read).
+    pub(crate) fn spawn_game_scan(&self, id: u64, tx: mpsc::Sender<BackendMsg>) {
+        let worker_tx = tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("opengear-game-scan".into())
+            .spawn(move || {
+                let games = opengear_platform::games::installed_games();
+                let _ = worker_tx.send(BackendMsg::WorkerReply {
+                    id,
+                    result: Ok(json!({ "games": games })),
+                });
+            });
+        if let Err(e) = spawned {
+            let _ = tx.send(BackendMsg::WorkerReply {
+                id,
+                result: Err(format!("Recherche des jeux impossible : {e}")),
             });
         }
     }
@@ -348,18 +387,58 @@ impl BackendEngine {
     }
 
     pub(crate) fn tray_switch_profile(&mut self, name: &str) {
-        if self.config.profiles.iter().any(|pr| pr.name == name) {
-            self.config.active_profile = name.to_string();
-            self.manual_profile_name = name.to_string();
-            self.auto_switched = false;
-            self.apply_restored_config();
-        }
+        let _ = self.handle_cmd("switch_profile", &json!({ "name": name }), None);
     }
 
     pub(crate) fn tray_apply_preset(&mut self, preset: &str) {
-        if self.apply_preset(preset).is_ok() {
-            self.persist_config();
+        let _ = self.handle_cmd("apply_preset", &json!({ "preset": preset }), None);
+    }
+
+    /// Make `name` the profile chosen by the user and put everything it holds in force.
+    fn activate_profile(&mut self, name: &str) {
+        self.config.active_profile = name.to_string();
+        self.manual_profile_name = name.to_string();
+        self.auto_switched = false;
+        self.apply_restored_config();
+        self.sync_tray_state();
+    }
+
+    /// The programs that bring up `profile`. The first profile linked to a program wins: a
+    /// program belongs to one profile, the others lose it.
+    fn link_apps(&mut self, profile: &str, apps: Vec<String>) {
+        for pr in &mut self.config.profiles {
+            if pr.name != profile {
+                pr.linked_apps
+                    .retain(|a| !apps.iter().any(|b| b.eq_ignore_ascii_case(a)));
+            }
         }
+        if let Ok(pr) = self.profile_named(profile) {
+            pr.linked_apps = apps;
+        }
+    }
+
+    fn profile_named(&mut self, name: &str) -> std::result::Result<&mut KeyboardProfile, String> {
+        self.config
+            .profiles
+            .iter_mut()
+            .find(|pr| pr.name == name)
+            .ok_or_else(|| format!("Profil inconnu : {name}"))
+    }
+
+    /// Cleaned-up profile name, refused when another profile than `renaming` already uses it.
+    fn free_profile_name(
+        &self,
+        raw: &str,
+        renaming: Option<&str>,
+    ) -> std::result::Result<String, String> {
+        let name = normalize_profile_name(raw)?;
+        let taken = self.config.profiles.iter().any(|pr| {
+            Some(pr.name.as_str()) != renaming && pr.name.to_lowercase() == name.to_lowercase()
+        });
+        if taken {
+            return Err(format!("Un profil s'appelle déjà « {name} »"));
+        }
+        Ok(name)
     }
 
     fn cmd_device_id(p: &Value) -> std::result::Result<&str, String> {
@@ -408,19 +487,27 @@ impl BackendEngine {
         };
         let before = self.config.clone();
         let before_json = serde_json::to_string(&before).unwrap_or_default();
+        // A scene also changes devices and Windows, which the configuration does not hold.
+        let before_live = (cmd == "apply_preset").then(|| self.live_scene());
         let mut res = self.handle_cmd_inner(cmd, p, proxy)?;
+        let live = before_live
+            .map(|b| b.changed_since(&self.live_scene()))
+            .unwrap_or_default();
         let after_json = serde_json::to_string(&self.config).unwrap_or_default();
-        if before_json != after_json {
-            self.undo_stack.push((label.to_string(), before));
-            if self.undo_stack.len() > UNDO_DEPTH {
-                self.undo_stack.remove(0);
-            }
-            if let Some(ui) = res.get_mut("ui") {
-                ui["can_undo"] = json!(true);
-                ui["undo_label"] = json!(label);
-            } else if let Some(ui) = res.get_mut("state").and_then(|s| s.get_mut("ui")) {
-                ui["can_undo"] = json!(true);
-                ui["undo_label"] = json!(label);
+        if before_json != after_json || !live.is_empty() {
+            self.record_undo(HistoryEntry {
+                label: label.to_string(),
+                config: before,
+                live,
+            });
+            let ui = match res.get_mut("state") {
+                Some(st) => st.get_mut("ui"),
+                None => res.get_mut("ui"),
+            };
+            if let Some(ui) = ui {
+                for (k, v) in self.history_json() {
+                    ui[k] = v;
+                }
             }
         }
         Ok(res)
@@ -505,56 +592,16 @@ impl BackendEngine {
                     }
                 }
             } else {
-                let mut applied = 0usize;
-                let mut failed = 0usize;
-                let curve_ids: Vec<String> = self
-                    .curve_states
-                    .iter()
-                    .filter(|(_, st)| st.available && st.is_admin)
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                if curve_ids.is_empty() {
+                let mut curves = self.live_scene().fan_curves;
+                curves.retain(|_, ch| ch.source == FanTempSource::CpuBios);
+                curves.values_mut().for_each(|ch| ch.policy = policy);
+                if curves.is_empty() {
                     summary.push(
                         "Ventilateurs inchangés (droits administrateur + contrôleur WMI requis)"
                             .into(),
                     );
                 } else {
-                    for dev_id in curve_ids {
-                        let pending: Vec<(usize, opengear_core::cooling::FanChannelConfig)> = self
-                            .curve_states
-                            .get(&dev_id)
-                            .map(|st| {
-                                st.channels
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, ch)| ch.source == FanTempSource::CpuBios)
-                                    .map(|(i, ch)| {
-                                        let mut cfg = ch.clone();
-                                        cfg.policy = policy;
-                                        (i, cfg)
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let mut ok_indices = Vec::new();
-                        if let Some(fc) = self.curve_cooling_for_mut(&dev_id) {
-                            for (i, cfg) in pending {
-                                if fc.apply_channel_curve(&cfg).is_ok() {
-                                    ok_indices.push(i);
-                                    applied += 1;
-                                } else {
-                                    failed += 1;
-                                }
-                            }
-                        } else {
-                            failed += pending.len();
-                        }
-                        if let Some(st) = self.curve_states.get_mut(&dev_id) {
-                            for i in ok_indices {
-                                st.channels[i].policy = policy;
-                            }
-                        }
-                    }
+                    let (applied, failed) = self.apply_fan_curves(&curves);
                     summary.push(format!(
                         "Ventilateurs : profil {} sur {applied} canal(aux){}",
                         policy.label(),
@@ -576,11 +623,8 @@ impl BackendEngine {
                     .map(|p| (p.guid.clone(), p.name.clone()))
             });
             match target {
-                Some((guid, name)) => match set_active_power_plan(&guid) {
-                    Ok(_) => {
-                        self.power_plans = list_power_plans();
-                        summary.push(format!("Alimentation : {name}"));
-                    }
+                Some((guid, name)) => match self.switch_power_plan(&guid) {
+                    Ok(_) => summary.push(format!("Alimentation : {name}")),
                     Err(e) => summary.push(format!("Alimentation inchangée ({e})")),
                 },
                 None => summary.push("Alimentation inchangée (plan absent de ce PC)".into()),
@@ -938,20 +982,40 @@ impl BackendEngine {
             }
             "apply_preset" => {
                 let preset = p["preset"].as_str().ok_or("Préréglage manquant")?;
-                let summary = self.apply_preset(preset)?;
+                let msg = match self.apply_saved_scene(preset) {
+                    Some(res) => res?,
+                    None => format!(
+                        "Ambiance appliquée — {}",
+                        self.apply_preset(preset)?.join(" · ")
+                    ),
+                };
                 let mut st = self.full_state_json();
-                st["last_action_msg"] =
-                    json!(format!("Préréglage appliqué — {}", summary.join(" · ")));
+                st["last_action_msg"] = json!(msg);
                 Ok(st)
             }
-            "undo_last" => {
-                let Some((label, prev)) = self.undo_stack.pop() else {
-                    return Err("Rien à annuler".into());
-                };
-                self.config = prev;
-                self.apply_restored_config();
+            "scene_save" => {
+                let parts: Vec<&str> = p["parts"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                let name = self.save_scene(p["name"].as_str().unwrap_or(""), &parts)?;
                 let mut st = self.full_state_json();
-                st["last_action_msg"] = json!(format!("Annulé : {label}"));
+                st["last_action_msg"] = json!(format!("Ambiance enregistrée : {name}"));
+                Ok(st)
+            }
+            "scene_rename" => {
+                let old = p["name"].as_str().ok_or("Ambiance manquante")?;
+                self.rename_scene(old, p["new_name"].as_str().unwrap_or(""))?;
+                Ok(self.full_state_json())
+            }
+            "scene_delete" => {
+                self.delete_scene(p["name"].as_str().ok_or("Ambiance manquante")?)?;
+                Ok(self.full_state_json())
+            }
+            "undo_last" | "redo_last" => {
+                let msg = self.step_history(cmd == "redo_last")?;
+                let mut st = self.full_state_json();
+                st["last_action_msg"] = json!(msg);
                 Ok(st)
             }
             "device_list_backups" => {
@@ -1078,25 +1142,83 @@ impl BackendEngine {
             }
             "switch_profile" => {
                 let name = p["name"].as_str().ok_or("Nom de profil manquant")?;
-                if self.config.profiles.iter().any(|pr| pr.name == name) {
-                    self.config.active_profile = name.to_string();
-                    self.manual_profile_name = name.to_string();
-                    self.auto_switched = false;
-                    self.apply_restored_config();
+                self.profile_named(name)?;
+                self.activate_profile(name);
+                Ok(self.full_state_json())
+            }
+            // A copy of `from` (the active profile by default), activated straight away unless
+            // `activate` is false. `apps`: the programs that will bring it up.
+            "create_profile" => {
+                let name = self.free_profile_name(p["name"].as_str().unwrap_or(""), None)?;
+                let mut cloned = match p["from"].as_str() {
+                    Some(from) => self.profile_named(from)?.clone(),
+                    None => self.config.active_profile_mut().clone(),
+                };
+                cloned.name = name.clone();
+                // A program activates one profile: the original keeps its links.
+                cloned.linked_apps.clear();
+                self.config.profiles.push(cloned);
+                self.link_apps(&name, parse_apps(p));
+                if p["activate"].as_bool().unwrap_or(true) {
+                    self.activate_profile(&name);
+                } else {
+                    self.persist_config();
                     self.sync_tray_state();
                 }
                 Ok(self.full_state_json())
             }
-            "create_profile" => {
-                let name = p["name"].as_str().unwrap_or("").trim();
-                if name.is_empty() {
-                    return Err("Nom de profil vide".into());
+            "rename_profile" => {
+                let old = p["name"].as_str().ok_or("Nom de profil manquant")?;
+                let new =
+                    self.free_profile_name(p["new_name"].as_str().unwrap_or(""), Some(old))?;
+                self.profile_named(old)?.name = new.clone();
+                for current in [
+                    &mut self.config.active_profile,
+                    &mut self.manual_profile_name,
+                ] {
+                    if current == old {
+                        *current = new.clone();
+                    }
                 }
-                let mut cloned = self.config.active_profile_mut().clone();
-                cloned.name = name.to_string();
-                self.config.profiles.push(cloned);
-                self.config.active_profile = name.to_string();
                 self.persist_config();
+                self.sync_tray_state();
+                Ok(self.full_state_json())
+            }
+            // Windows power plan while the profile is active (`guid` null = left alone).
+            "profile_set_power_plan" => {
+                let plan = p["guid"].as_str().filter(|g| !g.is_empty());
+                if let Some(g) = plan
+                    && !is_valid_power_guid(g)
+                {
+                    return Err(format!("GUID de plan d'alimentation invalide : {g}"));
+                }
+                let name = match p["profile"].as_str() {
+                    Some(n) => n.to_string(),
+                    None => self.config.active_profile_mut().name.clone(),
+                };
+                self.profile_named(&name)?.power_plan = plan.map(str::to_string);
+                if name == self.config.active_profile {
+                    self.apply_profile_power_plan();
+                }
+                self.persist_config();
+                Ok(self.full_state_json())
+            }
+            "delete_profile" => {
+                let name = p["name"].as_str().ok_or("Nom de profil manquant")?;
+                self.profile_named(name)?;
+                if self.config.profiles.len() < 2 {
+                    return Err("Impossible de supprimer le seul profil".into());
+                }
+                self.config.profiles.retain(|pr| pr.name != name);
+                let fallback = self.config.profiles[0].name.clone();
+                if self.manual_profile_name == name {
+                    self.manual_profile_name = fallback.clone();
+                }
+                if self.config.active_profile == name {
+                    self.activate_profile(&fallback);
+                } else {
+                    self.persist_config();
+                }
                 self.sync_tray_state();
                 Ok(self.full_state_json())
             }
@@ -1116,8 +1238,7 @@ impl BackendEngine {
                 if !is_valid_power_guid(guid) {
                     return Err(format!("GUID de plan d'alimentation invalide : {guid}"));
                 }
-                set_active_power_plan(guid).map_err(|e| e.to_string())?;
-                self.power_plans = list_power_plans();
+                self.switch_power_plan(guid)?;
                 Ok(self.full_state_json())
             }
             "lighting_sync_all" => {
@@ -1861,17 +1982,18 @@ impl BackendEngine {
                 Ok(json!({ "message": msg }))
             }
             "profile_set_linked_apps" => {
-                let apps: Vec<String> = p["apps"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                self.config.active_profile_mut().linked_apps = apps;
+                let target = match p["profile"].as_str() {
+                    Some(name) => self.profile_named(name)?.name.clone(),
+                    None => self.config.active_profile_mut().name.clone(),
+                };
+                self.link_apps(&target, parse_apps(p));
                 self.persist_config();
+                Ok(self.full_state_json())
+            }
+            "device_fan_rename" => {
+                let device = p["device"].as_str().ok_or("device manquant")?;
+                let fan = p["fan"].as_str().ok_or("fan manquant")?;
+                self.rename_fan(device, fan, p["name"].as_str().unwrap_or(""))?;
                 Ok(self.full_state_json())
             }
             "device_fan_refresh" => {
@@ -1891,6 +2013,25 @@ impl BackendEngine {
                 set_endpoint_mute(is_mic, muted).map_err(|e| e.to_string())?;
                 Ok(self.full_state_json())
             }
+            // Live microphone level, only while its screen is shown: Windows displays "microphone
+            // in use" meanwhile. The UI asks again when the levels stop coming.
+            "mic_meter" => {
+                self.mic_meter = None;
+                if p["on"].as_bool().unwrap_or(false) {
+                    let proxy = proxy.ok_or("Interface requise")?.clone();
+                    let meter = MicMeter::start(move |l| {
+                        UI_VISIBLE.load(Ordering::Relaxed)
+                            && proxy
+                                .send_event(UserEvent::EvalJs(format!(
+                                    "window.__ogMicLevel && window.__ogMicLevel({:.1},{:.1});",
+                                    l.peak_db, l.rms_db
+                                )))
+                                .is_ok()
+                    });
+                    self.mic_meter = Some(meter.map_err(|e| e.to_string())?);
+                }
+                Ok(json!({}))
+            }
             // "noise" and "voice" measure for seconds: they run on a worker thread
             // (`spawn_voice_calibration`), never here on the backend thread.
             "voice_calibrate_step" => match p["phase"].as_str().unwrap_or("") {
@@ -1901,7 +2042,10 @@ impl BackendEngine {
                 other => Err(format!("Phase de calibration inconnue : {other}")),
             },
             "profile_export_json" => {
-                let prof = self.config.active_profile_mut().clone();
+                let prof = match p["name"].as_str() {
+                    Some(name) => self.profile_named(name)?.clone(),
+                    None => self.config.active_profile_mut().clone(),
+                };
                 let pretty = serde_json::to_string_pretty(&prof).map_err(|e| e.to_string())?;
                 Ok(json!({ "name": prof.name, "json": pretty }))
             }
@@ -1917,14 +2061,7 @@ impl BackendEngine {
                 } else {
                     self.config.profiles.push(prof);
                 }
-                self.config.active_profile = name.clone();
-                self.manual_profile_name = name;
-                self.auto_switched = false;
-                migrate_legacy_profiles(&mut self.config, &mut self.driver_devices);
-                seed_and_resize_device_lighting(&mut self.config, &mut self.driver_devices);
-                self.sync_input_rules();
-                self.persist_config();
-                self.sync_tray_state();
+                self.activate_profile(&name);
                 Ok(self.full_state_json())
             }
             "device_fan_set" => {
@@ -2442,6 +2579,8 @@ mod tests {
         assert!(resolve_static_asset("/").is_some());
         assert!(resolve_static_asset("/js/main.js").is_some());
         assert!(resolve_static_asset("/js/i18n.js").is_some());
+        assert!(resolve_static_asset("/js/palette.js").is_some());
+        assert!(resolve_static_asset("/js/dialogs.js").is_some());
         assert!(resolve_static_asset("/assets/mouse.webp").is_some());
         assert!(resolve_static_asset("/assets/ram.webp").is_some());
         assert!(resolve_static_asset("/assets/laptop.webp").is_some());

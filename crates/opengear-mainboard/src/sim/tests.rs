@@ -694,3 +694,18 @@ fn effects_apply_on_controllers_that_read_back_latched_values() {
     );
     assert_eq!(bus.catastrophes(), Vec::<Catastrophe>::new());
 }
+
+/// Seen on real hardware (2026-12-27): one of the two sticks stayed silent for longer than the
+/// single 40 ms retry and was missing until the next start.
+#[test]
+fn a_stick_silent_during_the_first_scans_is_still_found() {
+    let (backend, bus) = sim_ram_bench(&sticks(vec![
+        EneStick::v2(0).at(0x70),
+        EneStick::v2(1).at(0x71),
+    ]));
+    // A silent stick costs a scan 3 fingerprint reads: the first scan and two retries miss it.
+    bus.core()
+        .inject(FaultRule::new("smbus.read.0x71", Fault::IoError).times(9));
+    assert_eq!(backend.probe().modules.len(), 2);
+    assert_eq!(bus.catastrophes(), Vec::<Catastrophe>::new());
+}

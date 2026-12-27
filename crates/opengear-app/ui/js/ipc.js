@@ -1,7 +1,7 @@
 import { CONFIG_CMDS } from "./utils.js";
-import { S, applyState, updateChrome } from "./state.js";
+import { S, applyState, resetDrafts, updateChrome } from "./state.js";
 import { confirmDialog, riskOf } from "./modals.js";
-import { t } from "./i18n.js";
+import { curLang, t } from "./i18n.js";
 
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 let nextReqId = 1;
@@ -80,7 +80,7 @@ export function toast(msg, kind = "info", opts = {}) {
   const close = document.createElement("button");
   close.type = "button";
   close.className = "toast-close";
-  close.setAttribute("aria-label", "Fermer la notification");
+  close.setAttribute("aria-label", t("Fermer la notification"));
   close.textContent = "×";
   close.onclick = () => el.remove();
   el.appendChild(close);
@@ -115,8 +115,12 @@ export async function doUndo(btn) {
     undoToastEl.remove();
     undoToastEl = null;
   }
-  const lbl = S && S.ui && S.ui.undo_label;
-  await call("undo_last", {}, { btn, ok: lbl ? `Annulé : ${lbl}` : "Dernière modification annulée" });
+  const r = await call("undo_last", {}, { btn, silent: true });
+  if (r) toast(r.last_action_msg || "Dernière modification annulée", "ok", { duration: 6000, action: { label: curLang() === "en" ? "Redo" : "Rétablir", run: doRedo } });
+}
+
+export async function doRedo(btn) {
+  await call("redo_last", {}, { btn });
 }
 
 export function humanError(raw) {
@@ -129,6 +133,7 @@ export function humanError(raw) {
   if (!/Put param|ExecMethod|GetMethod/i.test(m) && /\b(timed out|timeout|d[ée]lai d[ée]pass[ée]|no response|pas r[ée]pondu)\b/i.test(m)) return `L'appareil n'a pas répondu à temps. Vérifie qu'il est branché et sorti de veille, puis réessaie. Détail : ${m}`;
   if (/non connect|not connected|introuvable|not found|disconnected|d[ée]branch|aucun|aucune/i.test(m)) return `Appareil introuvable : il a peut-être été débranché ou s'est mis en veille. Détail : ${m}`;
   if (/JSON invalide|invalid json/i.test(m)) return `Ce fichier n'est pas un profil OpenGear valide. Détail : ${m}`;
+  if (/s'appelle déjà|le seul profil/.test(m)) return `${m}.`;
   if (/invalide|invalid/i.test(m)) return `Valeur refusée par l'appareil : ${m}`;
   return `L'opération a échoué : ${m}`;
 }
@@ -146,6 +151,9 @@ export function setBusy(el, on) {
   }
 }
 
+// Commands after which another configuration is in force: edits in progress no longer apply.
+const REPLACES_CONFIG = new Set(["undo_last", "redo_last", "apply_preset", "switch_profile", "create_profile", "delete_profile", "profile_import_json"]);
+
 export async function call(cmd, payload = {}, opts = {}) {
   if (!opts.skipConfirm) {
     const risk = riskOf(cmd, payload);
@@ -159,6 +167,7 @@ export async function call(cmd, payload = {}, opts = {}) {
   setBusy(btn, true);
   try {
     const data = await rpc(cmd, clean);
+    if (REPLACES_CONFIG.has(cmd)) resetDrafts();
     if (data && data.config) applyState(data, opts.rerender !== false);
     else if (data && data.state && data.state.config) applyState(data.state, opts.rerender !== false);
     const msg = (data && data.last_action_msg) || opts.ok || (data && typeof data.message === "string" ? data.message : null);

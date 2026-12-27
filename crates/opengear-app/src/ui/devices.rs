@@ -5,15 +5,35 @@
 
 use super::backend::BackendEngine;
 use opengear_core::PollingRate;
+use opengear_core::cooling::fan_rule_key;
 use opengear_core::driver::{Device, DeviceKind, Driver, Value, setting_ids, validate_setting};
 use opengear_core::fans::{Cooling, CurveCooling, FanTarget, clamp_target};
 use opengear_core::onboard::OnboardMemory;
 use opengear_core::pointer::PointerDevice;
 use serde_json::{Value as Json, json};
+use std::collections::BTreeMap;
 
-/// `{ fans, overridden }` of a device's `Cooling`, as sent to the UI.
-pub(crate) fn cooling_json(c: &dyn Cooling) -> Json {
-    json!({ "fans": c.fans(), "overridden": c.overridden() })
+/// `{ fans, overridden }` of a device's `Cooling`, as sent to the UI. A fan renamed by the user
+/// (`names`) carries the name given by its controller in `default_name`.
+pub(crate) fn cooling_json(
+    device: &str,
+    c: &dyn Cooling,
+    names: &BTreeMap<String, String>,
+) -> Json {
+    let fans: Vec<Json> = c
+        .fans()
+        .into_iter()
+        .map(|f| {
+            let custom = names.get(&fan_rule_key(device, &f.id));
+            let mut j = json!(f);
+            if let Some(name) = custom {
+                j["default_name"] = json!(f.name);
+                j["name"] = json!(name);
+            }
+            j
+        })
+        .collect();
+    json!({ "fans": fans, "overridden": c.overridden() })
 }
 
 /// Clamp `target` to the floor of the addressed fan (`None` = the strictest floor of the device).
@@ -268,10 +288,16 @@ impl BackendEngine {
                     .iter()
                     .enumerate()
                     .map(|(idx, c)| {
+                        let custom = self
+                            .config
+                            .fan_names
+                            .get(&fan_rule_key(&info.id, c.header.id()));
                         json!({
                             "index": idx,
                             "header": format!("{:?}", c.header),
-                            "label": c.header.label(),
+                            "fan": c.header.id(),
+                            "label": custom.map_or(c.header.label(), String::as_str),
+                            "default_name": custom.map(|_| c.header.label()),
                             "short_label": super::state::fan_short_label(c.header),
                             "is_pump": c.header == opengear_core::cooling::FanHeaderKind::AioPump,
                             "policy": format!("{:?}", c.policy),
@@ -290,7 +316,9 @@ impl BackendEngine {
                     "channels": channels,
                 })
             });
-            let cooling = d.cooling().map(|c| cooling_json(c));
+            let cooling = d
+                .cooling()
+                .map(|c| cooling_json(&info.id, c, &self.config.fan_names));
             let lighting = d.lighting().map(|l| {
                 json!({
                     "zones": l.zones(),

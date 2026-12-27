@@ -133,21 +133,55 @@ impl EffectKind {
         match self {
             Self::Static => "Statique",
             Self::PerKey => "Couleur par touche",
-            Self::RainbowWave => "Vague Arc-en-ciel",
-            Self::SpiralRainbow => "Spirale Arc-en-ciel",
-            Self::SpectrumCycle => "Cycle de spectre",
+            Self::RainbowWave => "Vague arc-en-ciel",
+            Self::SpiralRainbow => "Spirale arc-en-ciel",
+            Self::SpectrumCycle => "Cycle de couleurs",
             Self::Breathing => "Respiration",
-            Self::ColorWave => "Vague 2 couleurs",
-            Self::Visor => "Visière (K2000)",
-            Self::Rain => "Pluie néon",
-            Self::Gradient => "Dégradé 2 couleurs",
-            Self::Ambilight => "Ambilight (Écran live)",
-            Self::ReactiveTyping => "Frappe Réactive (Ripple)",
-            Self::AudioVisualizer => "Visualiseur Audio (WASAPI)",
-            Self::Thermal => "Température (CPU / GPU)",
+            Self::ColorWave => "Vague bicolore",
+            Self::Visor => "Balayage",
+            Self::Rain => "Pluie",
+            Self::Gradient => "Dégradé",
+            Self::Ambilight => "Couleurs de l'écran",
+            Self::ReactiveTyping => "Onde à la frappe",
+            Self::AudioVisualizer => "Rythme du son",
+            Self::Thermal => "Température",
             Self::Off => "Éteint",
         }
     }
+
+    /// Settings of [`RgbEffectConfig`] that change what this effect shows, so that an interface
+    /// only offers those.
+    pub fn params(self) -> EffectParams {
+        let (primary, secondary, speed, reverse) = match self {
+            Self::Static | Self::PerKey => (true, false, false, false),
+            Self::RainbowWave | Self::SpiralRainbow => (false, false, true, true),
+            Self::SpectrumCycle => (false, false, true, false),
+            Self::Breathing | Self::Visor | Self::Rain | Self::ReactiveTyping => {
+                (true, true, true, false)
+            }
+            Self::ColorWave => (true, true, true, true),
+            Self::Gradient => (true, true, false, true),
+            Self::AudioVisualizer => (true, true, false, false),
+            Self::Ambilight | Self::Thermal | Self::Off => (false, false, false, false),
+        };
+        EffectParams {
+            primary,
+            secondary,
+            speed,
+            reverse,
+            brightness: self != Self::Off,
+        }
+    }
+}
+
+/// Which settings an effect reacts to (see [`EffectKind::params`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct EffectParams {
+    pub primary: bool,
+    pub secondary: bool,
+    pub speed: bool,
+    pub reverse: bool,
+    pub brightness: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -371,6 +405,52 @@ pub fn blend_rgb(base: Rgb, top: Rgb, mode: BlendMode, opacity: f32) -> Rgb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effect_params_match_what_the_effect_shows() {
+        // Live effects are drawn by the backend from the screen, the sound or the sensors.
+        let live = [
+            EffectKind::Ambilight,
+            EffectKind::ReactiveTyping,
+            EffectKind::AudioVisualizer,
+            EffectKind::Thermal,
+        ];
+        let base = RgbEffectConfig {
+            primary: Rgb::new(200, 40, 10),
+            secondary: Rgb::new(10, 90, 220),
+            ..Default::default()
+        };
+        let shows = |c: &RgbEffectConfig| -> Vec<Rgb> {
+            (0..40)
+                .flat_map(|i| {
+                    let t = i as f32 * 0.37;
+                    (0..12).map(move |x| (x as f32 / 11.0, t))
+                })
+                .map(|(x, t)| c.sample(0, x, 0.4, t))
+                .collect()
+        };
+        for &kind in EffectKind::ALL.iter().filter(|k| !live.contains(k)) {
+            let reference = RgbEffectConfig {
+                kind,
+                ..base.clone()
+            };
+            let changed = |edit: fn(&mut RgbEffectConfig)| {
+                let mut c = reference.clone();
+                edit(&mut c);
+                shows(&c) != shows(&reference)
+            };
+            let p = kind.params();
+            assert_eq!(p.primary, changed(|c| c.primary = Rgb::WHITE), "{kind:?}");
+            assert_eq!(
+                p.secondary,
+                changed(|c| c.secondary = Rgb::WHITE),
+                "{kind:?}"
+            );
+            assert_eq!(p.speed, changed(|c| c.speed = 2.3), "{kind:?}");
+            assert_eq!(p.reverse, changed(|c| c.reverse = true), "{kind:?}");
+            assert_eq!(p.brightness, changed(|c| c.brightness = 0.3), "{kind:?}");
+        }
+    }
 
     #[test]
     fn from_hex_parses_valid_colors() {

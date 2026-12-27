@@ -21,6 +21,8 @@ pub enum TrayAction {
 pub struct TrayMenuState {
     pub active_profile: String,
     pub profiles: Vec<String>,
+    /// `(id, label)` of the scenes, built-in and saved.
+    pub presets: Vec<(String, String)>,
     pub socd_enabled: bool,
     pub sync_rgb_enabled: bool,
     pub status_line: String,
@@ -288,14 +290,9 @@ mod win_tray {
     const CMD_TOGGLE_SYNC: usize = 103;
     const CMD_QUIT: usize = 109;
     const CMD_PRESET_BASE: usize = 200;
+    /// Commands reserved for the scenes (`CMD_PROFILE_BASE` follows).
+    const MAX_PRESETS: usize = 64;
     const CMD_PROFILE_BASE: usize = 300;
-    const PRESET_ENTRIES: &[(&str, &str)] = &[
-        ("silent", "Silencieux"),
-        ("gaming", "Jeu"),
-        ("office", "Bureau"),
-        ("lights_off", "Tout éteint"),
-    ];
-
     type TraySender = Box<dyn Fn(TrayAction) + Send + Sync>;
     static TRAY_SENDER: OnceLock<std::sync::Mutex<Option<TraySender>>> = OnceLock::new();
     static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -487,7 +484,9 @@ mod win_tray {
 
                             let preset_menu = CreatePopupMenu();
                             if !preset_menu.is_null() {
-                                for (idx, (_, label)) in PRESET_ENTRIES.iter().enumerate() {
+                                for (idx, (_, label)) in
+                                    st.presets.iter().take(MAX_PRESETS).enumerate()
+                                {
                                     let w = to_wide(label);
                                     AppendMenuW(
                                         preset_menu,
@@ -496,7 +495,7 @@ mod win_tray {
                                         w.as_ptr(),
                                     );
                                 }
-                                let s_presets = to_wide("Préréglages rapides");
+                                let s_presets = to_wide("Ambiance");
                                 AppendMenuW(
                                     hmenu,
                                     MF_POPUP,
@@ -575,9 +574,12 @@ mod win_tray {
                     CMD_TOGGLE_SOCD => emit(TrayAction::ToggleSocd),
                     CMD_TOGGLE_SYNC => emit(TrayAction::ToggleSyncRgb),
                     CMD_QUIT => emit(TrayAction::Quit),
-                    c if (CMD_PRESET_BASE..CMD_PRESET_BASE + PRESET_ENTRIES.len()).contains(&c) => {
-                        let id = PRESET_ENTRIES[c - CMD_PRESET_BASE].0.to_string();
-                        emit(TrayAction::ApplyPreset(id));
+                    c if (CMD_PRESET_BASE..CMD_PRESET_BASE + MAX_PRESETS).contains(&c) => {
+                        if let Ok(st) = tray_state_store().lock()
+                            && let Some((id, _)) = st.presets.get(c - CMD_PRESET_BASE)
+                        {
+                            emit(TrayAction::ApplyPreset(id.clone()));
+                        }
                     }
                     c if (CMD_PROFILE_BASE..CMD_PROFILE_BASE + 64).contains(&c) => {
                         let idx = c - CMD_PROFILE_BASE;
@@ -1849,6 +1851,7 @@ mod tests {
         let st = TrayMenuState {
             active_profile: "Jeu".into(),
             profiles: vec!["Default".into(), "Jeu".into()],
+            presets: vec![],
             socd_enabled: true,
             sync_rgb_enabled: false,
             status_line: "CPU 55°C · GPU 62°C · Batterie 88%".into(),

@@ -1,8 +1,8 @@
-import { ICONS, arr, cssVar, esc, num } from "../utils.js";
+import { ICONS, LABEL_FMT, arr, cssVar, esc, num } from "../utils.js";
 import { S, applyState, deviceById, isExpert } from "../state.js";
 import { modalStack, trapFocus } from "../modals.js";
 import { humanError, rpc, toast } from "../ipc.js";
-import { translateDom } from "../i18n.js";
+import { t, translateDom } from "../i18n.js";
 import { emptyState, pageHeader, sliderRow, sw, switchRow } from "../components.js";
 
 const VOICE_DEV_ID = "platform:voice-apo";
@@ -50,6 +50,9 @@ export function viewVoice() {
     const v = num(val(id, fallback));
     return sliderRow(label, { min, max, step, value: v, input: "label", change: "dev-set", data: { ...data(id), unit }, display: `${v} ${unit}` });
   };
+  // How sure the detector must be that it hears a voice. The noise itself is always removed in full.
+  const nr = num(val("nr_strength", 16));
+  const strictness = sliderRow("Sévérité", { min: 0.5, max: 24, step: 0.5, value: nr, input: "label", change: "dev-set", data: { ...data("nr_strength"), fmt: "strict" }, display: LABEL_FMT.strict(nr) });
   /** One processing stage: a switch, then its parameters, dimmed while it is off. */
   const stage = (label, enableId, help, params) => {
     const on = !!val(enableId, true);
@@ -86,12 +89,17 @@ export function viewVoice() {
         <div class="row" role="group" aria-label="Préréglages">
           ${PRESETS.map((p) => `<button type="button" class="chip ${preset === p.id ? "active" : ""}" data-act="dev-set" data-device="${VOICE_DEV_ID}" data-setting="voice.apo.preset" data-json="${esc(JSON.stringify(p.id))}" aria-pressed="${preset === p.id}" title="${esc(p.desc)}">${esc(p.title)}</button>`).join("")}
         </div>
+        <div class="vs-meter">
+          <span class="muted small">Niveau du micro</span>
+          <div class="vs-track" role="meter" aria-label="Niveau du micro" aria-valuemin="-60" aria-valuemax="0"><i class="vs-fill" id="vs-fill"></i><i class="vs-peak" id="vs-peak"></i></div>
+          <span class="vs-verdict" id="vs-verdict">Ouverture du micro…</span>
+        </div>
       </section>
       <div class="stage-panels">
         <section class="card panel">
           <div class="panel-head"><h2 class="card-title">Nettoyer</h2></div>
           <div class="panel-scroll" data-scroll="voice-clean">
-            ${stage("Suppression du bruit", "nr_enable", "Clavier, clics, ventilateurs : seule ta voix passe.", slider("Intensité", "nr_strength", 16, 0, 24, 0.5, "dB"))}
+            ${stage("Suppression du bruit", "nr_enable", "Clavier, clics, ventilateurs : seule ta voix passe.", strictness)}
             ${stage("Silence entre les phrases", "gate_enable", "Coupe ce qui est plus faible que ta voix.", slider("Seuil", "gate_thresh", -40, -60, 0, 1, "dB"))}
             ${stage("Souffles et chocs", "hpf_enable", "Retire les graves inutiles sous cette fréquence.", slider("Coupure", "hpf_freq", 100, 50, 250, 5, "Hz"))}
           </div>
@@ -125,6 +133,64 @@ export function viewVoice() {
         </section>
       </div>
     </div>`;
+}
+
+// ==================== NIVEAU EN DIRECT ====================
+const meter = { at: 0, askedAt: 0, on: false, failed: false, history: [] };
+
+/** Verdict on the last two seconds: `[state, text]`. Speech aims at -18 dBFS on average. */
+export function micVerdict(history) {
+  const peak = Math.max(-100, ...history.map((x) => x.peak));
+  const rms = Math.max(-100, ...history.map((x) => x.rms));
+  if (peak >= -1.2 && rms > -9) return ["err", "Trop fort : baisse le gain"];
+  if (rms > -9) return ["warn", "Un peu fort"];
+  if (rms > -26) return ["ok", "Bon niveau"];
+  if (rms > -45) return ["warn", "Faible : monte le gain"];
+  return ["", "Parle pour voir ton niveau"];
+}
+
+function drawMeter() {
+  const fill = document.getElementById("vs-fill");
+  if (!fill) return;
+  const pct = (db) => Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+  const last = meter.history[meter.history.length - 1];
+  const fresh = !!last && performance.now() - last.t < 1500;
+  const [state, text] = fresh ? micVerdict(meter.history) : ["", meter.failed ? "Micro indisponible" : "Ouverture du micro…"];
+  fill.style.width = `${fresh ? pct(last.rms) : 0}%`;
+  fill.dataset.state = state;
+  fill.parentElement.setAttribute("aria-valuenow", String(fresh ? Math.round(last.rms) : -60));
+  document.getElementById("vs-peak").style.left = `${fresh ? pct(Math.max(...meter.history.map((x) => x.peak))) : 0}%`;
+  const verdict = document.getElementById("vs-verdict");
+  if (verdict.dataset.text !== text) {
+    verdict.dataset.text = text;
+    verdict.textContent = t(text);
+  }
+}
+
+window.__ogMicLevel = (peak, rms) => {
+  const now = performance.now();
+  meter.at = now;
+  meter.failed = false;
+  meter.history = meter.history.filter((x) => now - x.t < 2000);
+  meter.history.push({ t: now, peak, rms });
+  drawMeter();
+};
+
+/**
+ * Keep the microphone open while its screen is shown, and only then. The engine stops by itself
+ * when the window is hidden or the microphone unplugged: ask again when the levels stop coming.
+ */
+export function syncMicMeter(shown) {
+  const now = performance.now();
+  if (!shown) {
+    if (meter.on) rpc("mic_meter", { on: false }).catch(() => {});
+    Object.assign(meter, { on: false, askedAt: 0, history: [] });
+    return;
+  }
+  if (now - meter.at < 1500 || now - meter.askedAt < 4000) return;
+  meter.askedAt = now;
+  meter.on = true;
+  rpc("mic_meter", { on: true }).catch(() => { meter.failed = true; drawMeter(); });
 }
 
 export function renderVoiceEqSvg(override = null) {
@@ -266,6 +332,7 @@ async function runCalSequence() {
     const voiceRes = await rpc("voice_calibrate_step", {
       phase: "voice",
       noise_peak_db: num(noiseRes && noiseRes.noise_peak_db, -45),
+      noise_rms_db: num(noiseRes && noiseRes.noise_rms_db, -60),
     });
     if (!calModal || calModal.cancelled) return;
     if (calModal.timer) clearInterval(calModal.timer);
@@ -350,7 +417,7 @@ function renderCalModal() {
         <div class="vs-sum-item"><span class="muted small">Niveau de ta voix</span><span class="vs-sum-v">${Math.round(num(sm.voice_rms_db, -22))} dBFS</span></div>
         <div class="vs-sum-item"><span class="muted small">Gain appliqué</span><span class="vs-sum-v cyan">${fmtDb(sm.gain_db)}</span></div>
         <div class="vs-sum-item"><span class="muted small">Seuil de silence</span><span class="vs-sum-v cyan">${Math.round(num(sm.gate_thresh_db, -36))} dB</span></div>
-        <div class="vs-sum-item"><span class="muted small">Suppression du bruit</span><span class="vs-sum-v emerald">${Math.round(num(sm.nr_strength_db, 20))} dB</span></div>
+        <div class="vs-sum-item"><span class="muted small">Suppression du bruit</span><span class="vs-sum-v emerald">${LABEL_FMT.strict(num(sm.nr_strength_db, 20))}</span></div>
         <div class="vs-sum-item"><span class="muted small">Timbre (graves / médiums / aigus)</span><span class="vs-sum-v">${fmtDb(sm.veq_low_db, 0)} / ${fmtDb(sm.veq_mid_db, 0)} / ${fmtDb(sm.veq_high_db, 0)}</span></div>
         <div class="vs-sum-item"><span class="muted small">Compresseur</span><span class="vs-sum-v">${Math.round(num(sm.comp_thresh_db, -18))} dB · ${num(sm.comp_ratio, 3).toFixed(1)}:1</span></div>
         <div class="vs-sum-item"><span class="muted small">Atténuation des « s »</span><span class="vs-sum-v">${Math.round(num(sm.deesser_thresh_db, -20))} dB</span></div>

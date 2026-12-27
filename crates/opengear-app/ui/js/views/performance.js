@@ -118,30 +118,45 @@ export function unifiedCoolingFans() {
   return out;
 }
 
+// Ready-made curves (same 8 temperatures as the default one). The floor of the fan always applies.
+export const CURVE_PRESETS = [
+  ["quiet", "Silencieuse", [25, 25, 30, 40, 55, 75, 95, 100]],
+  ["balanced", "Équilibrée", [25, 30, 40, 50, 65, 80, 95, 100]],
+  ["cool", "Fraîche", [35, 45, 55, 70, 85, 95, 100, 100]],
+];
+export const presetCurve = (id, floor) => DEFAULT_SW_CURVE().map((p, i) => ({ temp_c: p.temp_c, duty_pct: Math.max(floor, CURVE_PRESETS.find(([x]) => x === id)[2][i]) }));
+
 export function getSwFanDraft(entry) {
   const key = entry.key;
-  if (!local.fanRuleDrafts[key]) {
-    const saved = (S && S.config && S.config.profile && S.config.profile.fan_rules && S.config.profile.fan_rules[key]) || null;
-    const floor = num(entry.fan.min_pct, 30);
-    const mode = saved
-      ? String(saved.mode || "auto").toLowerCase()
-      : entry.fan.manual_pct != null ? "fixed" : "auto";
-    local.fanRuleDrafts[key] = {
-      mode,
-      fixed_pct: clamp(num(saved && saved.fixed_pct, num(entry.fan.manual_pct, Math.max(60, floor))), floor, 100),
-      source: normSwSource(saved ? saved.source : "Cpu"),
-      custom_mix: saved && saved.custom_mix ? clone(saved.custom_mix) : { op: "max", a: "cpu", b: "gpu_edge" },
-      curve: arr(saved && saved.curve).length === 8 ? clone(saved.curve) : DEFAULT_SW_CURVE(),
-      hysteresis_c: num(saved && saved.hysteresis_c, 3),
-      smoothing_secs: num(saved && saved.smoothing_secs, 2),
-      ramp_pct_per_sec: num(saved && saved.ramp_pct_per_sec, 0),
-      mix_source: normSwSource(saved ? saved.mix_source : "GpuEdge"),
-      mix_custom: saved && saved.mix_custom ? clone(saved.mix_custom) : { op: "max", a: "cpu", b: "gpu_edge" },
-      mix_curve: arr(saved && saved.mix_curve).length === 8 ? clone(saved.mix_curve) : DEFAULT_SW_CURVE(),
-      mix_op: String((saved && saved.mix_op) || "max").toLowerCase(),
-    };
-  }
+  if (!local.fanRuleDrafts[key]) local.fanRuleDrafts[key] = savedFanRule(entry);
   return local.fanRuleDrafts[key];
+}
+
+/** The rule being edited is not the one the fan follows. */
+export const fanRuleDirty = (entry) => JSON.stringify(getSwFanDraft(entry)) !== JSON.stringify(savedFanRule(entry));
+
+/** Rule the fan follows right now. */
+export function savedFanRule(entry) {
+  const key = entry.key;
+  const saved = (S && S.config && S.config.profile && S.config.profile.fan_rules && S.config.profile.fan_rules[key]) || null;
+  const floor = num(entry.fan.min_pct, 30);
+  const mode = saved
+    ? String(saved.mode || "auto").toLowerCase()
+    : entry.fan.manual_pct != null ? "fixed" : "auto";
+  return {
+    mode,
+    fixed_pct: clamp(num(saved && saved.fixed_pct, num(entry.fan.manual_pct, Math.max(60, floor))), floor, 100),
+    source: normSwSource(saved ? saved.source : "Cpu"),
+    custom_mix: saved && saved.custom_mix ? clone(saved.custom_mix) : { op: "max", a: "cpu", b: "gpu_edge" },
+    curve: arr(saved && saved.curve).length === 8 ? clone(saved.curve) : DEFAULT_SW_CURVE(),
+    hysteresis_c: num(saved && saved.hysteresis_c, 3),
+    smoothing_secs: num(saved && saved.smoothing_secs, 2),
+    ramp_pct_per_sec: num(saved && saved.ramp_pct_per_sec, 0),
+    mix_source: normSwSource(saved ? saved.mix_source : "GpuEdge"),
+    mix_custom: saved && saved.mix_custom ? clone(saved.mix_custom) : { op: "max", a: "cpu", b: "gpu_edge" },
+    mix_curve: arr(saved && saved.mix_curve).length === 8 ? clone(saved.mix_curve) : DEFAULT_SW_CURVE(),
+    mix_op: String((saved && saved.mix_op) || "max").toLowerCase(),
+  };
 }
 
 function tempSourceOptions(selected, includeBios = false) {
@@ -205,6 +220,8 @@ function fanDetail(active, sp) {
     ? Object.entries(SW_MODES)
     : [["auto", SW_MODES.auto], ["fixed", SW_MODES.fixed], ...(byCurve ? [[draft.mode, draft.mode === "mix" ? "Mix (mode Expert)" : "Courbe (mode Expert)", true]] : [])];
 
+  const dirty = fanRuleDirty(active);
+  const others = unifiedCoolingFans().length > 1;
   const isMix = draft.mode === "mix";
   const editSub = isMix && local.selectedSwCurveIdx === 1 ? 1 : 0;
   const curve = editSub === 1 ? draft.mix_curve : draft.curve;
@@ -229,6 +246,10 @@ function fanDetail(active, sp) {
         <label class="muted small" for="sw-fan-src">Température suivie</label>
         <select id="sw-fan-src" class="og-select auto" data-change="sw-fan-src" data-key="${esc(key)}" data-sub="${editSub}">${tempSourceOptions(src, false)}</select>
         ${src === "CustomMix" ? customMixRow(custom, "sw-fan-mix", { key, sub: String(editSub) }) : ""}
+        <span class="spacer"></span>
+        <div class="row" role="group" aria-label="Courbes prêtes à l'emploi">
+          ${CURVE_PRESETS.map(([id, label]) => `<button type="button" class="chip chip-sm ${JSON.stringify(presetCurve(id, floor)) === JSON.stringify(curve) ? "active" : ""}" data-act="sw-curve-preset" data-key="${esc(key)}" data-sub="${editSub}" data-preset="${id}">${label}</button>`).join("")}
+        </div>
       </div>
       <div class="curve-wrap"><svg id="sw-curve-svg" class="curve-svg" role="img" aria-label="Courbe logicielle de ventilation"></svg></div>
       <details class="curve-exact"><summary>Valeurs exactes</summary><div class="curve-pts" id="sw-curve-pts">${swCurvePointsHtml(curve, key, editSub)}</div></details>
@@ -238,18 +259,27 @@ function fanDetail(active, sp) {
         ${paramSlider("Rampe max", { id: "sw-fan-ramp", min: 0, max: 50, step: 5, value: num(draft.ramp_pct_per_sec, 0), input: "label", change: "sw-fan-ramp", data: { key, fmt: "rate" }, display: num(draft.ramp_pct_per_sec, 0) ? `${num(draft.ramp_pct_per_sec, 0)} %/s` : "Instantané" })}
       </div>`;
   } else {
-    body = `<div class="panel-center muted">${byCurve ? "Ce ventilateur suit une courbe, modifiable en mode Expert." : "Le BIOS règle ce ventilateur selon sa propre courbe."}</div>`;
+    body = `
+      <div class="panel-center">
+        ${f.rpm != null ? `<div><span class="big-value" data-fan-big="${esc(key)}">${num(f.rpm)}</span> <span class="big-unit">tr/min</span></div>` : ""}
+        <div class="muted">${byCurve ? "Ce ventilateur suit une courbe, modifiable en mode Expert." : "Le BIOS règle ce ventilateur selon sa propre courbe."}</div>
+        <div class="row justify-center">
+          <span class="muted small">${byCurve ? "Changer de courbe" : "Prendre la main avec une courbe"}</span>
+          ${CURVE_PRESETS.map(([id, label]) => `<button type="button" class="chip chip-sm ${byCurve && JSON.stringify(presetCurve(id, floor)) === JSON.stringify(draft.curve) ? "active" : ""}" data-act="sw-curve-preset" data-key="${esc(key)}" data-sub="0" data-preset="${id}">${label}</button>`).join("")}
+        </div>
+      </div>`;
   }
   return `
     <section class="card panel" aria-label="${esc(f.name)}">
       <div class="panel-head">
         <div>
-          <h2 class="card-title">${esc(f.name)}</h2>
+          <input id="fan-name" class="title-input sm" value="${esc(f.name)}" placeholder="${esc(f.default_name || f.name)}" maxlength="32" aria-label="Nom du ventilateur" title="Clique pour renommer. Vide : nom d'origine." data-change="fan-rename" data-device="${esc(active.deviceId)}" data-fan="${esc(f.id)}" data-name="${esc(f.name)}" spellcheck="false" />
           <div class="card-desc">${esc(active.deviceName)} · ${f.manual_pct != null ? `piloté à ${num(f.manual_pct)} %` : "géré par le BIOS"}${calInfo ? ` · ${calInfo}` : ""}</div>
         </div>
         <div class="row">
           ${ex ? `<button type="button" class="btn btn-sm btn-ghost" data-act="sw-fan-calibrate" data-device="${esc(active.deviceId)}" data-fan="${esc(f.id)}" ${calActive ? "disabled" : ""}>${calBusy ? "Calibration…" : "Calibrer"}</button>` : ""}
-          ${draft.mode !== "auto" && !(byCurve && !ex) ? `<button type="button" class="btn btn-sm btn-primary" data-act="sw-fan-apply" data-key="${esc(key)}">Appliquer</button>` : ""}
+          ${others && !dirty ? `<button type="button" class="btn btn-sm btn-ghost" data-act="sw-fan-copy" data-key="${esc(key)}" title="Donner ce réglage à d'autres ventilateurs">Copier vers…</button>` : ""}
+          ${dirty ? `<button type="button" class="btn btn-sm btn-ghost" data-act="sw-fan-cancel" data-key="${esc(key)}">Annuler</button><button type="button" class="btn btn-sm btn-primary" data-act="sw-fan-apply" data-key="${esc(key)}">Appliquer</button>` : ""}
         </div>
       </div>
       <div>${seg(modeOpts, draft.mode, "sw-fan-mode", { key })}</div>
@@ -271,7 +301,7 @@ function biosDetail(cd, ch) {
     <section class="card panel" aria-label="${esc(ch.label)}">
       <div class="panel-head">
         <div>
-          <h2 class="card-title">${esc(ch.label)}</h2>
+          <input id="fan-name" class="title-input sm" value="${esc(ch.label)}" placeholder="${esc(ch.default_name || ch.label)}" maxlength="32" aria-label="Nom du ventilateur" title="Clique pour renommer. Vide : nom d'origine." data-change="fan-rename" data-device="${esc(cdId)}" data-fan="${esc(ch.fan)}" data-name="${esc(ch.label)}" spellcheck="false" />
           <div class="card-desc">Enregistré dans le BIOS : reste actif quand OpenGear est fermé.${ch.is_pump ? " La pompe ne descend jamais sous 45 %." : ""}</div>
         </div>
         <div class="row">
@@ -352,7 +382,7 @@ function viewCooling() {
           <div class="master-head"><span>Pilotés par OpenGear</span><button type="button" class="btn btn-icon btn-ghost" data-act="sio-refresh" data-device="${esc((fans.find((f) => f.key === local.selectedFanKey) || fans[0]).deviceId)}" title="Actualiser" aria-label="Actualiser">${ICONS.refresh}</button></div>
           ${fans.map((x) => masterItem({
             act: "sw-fan-ch", data: { val: x.key }, active: !showBios && x.key === local.selectedFanKey,
-            name: x.fan.name, sub: SW_MODES[getSwFanDraft(x).mode] || "", meta: `<span data-fan-live="${esc(x.key)}">${rpmText(x.fan)}</span>`,
+            name: x.fan.name, sub: `${t(SW_MODES[savedFanRule(x).mode] || "")}${fanRuleDirty(x) ? ` · <span class="txt-amber" title="Pas encore appliqué">modifié</span>` : ""}`, meta: `<span data-fan-live="${esc(x.key)}">${rpmText(x.fan)}</span>`,
           })).join("")}` : ""}
         ${channels.length ? `
           <div class="master-head"><span>Courbes du BIOS</span></div>
@@ -528,7 +558,7 @@ export function renderFanCurve() {
   });
 }
 
-export function renderSwFanCurve() {
+export function renderSwFanCurve(onCommit) {
   const fans = unifiedCoolingFans();
   const active = fans.find((x) => x.key === local.selectedFanKey) || fans[0];
   if (!active) return;
@@ -548,5 +578,6 @@ export function renderSwFanCurve() {
     secondaryCurve,
     gradId: "cg-sw",
     floorLabel: floor > 0 ? t(`Plancher de sécurité (${floor} % min.)`) : null,
+    onCommit,
   });
 }

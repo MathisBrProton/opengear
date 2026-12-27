@@ -10,6 +10,7 @@ pub mod onboard;
 pub mod pointer;
 pub mod profile;
 pub mod scanner;
+pub mod scene;
 pub mod serde_util;
 #[cfg(feature = "sim")]
 pub mod sim;

@@ -229,5 +229,10 @@ function sysAbout() {
           ["Appareils détectés", plural(arr(S.device_list).length, "appareil", "appareils")],
         ])}
       </section>
+      <section class="card">
+        <h2 class="card-title mb-12">Raccourcis clavier</h2>
+        ${[["Rechercher un réglage ou une action", "Ctrl K"], ["Aller à un écran, dans l'ordre du menu", "Ctrl 1 … 8"], ["Annuler la dernière modification", "Ctrl Z"], ["Rétablir la dernière annulation", "Ctrl Y"]]
+          .map(([label, keys]) => settingRow(label, keys.split(" ").map((k) => (k === "…" ? "<span>…</span>" : `<kbd>${k}</kbd>`)).join(""))).join("")}
+      </section>
     </div>`;
 }

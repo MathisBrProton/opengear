@@ -1,4 +1,5 @@
 import { ICONS, esc, num } from "./utils.js";
+import { translateDom } from "./i18n.js";
 
 export const modalStack = [];
 const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -61,12 +62,15 @@ export function openModal({ title, html, actions, dismiss = null, wide = false, 
       }
     };
     back.querySelectorAll("[data-mi]").forEach((b) => {
-      b.onclick = () => done(actions[Number(b.dataset.mi)].value);
+      const v = actions[Number(b.dataset.mi)].value;
+      // A function reads the form of the dialog before it closes.
+      b.onclick = () => done(typeof v === "function" ? v(back) : v);
     });
     back.addEventListener("mousedown", (e) => {
       if (e.target === back) done(dismiss);
     });
     document.addEventListener("keydown", onKey, true);
+    translateDom(back);
     root.appendChild(back);
     modalStack.push(back);
     const afIdx = actions.findIndex((a) => a.autofocus);
@@ -120,6 +124,13 @@ export function riskOf(cmd, p = {}) {
         details: ["Tout le son de Windows est coupé quelques secondes (appels et vidéos en cours compris)."],
         confirm: "Redémarrer le service audio",
         note: "Les réglages audio Windows d'origine du micro sont sauvegardés et restaurés au détachement.",
+      };
+    case "delete_profile":
+      return {
+        title: `Supprimer le profil « ${p.name} » ?`,
+        body: "Son éclairage, ses touches, ses macros et ses règles de ventilation seront supprimés. Tu pourras annuler tant qu'OpenGear reste ouvert.",
+        confirm: "Supprimer",
+        danger: true,
       };
     case "device_onboard_flash_profile":
       return {

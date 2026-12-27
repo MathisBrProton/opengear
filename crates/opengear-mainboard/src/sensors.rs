@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FanRpmReading {
@@ -17,6 +18,19 @@ pub struct HardwareSensorsSnapshot {
     pub aio_pump_rpm: Option<u32>,
     pub cpu_fan_rpm: Option<u32>,
     pub fans: Vec<FanRpmReading>,
+    /// When the reading was taken (set by whoever keeps the snapshot around).
+    #[serde(skip)]
+    pub read_at: Option<Instant>,
+}
+
+impl HardwareSensorsSnapshot {
+    /// Too old to drive a fan: the sensor thread reads every 3 s, so it is stuck (driver or WMI
+    /// call that never returns).
+    pub fn is_stale(&self, now: Instant) -> bool {
+        const MAX_AGE: Duration = Duration::from_secs(20);
+        self.read_at
+            .is_some_and(|t| now.saturating_duration_since(t) > MAX_AGE)
+    }
 }
 
 /// Classify SuperIO fan channels without mislabeling air-cooled CPU fans as an AIO pump.
@@ -178,7 +192,20 @@ pub fn read_hardware_sensors() -> HardwareSensorsSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::classify_superio_rpms;
+    use super::*;
+
+    #[test]
+    fn a_reading_that_stops_being_refreshed_becomes_stale() {
+        let now = Instant::now();
+        let snap = HardwareSensorsSnapshot {
+            cpu_temp_c: Some(45.0),
+            read_at: Some(now),
+            ..Default::default()
+        };
+        assert!(!snap.is_stale(now + Duration::from_secs(10)));
+        assert!(snap.is_stale(now + Duration::from_secs(30)));
+        assert!(!HardwareSensorsSnapshot::default().is_stale(now));
+    }
 
     #[test]
     fn air_cooler_is_not_mislabeled_as_aio_pump() {

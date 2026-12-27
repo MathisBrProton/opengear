@@ -1,5 +1,6 @@
 import { ICONS, arr, clamp, esc, num, plural, safeHex } from "../utils.js";
 import { S, isExpert, local, placementOf } from "../state.js";
+import { effectSwatch } from "../rgb-preview.js";
 import {
   advancedHint, deviceSettings, emptyState, masterItem, pageHeader, paneTabs, renderKeyboard, seg, settingRow, sliderRow,
   subtabs, sw, swatches, switchRow,
@@ -93,9 +94,20 @@ export function buildOverridePayload(devId, zoneId = null) {
 
 const colorInput = (hex, attrs) => `<input type="color" class="og-color" value="${safeHex(hex)}" ${attrs} />`;
 
-const effectChips = (current, attrs) => S.effects
-  .map((e) => `<button type="button" class="chip ${current === e.id ? "active" : ""}" aria-pressed="${current === e.id}" ${attrs} data-kind="${esc(e.id)}">${esc(e.label)}</button>`)
+/** Effect buttons, each with a picture of what it gives with the current colours. */
+const effectTiles = (current, attrs, primary, secondary) => S.effects
+  .map((e) => `
+    <button type="button" class="fx-tile ${current === e.id ? "active" : ""}" aria-pressed="${current === e.id}" ${attrs} data-kind="${esc(e.id)}" title="${esc(e.label)}">
+      <span class="fx-strip" style="background:${effectSwatch(e.id, safeHex(primary), safeHex(secondary, "#9B3CFF"))}"></span>
+      <span class="fx-name">${esc(e.label)}</span>
+    </button>`)
   .join("");
+
+/** Settings an effect reacts to, as told by the engine (all of them when it does not say). */
+function effectParams(kind) {
+  const e = S.effects.find((x) => x.id === kind);
+  return (e && e.params) || { primary: true, secondary: true, speed: true, reverse: true, brightness: true };
+}
 
 export function viewLighting() {
   const devs = lightingDevices();
@@ -131,11 +143,20 @@ function lightingGlobal(devs) {
   const layers = arr(prof.rgb_layers);
   // The per-key map (`S.keyboard`) describes one board: the one that lights key by key.
   const board = devs.find((d) => arr(d.lighting.zones).some((z) => arr(z.leds).some((l) => l.key_code)));
+  const uses = effectParams(rgb.kind);
+  const pick = board && local.layerPick != null ? layers[local.layerPick] : null;
+  const picked = pick ? arr(pick.key_filter) : [];
 
   return `
     <div class="page-body stage-body">
-      ${board ? renderKeyboard("paint", { product_name: board.info.model }, {
-        actions: `
+      ${board ? renderKeyboard(pick ? "pick" : "paint", { product_name: board.info.model }, {
+        picked,
+        actions: pick ? `
+          <div class="row">
+            <span class="muted small">Clique les touches où « ${esc(effectLabel(pick.effect && pick.effect.kind))} » s'affiche</span>
+            <button type="button" class="btn btn-sm btn-ghost" data-act="layer-pick-all" ${picked.length ? "" : "disabled"}>Toutes les touches</button>
+            <button type="button" class="btn btn-sm btn-primary" data-act="layer-pick" data-idx="${local.layerPick}">Terminer</button>
+          </div>` : `
           <div class="row">
             ${local.paintMode ? `
               <span class="muted small">Clique les touches à colorer</span>
@@ -148,18 +169,20 @@ function lightingGlobal(devs) {
       <div class="stage-panels wide-first">
         <section class="card panel">
           <div class="panel-head"><h2 class="card-title">Effet</h2></div>
-          <div class="chip-grid panel-scroll" role="group" aria-label="Effets" data-scroll="effects">${effectChips(rgb.kind, 'data-act="rgb-kind"')}</div>
+          <div class="fx-grid panel-scroll" role="group" aria-label="Effets" data-scroll="effects">${effectTiles(rgb.kind, 'data-act="rgb-kind"', rgb.primary, rgb.secondary)}</div>
         </section>
         <section class="card panel">
           <div class="panel-head"><h2 class="card-title">Réglages de l'effet</h2></div>
           <div class="panel-scroll" data-scroll="effect-settings">
-            ${settingRow("Couleurs", `
-              ${colorInput(rgb.primary, 'id="rgb-primary" data-input="rgb-live" data-change="rgb-commit" data-field="primary" title="Couleur principale" aria-label="Couleur principale"')}
-              ${colorInput(safeHex(rgb.secondary, "#9B3CFF"), 'id="rgb-secondary" data-input="rgb-live" data-change="rgb-commit" data-field="secondary" title="Couleur secondaire" aria-label="Couleur secondaire"')}`)}
-            <div class="set-row">${swatches("rgb-swatch", rgb.primary)}</div>
-            ${sliderRow("Luminosité", { id: "rgb-brightness", min: 0, max: 1, step: 0.05, value: br, input: "rgb-live", change: "rgb-commit", data: { field: "brightness", fmt: "pct" }, display: `${Math.round(br * 100)} %` })}
-            ${sliderRow("Vitesse", { id: "rgb-speed", min: 0.2, max: 4.5, step: 0.1, value: sp, input: "rgb-live", change: "rgb-commit", data: { field: "speed", fmt: "x" }, display: `${sp.toFixed(1)}×` })}
-            ${switchRow(!!rgb.reverse, "Inverser le sens", "rgb-reverse")}
+            ${uses.primary ? `
+              ${settingRow(uses.secondary ? "Couleurs" : "Couleur", `
+                ${colorInput(rgb.primary, 'id="rgb-primary" data-input="rgb-live" data-change="rgb-commit" data-field="primary" title="Couleur principale" aria-label="Couleur principale"')}
+                ${uses.secondary ? colorInput(safeHex(rgb.secondary, "#9B3CFF"), 'id="rgb-secondary" data-input="rgb-live" data-change="rgb-commit" data-field="secondary" title="Couleur secondaire" aria-label="Couleur secondaire"') : ""}`)}
+              <div class="set-row">${swatches("rgb-swatch", rgb.primary)}</div>` : ""}
+            ${!uses.brightness ? sliderNone : sliderRow("Luminosité", { id: "rgb-brightness", min: 0, max: 1, step: 0.05, value: br, input: "rgb-live", change: "rgb-commit", data: { field: "brightness", fmt: "pct" }, display: `${Math.round(br * 100)} %` })}
+            ${!uses.speed ? "" : sliderRow("Vitesse", { id: "rgb-speed", min: 0.2, max: 4.5, step: 0.1, value: sp, input: "rgb-live", change: "rgb-commit", data: { field: "speed", fmt: "x" }, display: `${sp.toFixed(1)}×` })}
+            ${uses.reverse ? switchRow(!!rgb.reverse, "Inverser le sens", "rgb-reverse") : ""}
+            ${EFFECT_NOTE[rgb.kind] ? `<div class="set-help mt-12">${EFFECT_NOTE[rgb.kind]}</div>` : ""}
           </div>
         </section>
         <section class="card panel">
@@ -175,8 +198,20 @@ function lightingGlobal(devs) {
     </div>`;
 }
 
+const effectLabel = (kind) => (S.effects.find((e) => e.id === kind) || {}).label || "Effet";
+const sliderNone = `<div class="muted">La lumière est éteinte.</div>`;
+const EFFECT_NOTE = {
+  PerKey: "« Peindre les touches » donne sa couleur à chaque touche ; les autres prennent celle-ci.",
+  Ambilight: "Les appareils reprennent les couleurs affichées à l'écran.",
+  AudioVisualizer: "La lumière suit le son joué par le PC.",
+  Thermal: "Du bleu au rouge quand le composant le plus chaud monte en température.",
+  ReactiveTyping: "Une onde part de chaque touche enfoncée.",
+};
+
 function layerItem(layer, li) {
   const ef = layer.effect || {};
+  const uses = effectParams(ef.kind);
+  const nKeys = arr(layer.key_filter).length;
   const blends = arr(S.blend_modes).length ? arr(S.blend_modes) : [
     { id: "Normal", label: "Normal" },
     { id: "Add", label: "Addition" },
@@ -192,11 +227,11 @@ function layerItem(layer, li) {
         <button type="button" class="btn btn-icon btn-ghost" data-act="rgb-layer-del" data-idx="${li}" title="Supprimer" aria-label="Supprimer">${ICONS.x}</button>
       </div>
       <div class="row-nowrap mt-8">
-        ${colorInput(ef.primary, `data-change="rgb-layer-color" data-idx="${li}" data-field="primary" aria-label="Couleur principale calque"`)}
-        ${colorInput(safeHex(ef.secondary, "#9B3CFF"), `data-change="rgb-layer-color" data-idx="${li}" data-field="secondary" aria-label="Couleur secondaire calque"`)}
+        ${!uses.primary ? "" : colorInput(ef.primary, `data-change="rgb-layer-color" data-idx="${li}" data-field="primary" aria-label="Couleur principale calque"`)}
+        ${!uses.secondary ? "" : colorInput(safeHex(ef.secondary, "#9B3CFF"), `data-change="rgb-layer-color" data-idx="${li}" data-field="secondary" aria-label="Couleur secondaire calque"`)}
         <select class="og-select grow" data-change="rgb-layer-blend" data-idx="${li}" aria-label="Mode de fusion">${options(blends, layer.blend)}</select>
       </div>
-      <input class="og-input mt-8" value="${esc(arr(layer.key_filter || layer.keys).join(", "))}" placeholder="Toutes les touches" data-change="rgb-layer-keys" data-idx="${li}" aria-label="Filtre de touches" />
+      <button type="button" class="btn btn-sm ${local.layerPick === li ? "btn-primary" : "btn-secondary"} btn-block mt-8" data-act="layer-pick" data-idx="${li}" aria-pressed="${local.layerPick === li}" title="Choisir les touches sur le clavier">${ICONS.keyboard}<span>${nKeys ? `Sur ${plural(nKeys, "touche", "touches")}` : "Sur toutes les touches"}</span></button>
       ${sliderRow("Opacité", { id: `layer-op-${li}`, min: 0, max: 1, step: 0.05, value: num(layer.opacity, 1), input: "label", change: "rgb-layer-opacity", data: { idx: li, fmt: "pct" }, display: `${Math.round(num(layer.opacity, 1) * 100)} %` })}
     </div>`;
 }
@@ -227,13 +262,14 @@ function renderOverrideEditor(devId, zoneId, hwEffects, existingOverride) {
     off: "Lumière éteinte.",
   }[d.mode] || ""}</div>`;
   if (d.mode === "software") {
+    const uses = effectParams(d.swKind);
     editor = `
-      <div class="chip-grid">${effectChips(d.swKind, `data-act="lgt-sw-kind" ${dataAttr}`)}</div>
+      <div class="fx-grid wide">${effectTiles(d.swKind, `data-act="lgt-sw-kind" ${dataAttr}`, d.swPrimary, d.swSecondary)}</div>
       <div class="set-grid">
-        ${settingRow("Couleurs", `${color("swPrimary")}${color("swSecondary")}`)}
-        ${reverse("swReverse")}
-        ${slider("Luminosité", "swBrightness", 0, 1, 0.05, "pct", `${Math.round(d.swBrightness * 100)} %`)}
-        ${slider("Vitesse", "swSpeed", 0.2, 4.5, 0.1, "x", `${num(d.swSpeed, 1).toFixed(1)}×`)}
+        ${uses.primary ? settingRow(uses.secondary ? "Couleurs" : "Couleur", `${color("swPrimary")}${uses.secondary ? color("swSecondary") : ""}`) : ""}
+        ${uses.brightness ? slider("Luminosité", "swBrightness", 0, 1, 0.05, "pct", `${Math.round(d.swBrightness * 100)} %`) : ""}
+        ${uses.speed ? slider("Vitesse", "swSpeed", 0.2, 4.5, 0.1, "x", `${num(d.swSpeed, 1).toFixed(1)}×`) : ""}
+        ${uses.reverse ? reverse("swReverse") : ""}
       </div>`;
   } else if (d.mode === "hardware" && curDef) {
     const speed = params.speed ? clamp(num(d.hwSpeed, params.speed[0]), params.speed[0], params.speed[1]) : null;

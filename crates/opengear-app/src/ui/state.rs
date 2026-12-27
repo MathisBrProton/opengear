@@ -129,7 +129,11 @@ impl BackendEngine {
                     })
                 }));
             }
-            by_device.insert(info.id, super::devices::cooling_json(c));
+            let id = info.id;
+            by_device.insert(
+                id.clone(),
+                super::devices::cooling_json(&id, c, &self.config.fan_names),
+            );
         }
         (by_device, laptop_fans)
     }
@@ -200,7 +204,7 @@ impl BackendEngine {
 
         let effects: Vec<Value> = EffectKind::ALL
             .iter()
-            .map(|&e| json!({ "id": format!("{:?}", e), "label": e.label() }))
+            .map(|&e| json!({ "id": format!("{:?}", e), "label": e.label(), "params": e.params() }))
             .collect();
 
         let blend_modes = vec![
@@ -218,11 +222,6 @@ impl BackendEngine {
         ];
 
         json!({
-            "presets": PRESETS.iter().map(|(id, label, description)| json!({
-                "id": id,
-                "label": label,
-                "description": description,
-            })).collect::<Vec<_>>(),
             "bindable_keys": ALL_BINDABLE_KEYS,
             "bindable_mouse_buttons": ALL_MOUSE_BUTTONS.iter().map(|(id, label)| json!({
                 "id": id,
@@ -316,6 +315,26 @@ impl BackendEngine {
             }));
         }
 
+        let profiles_info: Vec<Value> = self
+            .config
+            .profiles
+            .iter()
+            .map(|pr| {
+                json!({
+                    "name": pr.name,
+                    "linked_apps": pr.linked_apps,
+                    "effect": pr.rgb.kind.label(),
+                    "primary": pr.rgb.primary.to_hex(),
+                    "keys": pr.bindings.len()
+                        + pr.layers.values().map(|l| l.len()).sum::<usize>(),
+                    "mouse_buttons": pr.mouse_bindings.len()
+                        + pr.mouse_layers.values().map(|l| l.len()).sum::<usize>(),
+                    "fan_rules": pr.fan_rules.len(),
+                    "power_plan": pr.power_plan,
+                    "socd": pr.socd.enabled,
+                })
+            })
+            .collect();
         let catalog = Self::catalog_json();
         let device_list = self.device_list_json();
         let rgb_layers_json: Vec<Value> = active_profile
@@ -354,10 +373,8 @@ impl BackendEngine {
                 "mode": self.config.ui_mode,
                 "language": self.config.language,
                 "onboarding_done": self.config.onboarding_done,
-                "can_undo": !self.undo_stack.is_empty(),
-                "undo_label": self.undo_stack.last().map(|(l, _)| l.clone()),
             },
-            "presets": catalog["presets"],
+            "presets": self.presets_json(),
             "system_prefs": {
                 "autostart": is_autostart_enabled(),
                 "minimize_to_tray": self.config.minimize_to_tray,
@@ -398,6 +415,7 @@ impl BackendEngine {
             "config": {
                 "active_profile": self.config.active_profile,
                 "profiles": profile_names,
+                "profiles_info": profiles_info,
                 "device_placements": self.config.device_placements,
                 "fan_calibrations": self.config.fan_calibrations,
                 "profile": {
@@ -447,6 +465,9 @@ impl BackendEngine {
             "device_list": device_list,
             "experimental_drivers": self.experimental_drivers_json(),
         });
+        for (k, v) in self.history_json() {
+            root["ui"][k] = v;
+        }
         root["is_laptop"] = json!(self.is_laptop);
         root["laptop_battery"] = json!(&self.laptop_battery);
         root

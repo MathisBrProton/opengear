@@ -37,24 +37,32 @@ mod imp {
     /// Calibration only measures, latency is irrelevant: 100 ms of slack, polled.
     const CALIBRATION_BUFFER_HNS: i64 = 1_000_000;
 
-    pub struct MicMonitor {
+    /// Audio stream running on its own thread until dropped.
+    struct StreamThread {
         stop: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
     }
 
-    impl MicMonitor {
-        pub fn start() -> Result<Self> {
+    impl StreamThread {
+        /// Start `body(stop, ready)` and wait until it reports the stream open (or failed).
+        fn start(
+            name: &str,
+            body: impl FnOnce(&AtomicBool, &std::sync::mpsc::Sender<Result<()>>) -> Result<()>
+            + Send
+            + 'static,
+        ) -> Result<Self> {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
             let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
-            let handle = thread::Builder::new()
-                .name("opengear-mic-test".into())
-                .spawn(move || {
-                    let res = run_loop(stop_bg, tx);
-                    if let Err(err) = res {
-                        tracing::warn!(?err, "Moniteur micro WASAPI arrêté");
-                    }
-                })?;
+            let handle = thread::Builder::new().name(name.into()).spawn(move || {
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                if let Err(err) = body(&stop_bg, &tx) {
+                    tracing::warn!(?err, "Flux micro WASAPI arrêté");
+                    // Lost when `ready` already got `Ok` (the receiver is gone by then).
+                    let _ = tx.send(Err(anyhow::anyhow!("{err:#}")));
+                }
+                unsafe { CoUninitialize() };
+            })?;
             match rx.recv_timeout(Duration::from_secs(3)) {
                 Ok(Ok(())) => Ok(Self {
                     stop,
@@ -72,8 +80,10 @@ mod imp {
                 }
             }
         }
+    }
 
-        pub fn stop(&mut self) {
+    impl Drop for StreamThread {
+        fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
@@ -81,10 +91,52 @@ mod imp {
         }
     }
 
-    impl Drop for MicMonitor {
-        fn drop(&mut self) {
-            self.stop();
+    /// "Listen to this device": the microphone played back live, until dropped.
+    pub struct MicMonitor(#[allow(dead_code, reason = "held for its Drop")] StreamThread);
+
+    impl MicMonitor {
+        pub fn start() -> Result<Self> {
+            StreamThread::start("opengear-mic-test", run_wasapi).map(Self)
         }
+    }
+
+    /// Live level of the microphone (after OpenGear's processing), until dropped.
+    pub struct MicMeter(#[allow(dead_code, reason = "held for its Drop")] StreamThread);
+
+    impl MicMeter {
+        /// Call `on_level` about 20 times a second; it returns `false` to end the measurement.
+        pub fn start(on_level: impl Fn(super::MicLevel) -> bool + Send + 'static) -> Result<Self> {
+            StreamThread::start("opengear-mic-meter", move |stop, ready| {
+                run_meter(stop, ready, on_level)
+            })
+            .map(Self)
+        }
+    }
+
+    fn run_meter(
+        stop: &AtomicBool,
+        ready: &std::sync::mpsc::Sender<Result<()>>,
+        on_level: impl Fn(super::MicLevel) -> bool,
+    ) -> Result<()> {
+        const PERIOD: Duration = Duration::from_millis(50);
+        let cap = open_mic(MONITOR_BUFFER_HNS, true)?;
+        unsafe { cap.client.Start()? };
+        let _ = ready.send(Ok(()));
+        let events: Vec<&Event> = cap.event.iter().collect();
+        let mut acc = super::LevelAccumulator::default();
+        let mut last = std::time::Instant::now();
+        while !stop.load(Ordering::Acquire) {
+            wasapi::wait_any(&events, 50);
+            cap.drain(|data, frames| cap.for_each_mono(data, frames, |s| acc.push(s)));
+            if last.elapsed() >= PERIOD {
+                last = std::time::Instant::now();
+                if !on_level(acc.take()) {
+                    break;
+                }
+            }
+        }
+        let _ = unsafe { cap.client.Stop() };
+        Ok(())
     }
 
     /// The microphone OpenGear's APO is attached to (the one calibration must measure and the
@@ -111,17 +163,6 @@ mod imp {
         let dev = capture_device(&enumerator).context("Aucun microphone détecté")?;
         wasapi::open_capture(&dev, buffer_hns, event_driven)
             .context("Initialisation capture micro WASAPI échouée")
-    }
-
-    fn run_loop(stop: Arc<AtomicBool>, ready: std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let res = run_wasapi(&stop, &ready);
-        if let Err(ref e) = res {
-            // Lost when `ready` already got `Ok` (the receiver is gone by then).
-            let _ = ready.send(Err(anyhow::anyhow!("{e:#}")));
-        }
-        unsafe { CoUninitialize() };
-        res
     }
 
     /// Render client in the capture format (WASAPI converts rate and channels), event-driven
@@ -259,9 +300,9 @@ mod imp {
     }
 
     /// Capture raw microphone audio for `duration_ms` during speech and compute optimal voice DSP params.
-    pub fn measure_voice_step(noise_peak_db: f32, duration_ms: u64) -> Result<CalibrationSummary> {
+    pub fn measure_voice_step(noise: NoiseSample, duration_ms: u64) -> Result<CalibrationSummary> {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let res = run_voice_step(noise_peak_db, duration_ms);
+        let res = run_voice_step(noise, duration_ms);
         unsafe { CoUninitialize() };
         res
     }
@@ -321,7 +362,8 @@ mod imp {
         })
     }
 
-    fn run_voice_step(noise_peak_db: f32, duration_ms: u64) -> Result<CalibrationSummary> {
+    fn run_voice_step(noise: NoiseSample, duration_ms: u64) -> Result<CalibrationSummary> {
+        let noise_peak_db = noise.noise_peak_db;
         let cap = start_calibration_capture()?;
         let ch = cap.channels;
         let sr = (cap.sample_rate as f32).max(8_000.0);
@@ -340,8 +382,7 @@ mod imp {
         let a_low = 1.0 - (-2.0 * std::f32::consts::PI * 300.0 / sr).exp();
         let a_high = 1.0 - (-2.0 * std::f32::consts::PI * 3000.0 / sr).exp();
         let a_sib = 1.0 - (-2.0 * std::f32::consts::PI * 5500.0 / sr).exp();
-        let noise_lin = 10.0f32.powf(noise_peak_db / 20.0);
-        let active_thresh = (noise_lin * 0.65).max(0.0025);
+        let active_thresh = super::speech_threshold(noise.noise_rms_db);
         let mut active_frames = 0usize;
 
         while start.elapsed() < dur {
@@ -421,6 +462,12 @@ mod imp {
 mod imp {
     use anyhow::{Result, bail};
     pub struct MicMonitor;
+    pub struct MicMeter;
+    impl MicMeter {
+        pub fn start(_on_level: impl Fn(super::MicLevel) -> bool + Send + 'static) -> Result<Self> {
+            bail!("Niveau micro WASAPI disponible sous Windows uniquement")
+        }
+    }
     #[derive(Debug, Clone, Copy)]
     pub struct NoiseSample {
         pub noise_peak_db: f32,
@@ -436,13 +483,12 @@ mod imp {
         pub fn start() -> Result<Self> {
             bail!("Test micro WASAPI disponible sous Windows uniquement")
         }
-        pub fn stop(&mut self) {}
     }
     pub fn measure_noise_step(_duration_ms: u64) -> Result<NoiseSample> {
         bail!("Calibration micro WASAPI disponible sous Windows uniquement")
     }
     pub fn measure_voice_step(
-        _noise_peak_db: f32,
+        _noise: NoiseSample,
         _duration_ms: u64,
     ) -> Result<CalibrationSummary> {
         bail!("Calibration micro WASAPI disponible sous Windows uniquement")
@@ -450,8 +496,44 @@ mod imp {
 }
 
 pub use imp::{
-    CalibrationSummary, MicMonitor, NoiseSample, measure_noise_step, measure_voice_step,
+    CalibrationSummary, MicMeter, MicMonitor, NoiseSample, measure_noise_step, measure_voice_step,
 };
+
+/// Level of the microphone over a short window, in dBFS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MicLevel {
+    pub peak_db: f32,
+    pub rms_db: f32,
+}
+
+/// Peak and energy of the samples received since the last [`LevelAccumulator::take`].
+#[derive(Debug, Default)]
+pub(crate) struct LevelAccumulator {
+    peak: f32,
+    energy: f64,
+    samples: u32,
+}
+
+impl LevelAccumulator {
+    /// Level reported for digital silence.
+    const FLOOR: f32 = 1e-5; // -100 dBFS
+
+    pub fn push(&mut self, s: f32) {
+        self.peak = self.peak.max(s.abs());
+        self.energy += f64::from(s) * f64::from(s);
+        self.samples += 1;
+    }
+
+    pub fn take(&mut self) -> MicLevel {
+        let a = std::mem::take(self);
+        let rms = (a.energy / f64::from(a.samples.max(1))).sqrt() as f32;
+        let db = |v: f32| 20.0 * v.max(Self::FLOOR).log10();
+        MicLevel {
+            peak_db: db(a.peak),
+            rms_db: db(rms),
+        }
+    }
+}
 
 /// What the guided calibration measured on the raw (DSP-bypassed) microphone signal.
 #[derive(Debug, Clone, Copy)]
@@ -465,6 +547,12 @@ pub(crate) struct VoiceMeasure {
     pub high_ratio: f32,
     /// Share of speech energy above 5.5 kHz (sibilance).
     pub sib_ratio: f32,
+}
+
+/// RMS above which a packet counts as speech: 10 dB over the median background. The peaks of the
+/// noise step are keyboard clicks, often louder than a voice: they must not hide it.
+pub(crate) fn speech_threshold(noise_rms_db: f32) -> f32 {
+    10.0f32.powf((noise_rms_db + 10.0) / 20.0).max(0.0025)
 }
 
 /// Voice DSP settings for a measured microphone and room (pure, unit-tested).
@@ -720,6 +808,25 @@ mod tests {
         out.clear();
         push_adjusted(&packet, 2, 50, &mut out);
         assert_eq!(out.len(), packet.len() * 2);
+    }
+
+    #[test]
+    fn keyboard_clicks_do_not_hide_the_voice() {
+        // Quiet room (-55 dBFS) with loud clicks: a -26 dBFS voice is heard.
+        assert!(speech_threshold(-55.0) < 10.0f32.powf(-26.0 / 20.0));
+        // Loud fans (-38 dBFS) are not taken for a voice.
+        assert!(speech_threshold(-38.0) > 10.0f32.powf(-32.0 / 20.0));
+        assert_eq!(speech_threshold(-90.0), 0.0025);
+    }
+
+    #[test]
+    fn level_of_a_half_scale_sine_then_silence() {
+        let mut acc = LevelAccumulator::default();
+        (0..4_800).for_each(|i| acc.push(0.5 * (i as f32 * std::f32::consts::TAU / 48.0).sin()));
+        let l = acc.take();
+        assert!((l.peak_db + 6.02).abs() < 0.05, "{l:?}");
+        assert!((l.rms_db + 9.03).abs() < 0.05, "{l:?}");
+        assert_eq!(acc.take().peak_db, -100.0);
     }
 
     fn measure(noise_peak_db: f32, voice_rms_db: f32) -> VoiceMeasure {

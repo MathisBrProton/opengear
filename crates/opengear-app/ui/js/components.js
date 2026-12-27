@@ -1,4 +1,4 @@
-import { ICONS, SWATCHES, arr, clamp, cssVar, dataAttrs, esc, fmtHz, num, setBar, setTxt } from "./utils.js";
+import { ICONS, SWATCHES, arr, clamp, cssVar, dataAttrs, esc, fmtHz, num, setTxt } from "./utils.js";
 import { S, deviceById, isExpert, k70Image, local, settingOf, telemetryHistory } from "./state.js";
 import { curLang, t, translateDom } from "./i18n.js";
 
@@ -56,6 +56,15 @@ export function switchRow(checked, labelHtml, change, data = {}, { help = "", di
         <span class="switch-track"></span>
       </span>
     </label>`;
+}
+
+/** List of names (programs…) edited one by one: type + Enter to add, × to remove. */
+export function tagField({ id, tags, remove, label, placeholder }) {
+  return `
+    <div class="tag-field">
+      ${tags.map((x) => `<span class="tag">${esc(x)}<button type="button" data-act="${remove}" data-app="${esc(x)}" title="Retirer" aria-label="Retirer ${esc(x)}">${ICONS.x}</button></span>`).join("")}
+      <input id="${id}" class="tag-input" placeholder="${esc(placeholder)}" aria-label="${esc(label)}" spellcheck="false" />
+    </div>`;
 }
 
 export function emptyState(title, text, actionHtml = "", icon = "info") {
@@ -134,14 +143,37 @@ export function quickBtn(q) {
   return `<button type="button" class="btn btn-sm btn-secondary" data-act="${q.act}" ${dataAttrs(q.data)} ${q.title ? `title="${esc(q.title)}"` : ""}>${esc(q.label)}</button>`;
 }
 
+/** Live tiles of the home page: each one opens the full history. */
 export function telemetryTiles() {
+  const tile = (id, title, sub = "") => `
+    <button type="button" class="tel-tile" data-act="nav" data-tab="performance" data-sub="monitor" title="Voir l'historique">
+      <span class="card-eyebrow">${title}</span>
+      <span class="tel-line"><span class="tel-val" id="tel-${id}-val">—</span><svg class="tel-spark" id="tel-${id}-spark" aria-hidden="true"></svg></span>
+      <span class="tel-sub" id="tel-${id}-sub">${esc(sub)}</span>
+    </button>`;
   return `
     <div class="tel-grid">
-      <div class="tel-tile"><div class="card-eyebrow">Processeur</div><div class="tel-val" id="tel-cpu-val">—</div><div class="tel-sub" id="tel-cpu-sub">${esc(S.static_info.cpu_name || "")}</div><div class="bar-track"><div class="bar-fill" id="tel-cpu-bar" style="width:0"></div></div></div>
-      <div class="tel-tile"><div class="card-eyebrow">Carte graphique</div><div class="tel-val" id="tel-gpu-val">—</div><div class="tel-sub" id="tel-gpu-sub">${esc(S.static_info.gpu_name || "")}</div><div class="bar-track"><div class="bar-fill" id="tel-gpu-bar" style="width:0"></div></div></div>
-      <div class="tel-tile"><div class="card-eyebrow">Mémoire vive</div><div class="tel-val" id="tel-ram-val">—</div><div class="tel-sub" id="tel-ram-sub"></div><div class="bar-track"><div class="bar-fill" id="tel-ram-bar" style="width:0"></div></div></div>
-      <div class="tel-tile"><div class="card-eyebrow">Températures</div><div class="tel-val" id="tel-temp-val">—</div><div class="tel-sub" id="tel-temp-sub"></div><div class="bar-track"><div class="bar-fill" id="tel-temp-bar" style="width:0"></div></div></div>
+      ${tile("cpu", "Processeur", S.static_info.cpu_name || "")}
+      ${tile("gpu", "Carte graphique", S.static_info.gpu_name || "")}
+      ${tile("ram", "Mémoire vive")}
+      ${tile("cool", "Refroidissement")}
     </div>`;
+}
+
+/** Trend of the last minutes. `span` is the smallest range drawn: noise must not look like a peak. */
+function drawSpark(id, get, span) {
+  const svg = document.getElementById(`tel-${id}-spark`);
+  if (!svg) return;
+  const W = svg.clientWidth || 96, H = svg.clientHeight || 26, n = telemetryHistory.length;
+  const vals = telemetryHistory.map(get).filter((v) => v != null && Number.isFinite(v));
+  const mid = (Math.min(...vals) + Math.max(...vals)) / 2;
+  const range = Math.max(span, Math.max(...vals) - Math.min(...vals));
+  const y = (v) => H / 2 - ((v - mid) / range) * (H - 4);
+  const pts = telemetryHistory.map((s, i) => [n > 1 ? (i / (n - 1)) * W : W, get(s)]).filter(([, v]) => v != null && Number.isFinite(v));
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  if (pts.length < 2) { svg.innerHTML = ""; return; }
+  const line = pts.map(([x, v], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  svg.innerHTML = `<path d="${line}" class="spark-line"/>`;
 }
 
 export function sensorChips(tel) {
@@ -186,32 +218,37 @@ export function updateTelemetryDom(tel) {
   if (document.getElementById("tel-cpu-val")) {
     setTxt("tel-cpu-val", `${Math.round(cpuPct)} %`);
     setTxt("tel-cpu-sub", `${cpuT != null ? `${Math.round(cpuT)} °C · ` : ""}${S.static_info.cpu_name || t("Charge processeur")}`);
-    setBar("tel-cpu-bar", cpuPct);
+    drawSpark("cpu", (s) => s.cpuPct, 40);
     if (gpu.available && gpuT != null) {
       setTxt("tel-gpu-val", `${Math.round(gpuT)} °C`);
       const extra = gpu.power_watts != null ? ` · ${Math.round(gpu.power_watts)} W` : gpu.core_clock_mhz ? ` · ${gpu.core_clock_mhz} MHz` : "";
       setTxt("tel-gpu-sub", `${isEn ? "Load" : "Charge"} ${num(gpu.activity_pct)} %${extra}`);
-      setBar("tel-gpu-bar", (gpuT / 95) * 100);
+      drawSpark("gpu", (s) => s.gpuT, 15);
     } else {
       setTxt("tel-gpu-val", "—");
       setTxt("tel-gpu-sub", t("Capteur GPU indisponible"));
     }
     setTxt("tel-ram-val", `${dec1(ramUsed)} ${isEn ? "GB" : "Go"}`);
     setTxt("tel-ram-sub", ramTot ? (isEn ? `of ${Math.round(ramTot)} GB (${Math.round(num(tel.ram_usage_pct))}%)` : `sur ${Math.round(ramTot)} Go (${Math.round(num(tel.ram_usage_pct))} %)`) : "");
-    setBar("tel-ram-bar", tel.ram_usage_pct);
+    drawSpark("ram", (s) => s.ramPct, 15);
+    // Pump first (it must never stop), else the fastest fan, else the hottest part.
+    const rpms = [...arr(sensors.fans), ...Object.values(tel.device_fans || {}).flatMap((c) => arr(c && c.fans))].map((f) => num(f.rpm)).filter((r) => r > 0);
     const hot = [cpuT, sensors.motherboard_temp_c, sensors.nvme_temp_c, gpuT].filter((x) => x != null);
-    if (hot.length) {
-      const mx = Math.max(...hot);
-      setTxt("tel-temp-val", `${Math.round(mx)} °C`);
-      const sub2 = [];
-      if (sensors.motherboard_temp_c != null) sub2.push(`${isEn ? "Motherboard" : "Carte mère"} ${Math.round(sensors.motherboard_temp_c)} °C`);
-      if (sensors.nvme_temp_c != null) sub2.push(`NVMe ${Math.round(sensors.nvme_temp_c)} °C`);
-      if (sensors.aio_pump_rpm != null) sub2.push(`${isEn ? "Pump" : "Pompe"} ${num(sensors.aio_pump_rpm)} ${isEn ? "RPM" : "tr/min"}`);
-      setTxt("tel-temp-sub", sub2.join(" · ") || t("Composant le plus chaud"));
-      setBar("tel-temp-bar", (mx / 95) * 100);
+    const rpm = sensors.aio_pump_rpm != null ? num(sensors.aio_pump_rpm) : rpms.length ? Math.max(...rpms) : null;
+    const temps = [];
+    if (sensors.motherboard_temp_c != null) temps.push(`${isEn ? "Motherboard" : "Carte mère"} ${Math.round(sensors.motherboard_temp_c)} °C`);
+    if (sensors.nvme_temp_c != null) temps.push(`NVMe ${Math.round(sensors.nvme_temp_c)} °C`);
+    if (rpm != null) {
+      setTxt("tel-cool-val", `${rpm} ${isEn ? "RPM" : "tr/min"}`);
+      setTxt("tel-cool-sub", [sensors.aio_pump_rpm != null ? t("Pompe") : t("Ventilateur le plus rapide"), ...temps].join(" · "));
+      drawSpark("cool", (h) => h.maxRpm, 600);
+    } else if (hot.length) {
+      setTxt("tel-cool-val", `${Math.round(Math.max(...hot))} °C`);
+      setTxt("tel-cool-sub", temps.join(" · ") || t("Composant le plus chaud"));
+      drawSpark("cool", (h) => Math.max(...[h.cpuT, h.gpuT, h.mbT, h.nvmeT].filter((x) => x != null)), 15);
     } else {
-      setTxt("tel-temp-val", "—");
-      setTxt("tel-temp-sub", t("Capteurs de température indisponibles"));
+      setTxt("tel-cool-val", "—");
+      setTxt("tel-cool-sub", t("Capteurs de température indisponibles"));
     }
   }
   const live = document.getElementById("cool-live");
@@ -346,7 +383,11 @@ function updateTelemetryChartsDom() {
   }
 }
 
-export function renderKeyboard(mode, kb, { lead = "", actions = "" } = {}) {
+/**
+ * On-screen keyboard. `paint` shows the live lighting, `macro` the remapped keys (`describe` says
+ * what a key does), `pick` the keys listed in `picked` (W3C codes).
+ */
+export function renderKeyboard(mode, kb, { lead = "", actions = "", describe = null, picked = [] } = {}) {
   const kbv = S.keyboard;
   const prof = S.config.profile;
   const bindings = (local.activeLayer === "base" ? prof.bindings : (prof.layers || {})[local.activeLayer]) || {};
@@ -374,17 +415,17 @@ export function renderKeyboard(mode, kb, { lead = "", actions = "" } = {}) {
       </div>
       ${showPhoto
         ? `<div class="py-8"><img class="kb-real-photo cutout" src="${esc(photo.url)}" alt="Photo du clavier" /></div>`
-        : `<div class="kb-canvas-wrap" role="group" aria-label="Touches du clavier" style="--kb-ratio:${(maxX / maxY).toFixed(3)}">
+        : `<div class="kb-canvas-wrap" role="group" aria-label="Touches du clavier" style="--kb-ratio:${(maxX / maxY).toFixed(3)}" ${mode === "paint" ? "data-live" : ""}>
             ${kbv.keys.map((k) => {
               const left = (num(k.x) / maxX) * 100;
               const top = (num(k.y) / maxY) * 100;
               const width = ((num(k.w, 1) - 0.1) / maxX) * 100;
               const height = ((num(k.h, 1) - 0.12) / maxY) * 100;
               const label = k.label;
-              const usable = mode === "paint" ? !!k.code : !!k.id;
-              const isSel = mode === "macro" && !!k.id && local.selectedKeyId === k.id;
+              const usable = mode === "macro" ? !!k.id : !!k.code;
+              const isSel = mode === "macro" ? !!k.id && local.selectedKeyId === k.id : mode === "pick" && picked.includes(k.code);
               const isBound = mode === "macro" && !!k.id && !!bindings[k.id];
-              return `<button type="button" class="kb-key ${isSel ? "selected" : ""} ${isBound ? "bound" : ""}" ${usable ? "" : "disabled"} data-act="kb-key" data-key-id="${esc(k.id || "")}" data-code="${esc(k.code || "")}" data-led="${k.led_index == null ? -1 : num(k.led_index)}" data-nx="${num(k.norm_x)}" data-ny="${num(k.norm_y)}" style="left:${left.toFixed(2)}%;top:${top.toFixed(2)}%;width:${width.toFixed(2)}%;height:${height.toFixed(2)}%" aria-label="Touche ${esc(label)}${isBound ? " (modifiée)" : ""}" ${mode === "macro" ? `aria-pressed="${isSel}"` : ""}>${esc(label)}</button>`;
+              return `<button type="button" class="kb-key ${isSel ? "selected" : ""} ${isBound ? "bound" : ""}" ${usable ? "" : "disabled"} data-act="kb-key" data-key-id="${esc(k.id || "")}" data-code="${esc(k.code || "")}" data-led="${k.led_index == null ? -1 : num(k.led_index)}" data-nx="${num(k.norm_x)}" data-ny="${num(k.norm_y)}" style="left:${left.toFixed(2)}%;top:${top.toFixed(2)}%;width:${width.toFixed(2)}%;height:${height.toFixed(2)}%" aria-label="Touche ${esc(label)}${isBound ? " (modifiée)" : ""}" ${mode === "paint" ? "" : `aria-pressed="${isSel}"`} ${isBound && describe ? `title="${esc(`${label} : ${describe(bindings[k.id])}`)}"` : ""}>${esc(label)}</button>`;
             }).join("")}
           </div>`}
     </div>`;
@@ -512,7 +553,12 @@ function updateDeviceFansDom(tel) {
     arr(all[id].fans).forEach((f) => {
       const live = document.querySelector(`[data-fan-live="${CSS.escape(`${id}::${f.id}`)}"]`);
       if (live && f.rpm != null) live.textContent = `${num(f.rpm)} ${curLang() === "en" ? "RPM" : "tr/min"}`;
+      const big = document.querySelector(`[data-fan-big="${CSS.escape(`${id}::${f.id}`)}"]`);
+      if (big && f.rpm != null) big.textContent = String(num(f.rpm));
     });
+    const card = document.querySelector(`[data-fan-max="${CSS.escape(id)}"]`);
+    const top = Math.max(0, ...arr(all[id].fans).map((f) => num(f.rpm)));
+    if (card && top) card.textContent = `${top} ${curLang() === "en" ? "RPM" : "tr/min"}`;
   });
 }
 
