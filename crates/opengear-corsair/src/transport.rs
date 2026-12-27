@@ -110,7 +110,7 @@ fn query_windows_hid_caps(path: &str) -> Option<HidCapsInfo> {
         }
         let mut preparsed = 0isize;
         let ok = HidD_GetPreparsedData(handle, &mut preparsed);
-        if ok == 0 || preparsed == 0 {
+        if !ok || preparsed == 0 {
             CloseHandle(handle);
             return None;
         }

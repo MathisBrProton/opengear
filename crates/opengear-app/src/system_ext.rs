@@ -73,13 +73,14 @@ pub fn list_visible_apps() -> Vec<String> {
     #[cfg(windows)]
     {
         use std::collections::BTreeSet;
-        use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+        use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
         };
+        use windows_sys::core::BOOL;
 
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             unsafe {
