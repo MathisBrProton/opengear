@@ -67,7 +67,6 @@ export const LABEL_FMT = {
   pct: (v) => `${Math.round(Number(v) * 100)} %`,
   x: (v) => `${Number(v).toFixed(1)}×`,
   pct100: (v) => `${v} %`,
-  strict: (v) => `${Math.round((Number(v) / 24) * 100)} %`,
   leds: (v) => `${v} LEDs`,
   dpi: (v) => `${v} DPI`,
   deg: (v) => `${v} °C`,

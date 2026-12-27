@@ -164,8 +164,9 @@
         slider("voice.apo.gain_db", "Gain micro", "audio", 4, -12, 20, 0.5, "dB"),
         toggle("voice.apo.hpf_enable", "Filtre passe-haut / De-Popper", "audio", true),
         slider("voice.apo.hpf_freq", "Fréquence passe-haut", "audio", 85, 50, 250, 5, "Hz", X),
-        toggle("voice.apo.nr_enable", "Réduction de bruit IA (RNNoise)", "audio", true),
-        slider("voice.apo.nr_strength", "Intensité RNNoise IA", "audio", 16, 0, 24, 0.5, "dB", X),
+        toggle("voice.apo.nr_enable", "Réduction de bruit IA", "audio", true),
+        { ...choice("voice.apo.nr_model", "Modèle de réduction de bruit", "audio", "deepfilternet3", [["deepfilternet3", "Qualité"], ["rnnoise", "Rapide"]]), help: "Qualité (DeepFilterNet3) enlève mieux le bruit. Rapide (RNNoise) retarde ta voix de 20 ms de moins." },
+        slider("voice.apo.nr_strength", "Réduction maximale du bruit", "audio", 30, 0, 40, 1, "dB", X),
         toggle("voice.apo.gate_enable", "Noise Gate / Expander", "audio", true),
         slider("voice.apo.gate_thresh", "Seuil Noise Gate", "audio", -42, -60, 0, 1, "dB", X),
         toggle("voice.apo.veq_enable", "Égaliseur voix (3 bandes)", "audio", true),
@@ -346,6 +347,19 @@
   };
   HANDLERS.mic_meter = (p) => { clearInterval(meter); meter = p.on ? setInterval(speak, 50) : null; };
 
+  // Guided microphone calibration: `?cal=bad` for a poor microphone, `?cal=error` for a failure.
+  const calMode = new URLSearchParams(location.search).get("cal");
+  const tone = (hz) => {
+    const pcm = Int16Array.from({ length: 48000 }, (_, i) => 6000 * Math.sin((i * hz * 2 * Math.PI) / 48000));
+    return { sample_rate: 48000, pcm16: btoa(Array.from(new Uint8Array(pcm.buffer), (b) => String.fromCharCode(b)).join("")) };
+  };
+  const calibrate = ({ phase }) => {
+    if (phase === "noise") return { noise: {} };
+    if (phase === "voice") return { state: STATE, clip: tone(220), summary: { issues: calMode === "bad" ? ["clipping", "noisy_room"] : [], noise_peak_db: -48, loudness_lufs: -31.2, snr_db: 34, background_db: -61, gain_db: 13, gate_thresh_db: -32, nr_strength_db: 24, deesser_thresh_db: -21, comp_thresh_db: -19, comp_ratio: 3, veq_low_db: 1.5, veq_mid_db: -0.5, veq_high_db: 3 } };
+    if (phase === "verify") return { clip: tone(440), processed: calMode !== "bad", loudness_lufs: -19.4, background_db: -83, target_lufs: -18 };
+    return STATE;
+  };
+
   // A live PC: the values move, as on the real one.
   setInterval(() => {
     if (!window.__ogTelemetry || scen === "empty" || scen === "error") return;
@@ -371,6 +385,9 @@
           reply({ checks: scen === "empty" ? [{ id: "devices", label: "Appareils compatibles", status: "warn", detail: "Aucun appareil compatible détecté. Vérifie les branchements et ferme iCUE / G HUB / Armoury Crate." }] : CHECKS });
         } else if (cmd === "device_list_backups") {
           reply({ backups: scen === "empty" ? [] : Array.from({ length: 14 }, (_, i) => ({ created_ms: 1765000000000 + i * 86400000, device_id: "logitech:prox", device_model: "PRO X SUPERLIGHT 2", tag: ["profil", "macro", "repertoire"][i % 3], sector_hex: `0x0${(i % 3) + 1}00`, size: 255, file: `b${i}.bin` })) });
+        } else if (cmd === "voice_calibrate_step") {
+          if (calMode === "error" && payload.phase === "voice") window.__ogReply(id, { ok: false, error: "Aucune voix entendue. Vérifie que ton micro n'est pas coupé et parle à volume normal." });
+          else setTimeout(() => reply(calibrate(payload)), payload.phase === "cancel" ? 0 : 700);
         } else if (cmd === "input_socd_live") {
           reply({ engine_running: true, left: false, right: true, forward: false, back: false });
         } else if (cmd === "installed_games") {

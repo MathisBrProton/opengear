@@ -19,6 +19,7 @@ pub mod power;
 pub(crate) mod registry;
 pub mod storage_temp;
 pub mod telemetry;
+pub mod voice_analysis;
 pub mod voice_apo;
 pub mod voice_dsp;
 #[cfg(windows)]

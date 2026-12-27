@@ -796,6 +796,9 @@ input[type="range"].eq-vslider:focus-visible { outline: 2px solid var(--focus); 
 .vs-cal-fill { height: 100%; border-radius: 99px; transition: width 0.08s linear; }
 .vs-cal-fill.amber, .vs-cal-fill.cyan { background: var(--accent); }
 .vs-sample-phrase { margin: 10px 0 4px; padding: 12px 14px; border-radius: 8px; background: var(--bg-stage); border: 1px solid var(--border); font-size: 15px; color: var(--text); }
+.vs-cal-advice { margin: 8px 0 0; padding-left: 18px; color: var(--text-2); display: flex; flex-direction: column; gap: 6px; }
+.vs-cal-listen { margin-top: 14px; }
+.vs-cal-listen .chip[aria-pressed="true"] { border-color: var(--accent); color: var(--text); }
 .vs-cal-summary-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; margin-top: 14px; background: var(--border); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .vs-sum-item { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; background: #161618; }
 .vs-sum-v { font-size: 15px; font-weight: 600; }

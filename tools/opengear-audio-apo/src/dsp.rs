@@ -1,46 +1,48 @@
 //! Real-time voice DSP chain run by `opengear_audio_apo.dll` inside `audiodg.exe`.
 //!
 //! Processing order:
-//! 1. Input gain, then RNNoise (48 kHz, 1–2 ch) or a delay line of the same length
+//! 1. Input gain, then the neural denoiser ([`Denoiser`], 1–2 channels, 16 to 192 kHz) and its
+//!    voice-activity gate, mixed with the raw signal so that the noise never drops by more than
+//!    the attenuation limit; RNNoise stands in for a DeepFilterNet3 that cannot keep up, and an
+//!    adaptive noise-floor suppressor for RNNoise and on other formats
 //! 2. High-pass filter (de-popper, 50–250 Hz)
-//! 3. AI VAD gate (RNNoise) or adaptive noise-floor suppressor (other formats)
-//! 4. Noise gate / expander
-//! 5. 3-band voice EQ (low shelf 180 Hz, mid peak 1.2 kHz, high shelf 5.5 kHz)
-//! 6. Split-band de-esser: 6.5 kHz sidechain, gain reduction applied to the band above 5 kHz only
-//! 7. Compressor
-//! 8. Boost + peak limiter (instant attack, hold, smooth release) with a -1 dBFS ceiling
-//! 9. Soft clipper, as a safety stage only (it starts above the limiter ceiling)
+//! 3. Noise gate / expander
+//! 4. 3-band voice EQ (low shelf 180 Hz, mid peak 1.2 kHz, high shelf 5.5 kHz)
+//! 5. Split-band de-esser: 6.5 kHz sidechain, gain reduction applied to the band above 5 kHz only
+//! 6. Soft-knee compressor
+//! 7. Boost + look-ahead peak limiter ([`Limiter`]) with a -1 dBFS ceiling
+//! 8. Soft clipper, as a safety stage only (it starts above the limiter ceiling)
 //!
-//! Latency is constant for a given stream format ([`VoiceDspChain::latency_frames`]): every path,
-//! bypass included, goes through the same delay, so toggling a stage never shifts the timeline
-//! and `GetLatency` stays true. Enable/disable transitions crossfade over 10 ms and restart the
-//! affected state from silence: nothing buffered before a disable can come back. No heap
-//! allocation after construction.
+//! Latency is constant for a given stream format and denoiser ([`VoiceDspChain::latency_frames`]):
+//! every path, bypass included, goes through the same delay, so toggling a stage never shifts the
+//! timeline and `GetLatency` stays true. Changing the denoiser fades to silence, then in again with
+//! the new delay (Windows only asks for it when a stream starts). Enable/disable transitions crossfade over 10 ms and restart the
+//! affected state from silence: nothing buffered before a disable can come back. Buffers are
+//! allocated by [`VoiceDspChain::set_format`] (`LockForProcess`), never on the audio thread.
 //!
 //! The parameter block layout is shared with `opengear-platform` (`voice_dsp.rs`); this chain only
 //! reads it.
 
-use crate::voice_dsp::{MAX_CHANNELS, VoiceDspParams};
-use nnnoiseless::DenoiseState;
+use crate::denoise::{Denoiser, MAX_CH as DENOISER_MAX_CH};
+use crate::limiter::Limiter;
+use crate::voice_dsp::{
+    MAX_CHANNELS, NR_DEEP_FILTER, NR_RNNOISE, VEQ_HIGH_HZ, VEQ_LOW_HZ, VEQ_MID_HZ, VEQ_MID_Q,
+    VEQ_SHELF_Q, VoiceDspParams,
+};
 use std::f32::consts::{FRAC_1_SQRT_2, PI};
 
-const RN_FRAME: usize = DenoiseState::FRAME_SIZE; // 480 samples (10 ms @ 48 kHz)
-const RN_MAX_CH: usize = 2;
-/// One frame of input buffering plus RNNoise's own one-frame overlap-add delay (measured: the
-/// output of frame `k` is the denoised input of frame `k - 1`).
-const RN_LATENCY: usize = 2 * RN_FRAME;
-/// Silent frames fed to RNNoise on restart (~20 µs each, only on a restart): they flush its
-/// analysis/synthesis memories, its 1728-sample pitch history and let its private DC-blocking
-/// biquad (~500-sample time constant) decay to ~-120 dBFS, without reallocating the state.
-const RN_FLUSH_FRAMES: usize = 8;
-/// RNNoise works on 16-bit PCM magnitudes.
-const RN_SCALE: f32 = 32768.0;
 /// Limiter ceiling: -1 dBFS.
 pub const LIMITER_CEILING: f32 = 0.891_250_9;
 /// Safety soft clipper: identity up to the knee (above the limiter ceiling), then tanh up to max.
 const CLIP_KNEE: f32 = 0.9;
 const CLIP_MAX: f32 = 0.95;
 const DEESS_SPLIT_HZ: f32 = 5_000.0;
+/// Width of the compressor knee: the ratio sets in over ±5 dB around the threshold.
+const COMP_KNEE_DB: f32 = 10.0;
+/// Voice probability above which the voice-activity gate is open.
+const VAD_THRESHOLD: f32 = 0.5;
+/// Most the adaptive suppressor cuts: it works on the whole band, deeper it would pump.
+const FALLBACK_NR_MAX_DB: f32 = 24.0;
 /// Envelope values below this (-400 dB) are flushed to an exact zero (anti-denormal).
 const DENORMAL_FLOOR: f32 = 1e-20;
 
@@ -142,7 +144,7 @@ impl Biquad {
         let a = 10.0f32.powf(gain_db / 40.0);
         let w0 = 2.0 * PI * (freq.clamp(20.0, fs * 0.45) / fs);
         let cos_w0 = w0.cos();
-        let alpha = w0.sin() * 0.5 * 2.0f32.sqrt();
+        let alpha = w0.sin() / (2.0 * VEQ_SHELF_Q);
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
         let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
         self.b0 = (a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0;
@@ -159,7 +161,7 @@ impl Biquad {
         let a = 10.0f32.powf(gain_db / 40.0);
         let w0 = 2.0 * PI * (freq.clamp(20.0, fs * 0.45) / fs);
         let cos_w0 = w0.cos();
-        let alpha = w0.sin() * 0.5 * 2.0f32.sqrt();
+        let alpha = w0.sin() / (2.0 * VEQ_SHELF_Q);
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
         let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
         self.b0 = (a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0;
@@ -219,7 +221,7 @@ fn flush_denormal(x: f32) -> f32 {
     if x.abs() < DENORMAL_FLOOR { 0.0 } else { x }
 }
 
-/// One-pole envelope follower with separate rise/fall coefficients.
+/// One-pole follower (envelope or gain) with separate rise/fall coefficients.
 #[inline]
 fn follow(env: f32, x: f32, a_up: f32, a_down: f32) -> f32 {
     let a = if x > env { a_up } else { a_down };
@@ -246,6 +248,21 @@ fn lin_to_db(lin: f32) -> f32 {
     20.0 * lin.max(1e-6).log10()
 }
 
+/// Gain in dB of a soft-knee compressor for a level `over` dB above its threshold: the slope goes
+/// from 1:1 to `ratio`:1 progressively over `knee` dB centred on the threshold.
+#[inline]
+fn soft_knee_db(over: f32, ratio: f32, knee: f32) -> f32 {
+    let slope = 1.0 / ratio - 1.0;
+    let into = over + knee * 0.5;
+    if into <= 0.0 {
+        0.0
+    } else if into < knee {
+        slope * into * into / (2.0 * knee)
+    } else {
+        slope * over
+    }
+}
+
 /// Final safety stage: identity up to [`CLIP_KNEE`], then a tanh curve that never exceeds
 /// [`CLIP_MAX`]. The limiter keeps peaks under [`LIMITER_CEILING`] < knee, so this only acts on
 /// non-finite gain corner cases, never in normal operation.
@@ -264,11 +281,11 @@ fn nr_on(p: &VoiceDspParams) -> bool {
     p.nr_enabled != 0 && p.nr_strength_db > 0.1
 }
 
-/// Real-time vocal DSP processor (no heap allocations after construction).
+/// Real-time vocal DSP processor (no heap allocation outside [`Self::set_format`]).
 pub struct VoiceDspChain {
     sample_rate: f32,
     channels: usize,
-    /// Frames of delay added on every path for this format (constant while the stream runs).
+    /// Frames of delay added on every path for this format and [`Self::model`].
     latency: usize,
     params: VoiceDspParams,
     hpf: Biquad,
@@ -278,20 +295,22 @@ pub struct VoiceDspChain {
     deess_sc: Biquad,
     /// De-esser band split (matched Linkwitz-Riley pair at [`DEESS_SPLIT_HZ`]).
     deess_split: Lr4Split,
-    /// Raw-input delay line aligned with the RNNoise output (bypass and non-RNNoise path).
-    dry: [[f32; RN_LATENCY]; RN_MAX_CH],
+    /// Raw input of the last [`Self::latency`] frames, interleaved: the denoiser's delay for the
+    /// processing, the whole latency for the bypass.
+    dry: Vec<f32>,
     dry_pos: usize,
-    // RNNoise neural denoiser + VAD gate (allocated once, flushed in place on restart).
-    rnnoise: [Box<DenoiseState<'static>>; RN_MAX_CH],
-    rn_in: [[f32; RN_FRAME]; RN_MAX_CH],
-    rn_out: [[f32; RN_FRAME]; RN_MAX_CH],
-    rn_pos: usize,
-    rn_running: bool,
-    /// Samples since the last RNNoise restart, saturating at [`RN_LATENCY`] (output valid).
+    /// Chosen denoiser, applied: the delay follows it.
+    model: u32,
+    /// Fade around a change of [`Self::model`]: 1 in normal use, silence at 0 and below.
+    fade: f32,
+    /// By `nr_model` value. `None` for formats they cannot serve.
+    denoisers: Option<[Denoiser; 2]>,
+    /// Index of the denoiser being run.
+    rn_running: Option<usize>,
+    /// Samples since the last denoiser start, saturating at its latency (output valid).
     rn_warm: usize,
-    /// Crossfade 0 (delay line) → 1 (RNNoise output).
+    /// Crossfade 0 (raw input) → 1 (denoised).
     rn_mix: f32,
-    vad_prob: f32,
     vad_gain: f32,
     vad_hold: u32,
     /// The processing stages run (enabled, or fading out after a disable).
@@ -309,8 +328,7 @@ pub struct VoiceDspChain {
     deess_gain: f32,
     comp_env: f32,
     comp_gain: f32,
-    lim_gain: f32,
-    lim_hold: u32,
+    limiter: Limiter,
 }
 
 impl VoiceDspChain {
@@ -326,16 +344,14 @@ impl VoiceDspChain {
             eq_high: Biquad::default(),
             deess_sc: Biquad::default(),
             deess_split: Lr4Split::default(),
-            dry: [[0.0; RN_LATENCY]; RN_MAX_CH],
+            dry: Vec::new(),
             dry_pos: 0,
-            rnnoise: [DenoiseState::new(), DenoiseState::new()],
-            rn_in: [[0.0; RN_FRAME]; RN_MAX_CH],
-            rn_out: [[0.0; RN_FRAME]; RN_MAX_CH],
-            rn_pos: 0,
-            rn_running: false,
+            model: NR_DEEP_FILTER,
+            fade: 1.0,
+            denoisers: None,
+            rn_running: None,
             rn_warm: 0,
             rn_mix: 0.0,
-            vad_prob: 0.0,
             vad_gain: 1.0,
             vad_hold: 0,
             chain_live: false,
@@ -350,8 +366,7 @@ impl VoiceDspChain {
             deess_gain: 1.0,
             comp_env: 0.0,
             comp_gain: 1.0,
-            lim_gain: 1.0,
-            lim_hold: 0,
+            limiter: Limiter::new(48_000.0, 1, LIMITER_CEILING),
         };
         chain.set_format(sample_rate, channels);
         chain
@@ -361,10 +376,40 @@ impl VoiceDspChain {
     pub fn set_format(&mut self, sample_rate: f32, channels: usize) {
         self.sample_rate = sample_rate.clamp(8_000.0, 192_000.0);
         self.channels = channels.clamp(1, MAX_CHANNELS);
-        let rn_capable = (self.sample_rate - 48_000.0).abs() < 100.0 && self.channels <= RN_MAX_CH;
-        self.latency = if rn_capable { RN_LATENCY } else { 0 };
-        self.reset();
+        let denoiser = |model| Denoiser::new(model, self.sample_rate, self.channels);
+        self.denoisers = denoiser(NR_RNNOISE)
+            .zip(denoiser(NR_DEEP_FILTER))
+            .map(Into::into);
+        self.limiter = Limiter::new(self.sample_rate, self.channels, LIMITER_CEILING);
+        let slowest = (self.denoisers.iter().flatten())
+            .map(Denoiser::latency)
+            .max()
+            .unwrap_or(0);
+        self.dry = vec![0.0; (slowest + Limiter::latency(self.sample_rate)) * self.channels];
+        self.set_model(self.params.nr_model);
         self.recompute_filters();
+    }
+
+    /// Switch to a denoiser and to its delay, from silence.
+    fn set_model(&mut self, model: u32) {
+        self.model = model;
+        self.latency = self.denoiser_delay() + Limiter::latency(self.sample_rate);
+        self.reset();
+    }
+
+    fn denoiser_delay(&self) -> usize {
+        self.denoisers
+            .as_ref()
+            .map_or(0, |d| d[self.model as usize].latency())
+    }
+
+    /// The chosen denoiser, or RNNoise while it cannot keep up.
+    fn usable_denoiser(&self) -> Option<usize> {
+        let denoisers = self.denoisers.as_ref()?;
+        [self.model, NR_RNNOISE]
+            .map(|m| m as usize)
+            .into_iter()
+            .find(|&m| denoisers[m].ready())
     }
 
     /// Delay in frames added by the chain for the current format, on every path (bypass too).
@@ -377,14 +422,14 @@ impl VoiceDspChain {
         (self.latency_frames() as f64 * 10_000_000.0 / self.sample_rate as f64).round() as i64
     }
 
-    /// Back to silence: delay line, RNNoise and every stage (cheap: RNNoise is flushed lazily on
+    /// Back to silence: delay line, denoiser and every stage (cheap: the model is flushed lazily on
     /// its next start).
     pub fn reset(&mut self) {
-        self.dry = [[0.0; RN_LATENCY]; RN_MAX_CH];
+        self.dry.fill(0.0);
         self.dry_pos = 0;
         self.chain_live = false;
         self.wet = 0.0;
-        self.rn_running = false;
+        self.rn_running = None;
         self.rn_mix = 0.0;
         self.reset_stages();
     }
@@ -404,8 +449,7 @@ impl VoiceDspChain {
         self.deess_gain = 1.0;
         self.comp_env = 0.0;
         self.comp_gain = 1.0;
-        self.lim_gain = 1.0;
-        self.lim_hold = 0;
+        self.limiter.reset();
     }
 
     fn reset_nr_fallback(&mut self) {
@@ -414,24 +458,19 @@ impl VoiceDspChain {
         self.nr_gain = 1.0;
     }
 
-    /// Starts RNNoise from silence: buffers zeroed and internal memories flushed with silent
-    /// frames (no allocation), so no audio from before the last stop can be replayed.
-    fn restart_rnnoise(&mut self) {
-        self.rn_in = [[0.0; RN_FRAME]; RN_MAX_CH];
-        for ch in 0..self.channels.min(RN_MAX_CH) {
-            for _ in 0..RN_FLUSH_FRAMES {
-                self.rnnoise[ch].process_frame(&mut self.rn_out[ch], &self.rn_in[ch]);
-            }
-        }
-        self.rn_out = [[0.0; RN_FRAME]; RN_MAX_CH];
-        self.rn_pos = 0;
+    /// Starts a denoiser from silence, so no audio from before the last stop can be replayed.
+    fn restart_denoiser(&mut self, index: usize) {
+        let delay = self.denoiser_delay();
+        let Some(denoisers) = &mut self.denoisers else {
+            return;
+        };
+        denoisers[index].restart(delay);
         self.rn_warm = 0;
         self.rn_mix = 0.0;
-        self.vad_prob = 0.0;
         // Start with the VAD gate open so the first syllable is never chopped.
         self.vad_gain = 1.0;
         self.vad_hold = (0.180 * self.sample_rate) as u32;
-        self.rn_running = true;
+        self.rn_running = Some(index);
     }
 
     pub fn update_params(&mut self, params: VoiceDspParams) {
@@ -446,7 +485,7 @@ impl VoiceDspChain {
             self.recompute_filters();
         }
         // A stage switched back on restarts from silence instead of resuming stale history
-        // (the master switch and RNNoise are handled in `process` with a crossfade).
+        // (the master switch and the denoiser are handled in `process` with a crossfade).
         let switched_on = |was: u32, now: u32| was == 0 && now != 0;
         if switched_on(old.hpf_enabled, p.hpf_enabled) {
             self.hpf.reset();
@@ -480,41 +519,24 @@ impl VoiceDspChain {
         let fs = self.sample_rate;
         self.hpf
             .set_highpass(fs, self.params.hpf_freq_hz, FRAC_1_SQRT_2);
-        self.eq_low.set_low_shelf(fs, 180.0, self.params.veq_low_db);
+        self.eq_low
+            .set_low_shelf(fs, VEQ_LOW_HZ, self.params.veq_low_db);
         self.eq_mid
-            .set_peaking(fs, 1200.0, 0.8, self.params.veq_mid_db);
+            .set_peaking(fs, VEQ_MID_HZ, VEQ_MID_Q, self.params.veq_mid_db);
         self.eq_high
-            .set_high_shelf(fs, 5500.0, self.params.veq_high_db);
+            .set_high_shelf(fs, VEQ_HIGH_HZ, self.params.veq_high_db);
         self.deess_sc.set_bandpass(fs, 6500.0, 2.0);
         self.deess_split.set(fs, DEESS_SPLIT_HZ);
     }
 
-    /// Delays one sample of channel `ch` by [`Self::latency_frames`].
-    #[inline]
-    fn delay(&mut self, ch: usize, x: f32) -> f32 {
-        if self.latency == 0 {
-            return x;
-        }
-        std::mem::replace(&mut self.dry[ch][self.dry_pos], x)
-    }
-
-    #[inline]
-    fn advance_delay(&mut self) {
-        if self.latency != 0 {
-            self.dry_pos = (self.dry_pos + 1) % self.latency;
-        }
-    }
-
     /// Bypass: only the constant delay, so the timeline matches the processed path.
     fn delay_only(&mut self, samples: &mut [f32]) {
-        if self.latency == 0 {
-            return;
-        }
         for frame in samples.chunks_exact_mut(self.channels) {
-            for (ch, s) in frame.iter_mut().enumerate() {
-                *s = self.delay(ch, *s);
+            let at = self.dry_pos * self.channels;
+            for (s, d) in frame.iter_mut().zip(&mut self.dry[at..]) {
+                std::mem::swap(s, d);
             }
-            self.advance_delay();
+            self.dry_pos = (self.dry_pos + 1) % self.latency;
         }
     }
 
@@ -526,7 +548,39 @@ impl VoiceDspChain {
             return;
         }
         let samples = &mut samples[..frames * channels];
-        // A NaN/inf from the driver would poison every filter, envelope and RNNoise state until
+        let switching = self.denoisers.is_some() && self.model != self.params.nr_model;
+        if switching && self.fade <= 0.0 {
+            self.set_model(self.params.nr_model);
+            // Stay silent until the emptied delay line gives sound again.
+            self.fade = -(self.latency as f32) * self.fade_step();
+            return self.process_faded(samples, false);
+        }
+        self.process_faded(samples, switching);
+    }
+
+    /// Per-frame step of the 10 ms crossfades.
+    fn fade_step(&self) -> f32 {
+        1.0 / (0.010 * self.sample_rate)
+    }
+
+    fn process_faded(&mut self, samples: &mut [f32], fade_out: bool) {
+        self.process_chain(samples);
+        if self.fade >= 1.0 && !fade_out {
+            return;
+        }
+        let step = self.fade_step();
+        for frame in samples.chunks_exact_mut(self.channels) {
+            self.fade = ramp(self.fade, if fade_out { 0.0 } else { 1.0 }, step);
+            for s in frame {
+                *s *= self.fade.max(0.0);
+            }
+        }
+    }
+
+    fn process_chain(&mut self, samples: &mut [f32]) {
+        let channels = self.channels;
+        let frames = samples.len() / channels;
+        // A NaN/inf from the driver would poison every filter, envelope and denoiser state until
         // the next LockForProcess: treat it as silence.
         for s in samples.iter_mut() {
             if !s.is_finite() {
@@ -542,11 +596,21 @@ impl VoiceDspChain {
             self.delay_only(samples);
             return;
         }
-        let rn_want = enabled && self.latency != 0 && nr_on(&self.params);
-        if rn_want && !self.rn_running {
-            self.restart_rnnoise();
+        let nr = nr_on(&self.params);
+        let rn_choice = self.usable_denoiser().filter(|_| enabled && nr);
+        if let Some(index) = rn_choice
+            && self.rn_running.is_none()
+        {
+            self.restart_denoiser(index);
         }
-        let rn_run = self.rn_running;
+        let rn_run = self.rn_running.is_some();
+        // Otherwise the one running fades out first.
+        let rn_want = rn_run && self.rn_running == rn_choice;
+        for (index, denoiser) in self.denoisers.iter_mut().flatten().enumerate() {
+            if self.rn_running != Some(index) {
+                denoiser.idle(frames);
+            }
+        }
 
         let fs = self.sample_rate;
         let in_gain = db_to_lin(self.params.gain_db);
@@ -556,7 +620,13 @@ impl VoiceDspChain {
         let veq_on = self.params.veq_enabled != 0;
         let deess_on = self.params.deesser_enabled != 0;
         let comp_on = self.params.comp_enabled != 0 && self.params.comp_ratio > 1.01;
-        let fallback_nr = self.latency == 0 && nr_on(&self.params);
+        let fallback_nr = nr && !rn_run;
+        // Share of the raw signal kept: the noise cannot drop below it.
+        let nr_floor_gain = db_to_lin(-self.params.nr_strength_db);
+        let fallback_nr_db = self.params.nr_strength_db.min(FALLBACK_NR_MAX_DB);
+        let rn_delay = self.denoiser_delay();
+        // From the oldest frame of the delay line (just replaced) to the denoiser's delay.
+        let rn_tap = self.latency - rn_delay;
 
         // Time constants, once per buffer.
         let a_fast = (-1.0 / (0.005 * fs)).exp();
@@ -564,82 +634,69 @@ impl VoiceDspChain {
         let a_gate_rel = (-1.0 / (0.120 * fs)).exp();
         let a_nr_floor_up = (-1.0 / (2.500 * fs)).exp();
         let a_nr_floor_dn = (-1.0 / (0.050 * fs)).exp();
-        let a_lim_rel = (-1.0 / (0.100 * fs)).exp();
         let hold_len = (0.040 * fs) as u32;
-        let lim_hold_len = (0.010 * fs) as u32;
-        let xfade_step = 1.0 / (0.010 * fs);
-        // AI VAD gate threshold: 0.22 (gentle) to 0.72 (strict click/TV rejection).
-        let vad_thresh = 0.22 + (self.params.nr_strength_db / 24.0).clamp(0.0, 1.0) * 0.50;
+        let xfade_step = self.fade_step();
         let vad_hold_len = (0.180 * fs) as u32; // speech hold so words never clip
         let a_vad_atk = (-1.0 / (0.003 * fs)).exp();
         let a_vad_rel = (-1.0 / (0.090 * fs)).exp();
         let wet_target = if enabled { 1.0 } else { 0.0 };
 
         let mut dry = [0.0f32; MAX_CHANNELS];
+        let mut denoised = [0.0f32; DENOISER_MAX_CH];
         let mut low = [0.0f32; MAX_CHANNELS];
         let mut high = [0.0f32; MAX_CHANNELS];
         for frame in samples.chunks_exact_mut(channels) {
             self.wet = ramp(self.wet, wet_target, xfade_step);
             if rn_run {
-                let warm = rn_want && self.rn_warm >= RN_LATENCY;
+                let warm = rn_want && self.rn_warm >= rn_delay;
                 self.rn_mix = ramp(self.rn_mix, if warm { 1.0 } else { 0.0 }, xfade_step);
             }
 
-            // 1 + 2: gain, RNNoise or equal delay, high-pass.
-            let mut frame_peak = 0.0f32;
-            for ch in 0..channels {
-                let x = frame[ch];
-                let xd = self.delay(ch, x);
-                dry[ch] = xd;
-                let mut s = xd * in_gain;
-                if rn_run {
-                    let pos = self.rn_pos;
-                    let denoised = self.rn_out[ch][pos] * (1.0 / RN_SCALE);
-                    self.rn_in[ch][pos] = x * in_gain * RN_SCALE;
-                    s += self.rn_mix * (denoised - s);
+            // 1: gain, then denoiser and voice-activity gate, or an equal delay.
+            let oldest = self.dry_pos * channels;
+            let current = (self.dry_pos + rn_tap) % self.latency * channels;
+            dry[..channels].copy_from_slice(&self.dry[oldest..oldest + channels]);
+            self.dry[oldest..oldest + channels].copy_from_slice(frame);
+            self.dry_pos = (self.dry_pos + 1) % self.latency;
+            if let Some(index) = self.rn_running
+                && let Some(denoisers) = &mut self.denoisers
+            {
+                let denoiser = &mut denoisers[index];
+                for (d, s) in denoised.iter_mut().zip(frame.iter()) {
+                    *d = s * in_gain;
                 }
-                if hpf_on {
-                    s = self.hpf.process(ch, s);
-                }
-                frame[ch] = s;
-                frame_peak = frame_peak.max(s.abs());
-            }
-            self.advance_delay();
-            if rn_run {
-                self.rn_warm = (self.rn_warm + 1).min(RN_LATENCY);
-                self.rn_pos += 1;
-                if self.rn_pos == RN_FRAME {
-                    let mut max_vad = 0.0f32;
-                    for ch in 0..channels {
-                        let v =
-                            self.rnnoise[ch].process_frame(&mut self.rn_out[ch], &self.rn_in[ch]);
-                        max_vad = max_vad.max(v);
-                    }
-                    self.vad_prob = max_vad;
-                    self.rn_pos = 0;
-                }
-            }
-
-            // 3: AI VAD gate, or fallback adaptive noise reduction (formats RNNoise can't take).
-            let mut dyn_gain = 1.0f32;
-            if rn_run {
-                let target = if self.vad_prob >= vad_thresh {
+                denoiser.process(&mut denoised[..channels]);
+                self.rn_warm = (self.rn_warm + 1).min(rn_delay);
+                let target = if denoiser.vad >= VAD_THRESHOLD {
                     self.vad_hold = vad_hold_len;
                     1.0
                 } else if self.vad_hold > 0 {
                     self.vad_hold -= 1;
                     1.0
                 } else {
-                    0.008 // -42 dB floor on non-voice transients/clicks
+                    0.0 // transients and clicks the model lets through
                 };
-                let a = if target > self.vad_gain {
-                    a_vad_atk
-                } else {
-                    a_vad_rel
-                };
-                self.vad_gain = a * self.vad_gain + (1.0 - a) * target;
-                dyn_gain *= 1.0 + self.rn_mix * (self.vad_gain - 1.0);
-            } else if fallback_nr {
+                self.vad_gain = follow(self.vad_gain, target, a_vad_atk, a_vad_rel);
+            }
+            let mut frame_peak = 0.0f32;
+            for ch in 0..channels {
+                let raw = self.dry[current + ch] * in_gain;
+                let mut s = raw;
+                if rn_run {
+                    let clean = denoised[ch] * self.vad_gain;
+                    let limited = clean + nr_floor_gain * (raw - clean);
+                    s += self.rn_mix * (limited - s);
+                }
+                // 2: high-pass.
+                if hpf_on {
+                    s = self.hpf.process(ch, s);
+                }
+                frame[ch] = s;
+                frame_peak = frame_peak.max(s.abs());
+            }
+
+            let mut dyn_gain = 1.0f32;
+            if fallback_nr {
                 self.nr_env = follow(self.nr_env, frame_peak, a_fast, a_med_rel);
                 // Slow minimum envelope = ambient noise floor (capped at -24 dBFS).
                 self.nr_floor = if self.nr_env < self.nr_floor {
@@ -650,17 +707,13 @@ impl VoiceDspChain {
                     (a_nr_floor_up * self.nr_floor + (1.0 - a_nr_floor_up) * self.nr_env).min(0.06)
                 };
                 let snr_db = lin_to_db(self.nr_env) - lin_to_db(self.nr_floor.max(1e-5));
-                let target_db = if snr_db < 10.0 {
-                    let frac = ((10.0 - snr_db) / 10.0).clamp(0.0, 1.0);
-                    -self.params.nr_strength_db * frac * frac
-                } else {
-                    0.0
-                };
-                self.nr_gain = a_fast * self.nr_gain + (1.0 - a_fast) * db_to_lin(target_db);
+                let frac = ((10.0 - snr_db) / 10.0).clamp(0.0, 1.0);
+                let target = db_to_lin(-fallback_nr_db * frac * frac);
+                self.nr_gain = a_fast * self.nr_gain + (1.0 - a_fast) * target;
                 dyn_gain *= self.nr_gain;
             }
 
-            // 4: noise gate / expander.
+            // 3: noise gate / expander.
             if self.params.gate_enabled != 0 {
                 self.gate_env = follow(self.gate_env, frame_peak, a_fast, a_gate_rel);
                 let env_db = lin_to_db(self.gate_env);
@@ -674,16 +727,11 @@ impl VoiceDspChain {
                     let under = self.params.gate_thresh_db - env_db;
                     db_to_lin(-(under * (self.params.gate_ratio - 1.0)).min(48.0))
                 };
-                let a = if target > self.gate_gain {
-                    a_fast
-                } else {
-                    a_gate_rel
-                };
-                self.gate_gain = a * self.gate_gain + (1.0 - a) * target;
+                self.gate_gain = follow(self.gate_gain, target, a_fast, a_gate_rel);
                 dyn_gain *= self.gate_gain;
             }
 
-            // 5: voice EQ, then de-esser sidechain and high band split.
+            // 4: voice EQ, then de-esser sidechain and high band split.
             let mut sib_peak = 0.0f32;
             for ch in 0..channels {
                 let mut s = frame[ch] * dyn_gain;
@@ -703,7 +751,7 @@ impl VoiceDspChain {
                 }
             }
 
-            // 6: split-band de-esser: out = low + g·high on a matched Linkwitz-Riley pair.
+            // 5: split-band de-esser: out = low + g·high on a matched Linkwitz-Riley pair.
             // low + high is allpass (flat magnitude), so g = 1 is transparent in level, the cut is
             // bounded by g at every frequency, and the band well below the split is untouched.
             let mut g = 1.0f32;
@@ -726,48 +774,27 @@ impl VoiceDspChain {
                 level = level.max(s.abs());
             }
 
-            // 7: compressor.
+            // 6: compressor.
             let mut post_gain = 1.0f32;
             if comp_on {
                 self.comp_env = follow(self.comp_env, level, a_fast, a_med_rel);
                 let env_db = lin_to_db(self.comp_env);
-                let target = if env_db > self.params.comp_thresh_db {
-                    let over = env_db - self.params.comp_thresh_db;
-                    db_to_lin(over / self.params.comp_ratio - over)
-                } else {
-                    1.0
-                };
+                let over = env_db - self.params.comp_thresh_db;
+                let target = db_to_lin(soft_knee_db(over, self.params.comp_ratio, COMP_KNEE_DB));
                 self.comp_gain = a_fast * self.comp_gain + (1.0 - a_fast) * target;
                 post_gain = self.comp_gain * comp_makeup;
             }
 
-            // 8: boost + peak limiter. Instant attack (the gain never lets a sample through above
-            // the ceiling), 10 ms hold re-armed on every peak, then 100 ms release toward unity:
-            // a steady tone gets a constant gain instead of being waveshaped.
+            // 7: boost + limiter, which delays the audio by its look-ahead.
             let drive = post_gain * lim_boost;
-            let peak = level * drive;
-            let target = if peak > LIMITER_CEILING {
-                LIMITER_CEILING / peak
-            } else {
-                1.0
-            };
-            let released = if self.lim_hold > 0 {
-                self.lim_hold -= 1;
-                self.lim_gain
-            } else {
-                1.0 - a_lim_rel * (1.0 - self.lim_gain)
-            };
-            if target <= released {
-                self.lim_gain = target;
-                self.lim_hold = lim_hold_len;
-            } else {
-                self.lim_gain = released;
+            for s in frame.iter_mut() {
+                *s *= drive;
             }
-            let g = drive * self.lim_gain;
+            self.limiter.process(frame);
 
-            // 9: safety soft clipper, then enable/disable crossfade with the delayed input.
+            // 8: safety soft clipper, then enable/disable crossfade with the delayed input.
             for ch in 0..channels {
-                let s = soft_clip(frame[ch] * g);
+                let s = soft_clip(frame[ch]);
                 frame[ch] = if self.wet >= 1.0 {
                     s
                 } else {
@@ -779,17 +806,17 @@ impl VoiceDspChain {
         if !enabled && self.wet <= 0.0 {
             // Fully faded out: idle until the next enable, which restarts from silence.
             self.chain_live = false;
-            self.rn_running = false;
+            self.rn_running = None;
             self.rn_mix = 0.0;
         } else if rn_run && !rn_want && self.rn_mix <= 0.0 {
-            self.rn_running = false;
+            self.rn_running = None;
         }
     }
 
-    /// RNNoise is currently being run (tests: proves the RNNoise path was exercised).
+    /// `nr_model` value of the denoiser being run (tests: proves its path was exercised).
     #[cfg(test)]
-    pub(crate) fn rnnoise_running(&self) -> bool {
-        self.rn_running
+    pub(crate) fn denoiser_running(&self) -> Option<u32> {
+        self.rn_running.map(|m| m as u32)
     }
 
     #[cfg(test)]
@@ -813,7 +840,7 @@ impl VoiceDspChain {
             self.deess_env,
             self.comp_env,
             self.vad_gain,
-            self.lim_gain,
+            self.limiter.gain(),
         ]
         .into_iter()
         .chain(biquads.iter().flat_map(|b| b.z1.into_iter().chain(b.z2)))
@@ -866,6 +893,7 @@ mod tests {
             deesser_enabled: 0,
             comp_enabled: 0,
             limiter_boost_db: 0.0,
+            nr_model: NR_RNNOISE,
             ..Default::default()
         }
     }
@@ -879,18 +907,24 @@ mod tests {
             .collect()
     }
 
-    /// Vowel-like harmonic signal with a gliding pitch (aperiodic over the test window, so a
+    /// Vowel-like harmonic signal in four syllables a second (DeepFilterNet3 takes a steady one
+    /// for noise), with a gliding pitch (aperiodic over the test window, so a
     /// cross-correlation has a single peak).
     fn voice_like(len: usize) -> Vec<f32> {
+        voice_like_at(FS, len)
+    }
+
+    fn voice_like_at(rate: f32, len: usize) -> Vec<f32> {
         (0..len)
             .map(|i| {
-                let t = i as f32 / FS;
+                let t = i as f32 / rate;
                 let lfo = 2.0 * PI * 0.7;
                 let ph = 2.0 * PI * (120.0 * t - 60.0 / lfo * (lfo * t).cos());
                 (1..30)
                     .map(|h| (ph * h as f32).sin() / h as f32)
                     .sum::<f32>()
                     * 0.08
+                    * (0.5 - 0.5 * (2.0 * PI * 4.0 * t).cos())
             })
             .collect()
     }
@@ -908,67 +942,250 @@ mod tests {
             .unwrap()
     }
 
+    /// Denoiser (two model frames, four for DeepFilterNet3) + limiter look-ahead (1.5 ms).
+    const LATENCY: usize = 960 + 72;
+    const DEEP_LATENCY: usize = 1_920 + 72;
+    const MODELS: [u32; 2] = [NR_RNNOISE, NR_DEEP_FILTER];
+
+    fn chain_with(rate: f32, channels: usize, params: VoiceDspParams) -> VoiceDspChain {
+        let mut chain = VoiceDspChain::new(rate, channels);
+        // As in the APO: settings first, then the format.
+        chain.update_params(params);
+        chain.set_format(rate, channels);
+        chain
+    }
+
     #[test]
-    fn latency_is_two_rnnoise_frames_at_48k_and_zero_elsewhere() {
-        let chain = VoiceDspChain::new(FS, 1);
-        assert_eq!(chain.latency_frames(), 960);
-        assert_eq!(chain.latency_hns(), 200_000); // 20 ms in 100-ns units
-        assert_eq!(VoiceDspChain::new(FS, 2).latency_frames(), 960);
-        assert_eq!(VoiceDspChain::new(44_100.0, 1).latency_hns(), 0);
-        assert_eq!(VoiceDspChain::new(FS, 6).latency_hns(), 0); // RNNoise takes ≤ 2 ch
+    fn latency_is_constant_and_declared_for_every_format() {
+        let chain = chain_with(FS, 1, bare());
+        assert_eq!(chain.latency_frames(), LATENCY);
+        assert_eq!(chain.latency_hns(), 215_000); // 21.5 ms in 100-ns units
+        assert_eq!(chain_with(FS, 2, bare()).latency_frames(), LATENCY);
+        let deep = VoiceDspParams {
+            nr_model: NR_DEEP_FILTER,
+            ..bare()
+        };
+        assert_eq!(chain_with(FS, 2, deep).latency_frames(), DEEP_LATENCY);
+        // No denoiser for more than two channels: only the limiter.
+        assert_eq!(chain_with(FS, 6, deep).latency_frames(), 72);
+        for rate in [44_100.0, 96_000.0] {
+            let hns = chain_with(rate, 1, bare()).latency_hns();
+            assert!((215_000..250_000).contains(&hns), "{rate} Hz: {hns}");
+            let hns = chain_with(rate, 1, deep).latency_hns();
+            assert!((415_000..450_000).contains(&hns), "{rate} Hz: {hns}");
+        }
     }
 
     #[test]
     fn bypass_is_exactly_the_declared_delay() {
-        let mut chain = VoiceDspChain::new(FS, 1);
-        let input = sine(440.0, 0.5, 4800);
-        let mut buf = input.clone();
-        for block in buf.chunks_mut(441) {
-            chain.process(block);
+        for (rate, channels) in [(FS, 1), (44_100.0, 1), (96_000.0, 2), (FS, 6)] {
+            let mut chain = VoiceDspChain::new(rate, channels);
+            let delay = chain.latency_frames() * channels;
+            let input = sine(440.0, 0.5, 9_600 * channels);
+            let mut buf = input.clone();
+            for block in buf.chunks_mut(441 * channels) {
+                chain.process(block);
+            }
+            assert!(buf[..delay].iter().all(|&s| s == 0.0));
+            assert_eq!(&buf[delay..], &input[..input.len() - delay], "{rate} Hz");
         }
-        assert!(buf[..960].iter().all(|&s| s == 0.0));
-        assert_eq!(&buf[960..], &input[..4800 - 960]);
-    }
-
-    #[test]
-    fn non_48k_bypass_is_untouched() {
-        let mut chain = VoiceDspChain::new(44_100.0, 1);
-        let input = sine(440.0, 0.5, 4410);
-        let mut buf = input.clone();
-        chain.process(&mut buf);
-        assert_eq!(buf, input);
     }
 
     #[test]
     fn every_path_has_the_same_delay() {
-        // Processing on, all stages off, no RNNoise: identical to the bypass delay.
-        let mut chain = VoiceDspChain::new(FS, 1);
-        chain.update_params(bare());
-        let input = sine(440.0, 0.5, 4800);
-        let mut buf = input.clone();
-        chain.process(&mut buf);
-        for (o, i) in buf[960..].iter().zip(&input) {
-            assert!((o - i).abs() < 1e-6);
-        }
+        for (rate, nr_model) in [FS, 44_100.0, 96_000.0]
+            .into_iter()
+            .flat_map(|r| MODELS.map(|m| (r, m)))
+        {
+            let bare = || VoiceDspParams { nr_model, ..bare() };
+            // Processing on, all stages off, no denoiser: identical to the bypass delay.
+            let mut chain = chain_with(rate, 1, bare());
+            let delay = chain.latency_frames();
+            let input = sine(440.0, 0.5, 9_600);
+            let mut buf = input.clone();
+            chain.process(&mut buf);
+            for (o, i) in buf[delay..].iter().zip(&input) {
+                assert!((o - i).abs() < 1e-6);
+            }
 
-        // RNNoise path: output aligned on the same 960-frame delay.
-        let mut chain = VoiceDspChain::new(FS, 1);
-        chain.update_params(VoiceDspParams {
-            nr_enabled: 1,
-            nr_strength_db: 4.0,
-            ..bare()
-        });
-        let input = voice_like(48_000);
-        let mut buf = input.clone();
-        for block in buf.chunks_mut(480) {
-            chain.process(block);
+            // Denoised path (almost no raw signal mixed in): output aligned on the same delay.
+            let nr = VoiceDspParams {
+                nr_enabled: 1,
+                nr_strength_db: 40.0,
+                ..bare()
+            };
+            let mut chain = chain_with(rate, 1, nr);
+            let input = voice_like_at(rate, rate as usize);
+            let mut buf = input.clone();
+            for block in buf.chunks_mut(rate as usize / 100) {
+                chain.process(block);
+            }
+            let half = rate as usize / 2;
+            assert!(
+                rms(&buf[half..]) > rms(&input[half..]) * 0.1,
+                "voice removed at {rate} Hz"
+            );
+            let lag = best_lag(&input[half..], &buf[half..], 0, 2 * delay);
+            assert!(lag.abs_diff(delay) <= 2, "{rate} Hz: lag {lag} != {delay}");
+        }
+    }
+
+    #[test]
+    fn noise_drops_by_the_attenuation_limit_and_no_more() {
+        for (rate, nr_model) in [FS, 44_100.0, 96_000.0]
+            .into_iter()
+            .flat_map(|r| MODELS.map(|m| (r, m)))
+        {
+            for limit_db in [6.0f32, 12.0, 24.0] {
+                let nr = VoiceDspParams {
+                    nr_enabled: 1,
+                    nr_strength_db: limit_db,
+                    nr_model,
+                    ..bare()
+                };
+                let mut chain = chain_with(rate, 1, nr);
+                // RNNoise takes about a third of steady hisses for a voice, whatever the rate:
+                // this seed is one it recognises as noise.
+                let input = noise(3 * rate as usize, 0.02, 77);
+                let mut buf = input.clone();
+                for block in buf.chunks_mut(rate as usize / 100) {
+                    chain.process(block);
+                }
+                let from = 2 * rate as usize;
+                let cut_db = 20.0 * (rms(&input[from..]) / rms(&buf[from..])).log10();
+                assert!(
+                    (cut_db - limit_db).abs() < 1.0,
+                    "{rate} Hz, limit {limit_db} dB: noise cut by {cut_db} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn slow_model_is_replaced_without_a_click_then_tried_again() {
+        let mut chain = chain_with(
+            FS,
+            1,
+            VoiceDspParams {
+                nr_enabled: 1,
+                nr_strength_db: 24.0,
+                ..bare()
+            },
+        );
+        let input = sine(300.0, 0.3, 48_000);
+        let mut out = Vec::new();
+        for (i, block) in input.chunks(480).enumerate() {
+            if i == 50 {
+                for denoiser in chain.denoisers.as_mut().unwrap() {
+                    denoiser.simulated_load = std::time::Duration::from_millis(8);
+                }
+            }
+            let mut block = block.to_vec();
+            chain.process(&mut block);
+            out.extend(block);
+        }
+        assert_eq!(chain.denoiser_running(), None, "the model must be stopped");
+        // A 300 Hz sine at 0.3 moves by at most 0.012 per sample.
+        let step = largest_step(&out[LATENCY + 960..]);
+        assert!(step < 0.025, "click of {step}");
+        let end = &out[43_200..];
+        assert!(rms(end) > 0.15, "voice kept by the raw path: {}", rms(end));
+
+        for denoiser in chain.denoisers.as_mut().unwrap() {
+            denoiser.simulated_load = std::time::Duration::ZERO;
+        }
+        let mut block = vec![0.0f32; 480];
+        for _ in 0..1_001 {
+            chain.process(&mut block);
         }
         assert!(
-            rms(&buf[24_000..]) > rms(&input[24_000..]) * 0.1,
-            "voice removed"
+            chain.denoiser_running().is_some(),
+            "tried again after the pause"
         );
-        let lag = best_lag(&input, &buf, 9_600, 1_500);
-        assert!((959..=961).contains(&lag), "RNNoise path lag {lag} != 960");
+    }
+
+    /// Largest step between two samples.
+    fn largest_step(buf: &[f32]) -> f32 {
+        buf.windows(2).fold(0.0, |m, w| m.max((w[1] - w[0]).abs()))
+    }
+
+    #[test]
+    fn rnnoise_stands_in_for_a_slow_deep_filter_with_the_same_delay() {
+        let mut chain = chain_with(
+            FS,
+            1,
+            VoiceDspParams {
+                nr_enabled: 1,
+                nr_strength_db: 40.0,
+                nr_model: NR_DEEP_FILTER,
+                ..bare()
+            },
+        );
+        let input = voice_like(96_000);
+        let mut out = input.clone();
+        for (i, block) in out.chunks_mut(480).enumerate() {
+            if i == 50 {
+                chain.denoisers.as_mut().unwrap()[NR_DEEP_FILTER as usize].simulated_load =
+                    std::time::Duration::from_millis(8);
+            }
+            chain.process(block);
+            if i == 40 {
+                assert_eq!(chain.denoiser_running(), Some(NR_DEEP_FILTER));
+            }
+        }
+        assert_eq!(chain.denoiser_running(), Some(NR_RNNOISE));
+        let lag = best_lag(&input[60_000..], &out[60_000..], 0, 2 * DEEP_LATENCY);
+        assert!(lag.abs_diff(DEEP_LATENCY) <= 2, "lag {lag}");
+    }
+
+    #[test]
+    fn changing_the_model_changes_the_delay_without_a_click() {
+        // Stages off, then the whole chain off: the delay follows the choice either way.
+        for enabled in [1, 0] {
+            let with = |nr_model| VoiceDspParams {
+                nr_model,
+                enabled,
+                ..bare()
+            };
+            let mut chain = chain_with(FS, 1, with(NR_RNNOISE));
+            let input = sine(300.0, 0.3, 48_000);
+            let mut out = input.clone();
+            for (i, block) in out.chunks_mut(441).enumerate() {
+                match i {
+                    30 => chain.update_params(with(NR_DEEP_FILTER)),
+                    70 => chain.update_params(with(NR_RNNOISE)),
+                    _ => {}
+                }
+                chain.process(block);
+                if i == 60 {
+                    let at = 441 * i;
+                    for (o, x) in block.iter().zip(&input[at - DEEP_LATENCY..]) {
+                        assert!((o - x).abs() < 1e-5);
+                    }
+                }
+            }
+            assert_eq!(chain.latency_frames(), LATENCY);
+            for (o, x) in out[44_100..].iter().zip(&input[44_100 - LATENCY..]) {
+                assert!((o - x).abs() < 1e-5);
+            }
+            // The sine itself moves by at most 0.012 per sample.
+            let step = largest_step(&out[LATENCY + 960..]);
+            assert!(step < 0.014, "click of {step}");
+        }
+    }
+
+    #[test]
+    fn compressor_knee_is_continuous_and_reaches_the_ratio() {
+        let gain = |over| soft_knee_db(over, 4.0, 10.0);
+        assert_eq!(gain(-5.0), 0.0);
+        assert!((gain(5.0) - 5.0 * (0.25 - 1.0)).abs() < 1e-6);
+        assert!((gain(20.0) + 15.0).abs() < 1e-6);
+        // Output level always rises with the input, by 1 dB per dB at most and 1/ratio at least.
+        for i in -100..200 {
+            let (a, b) = (i as f32 * 0.1, (i + 1) as f32 * 0.1);
+            let slope = (b + gain(b) - a - gain(a)) / 0.1;
+            assert!((0.249..=1.001).contains(&slope), "slope {slope} at {a} dB");
+        }
     }
 
     #[test]
@@ -992,8 +1209,7 @@ mod tests {
             } else {
                 VoiceDspParams { enabled: 0, ..on }
             };
-            let mut chain = VoiceDspChain::new(FS, 1);
-            chain.update_params(on);
+            let mut chain = chain_with(FS, 1, on);
             let mut speech = voice_like(24_000);
             for block in speech.chunks_mut(480) {
                 chain.process(block);
@@ -1028,19 +1244,22 @@ mod tests {
 
     #[test]
     fn envelopes_never_go_subnormal_on_digital_silence() {
-        let mut chain = VoiceDspChain::new(44_100.0, 1); // fallback NR path, no RNNoise
-        chain.update_params(VoiceDspParams {
-            hpf_enabled: 1,
-            nr_enabled: 1,
-            gate_enabled: 1,
-            veq_enabled: 1,
-            veq_low_db: 3.0,
-            veq_mid_db: 3.0,
-            veq_high_db: 3.0,
-            deesser_enabled: 1,
-            comp_enabled: 1,
-            ..bare()
-        });
+        let mut chain = chain_with(
+            44_100.0,
+            1,
+            VoiceDspParams {
+                hpf_enabled: 1,
+                nr_enabled: 1,
+                gate_enabled: 1,
+                veq_enabled: 1,
+                veq_low_db: 3.0,
+                veq_mid_db: 3.0,
+                veq_high_db: 3.0,
+                deesser_enabled: 1,
+                comp_enabled: 1,
+                ..bare()
+            },
+        ); // fallback NR path, no RNNoise
         let mut buf = sine(1_000.0, 0.5, 4_410);
         chain.process(&mut buf);
         let mut zeros = vec![0.0f32; 441];
@@ -1054,8 +1273,7 @@ mod tests {
 
     #[test]
     fn limiter_passes_a_sine_below_the_ceiling_unchanged() {
-        let mut chain = VoiceDspChain::new(FS, 1);
-        chain.update_params(bare());
+        let mut chain = chain_with(FS, 1, bare());
         let input = sine(1_000.0, 0.8, 9_600);
         let mut buf = input.clone();
         chain.process(&mut buf);
@@ -1065,11 +1283,14 @@ mod tests {
 
     #[test]
     fn limiter_holds_the_ceiling_with_far_less_distortion_than_tanh() {
-        let mut chain = VoiceDspChain::new(FS, 1);
-        chain.update_params(VoiceDspParams {
-            gain_db: 12.0, // 0.5 → 2.0: 7 dB over the ceiling
-            ..bare()
-        });
+        let mut chain = chain_with(
+            FS,
+            1,
+            VoiceDspParams {
+                gain_db: 12.0, // 0.5 → 2.0: 7 dB over the ceiling
+                ..bare()
+            },
+        );
         let mut buf = sine(1_000.0, 0.5, 19_200);
         for block in buf.chunks_mut(480) {
             chain.process(block);
@@ -1092,12 +1313,15 @@ mod tests {
 
     #[test]
     fn limiter_prevents_clipping_under_heavy_boost() {
-        let mut chain = VoiceDspChain::new(FS, 1);
-        chain.update_params(VoiceDspParams {
-            gain_db: 18.0,
-            limiter_boost_db: 12.0,
-            ..bare()
-        });
+        let mut chain = chain_with(
+            FS,
+            1,
+            VoiceDspParams {
+                gain_db: 18.0,
+                limiter_boost_db: 12.0,
+                ..bare()
+            },
+        );
         let mut buf = sine(440.0, 0.8, 4_800);
         chain.process(&mut buf);
         let peak = buf.iter().fold(0.0f32, |m, s| m.max(s.abs()));
@@ -1106,12 +1330,15 @@ mod tests {
 
     #[test]
     fn deesser_cuts_sibilance_without_touching_low_frequencies() {
-        let mut chain = VoiceDspChain::new(FS, 1);
-        chain.update_params(VoiceDspParams {
-            deesser_enabled: 1,
-            deesser_thresh_db: -30.0,
-            ..bare()
-        });
+        let mut chain = chain_with(
+            FS,
+            1,
+            VoiceDspParams {
+                deesser_enabled: 1,
+                deesser_thresh_db: -30.0,
+                ..bare()
+            },
+        );
         let low = sine(200.0, 0.3, 19_200);
         let ess = sine(8_000.0, 0.3, 19_200);
         // Sibilant burst from 100 ms to 400 ms.
@@ -1146,12 +1373,15 @@ mod tests {
 
     #[test]
     fn highpass_attenuates_rumble_and_preserves_voice() {
-        let mut chain = VoiceDspChain::new(FS, 1);
-        chain.update_params(VoiceDspParams {
-            hpf_enabled: 1,
-            hpf_freq_hz: 150.0,
-            ..bare()
-        });
+        let mut chain = chain_with(
+            FS,
+            1,
+            VoiceDspParams {
+                hpf_enabled: 1,
+                hpf_freq_hz: 150.0,
+                ..bare()
+            },
+        );
         let mut low = sine(30.0, 0.5, 9_600);
         let low_in = rms(&low[4_800..]);
         chain.process(&mut low);
@@ -1166,13 +1396,16 @@ mod tests {
 
     #[test]
     fn noise_gate_attenuates_quiet_floor_and_passes_voice() {
-        let mut chain = VoiceDspChain::new(FS, 1);
-        chain.update_params(VoiceDspParams {
-            gate_enabled: 1,
-            gate_thresh_db: -30.0,
-            gate_ratio: 6.0,
-            ..bare()
-        });
+        let mut chain = chain_with(
+            FS,
+            1,
+            VoiceDspParams {
+                gate_enabled: 1,
+                gate_thresh_db: -30.0,
+                gate_ratio: 6.0,
+                ..bare()
+            },
+        );
         let mut quiet = sine(500.0, 0.003, 24_000);
         chain.process(&mut quiet);
         assert!(rms(&quiet[18_000..]) < 0.0008);
@@ -1185,12 +1418,15 @@ mod tests {
 
     #[test]
     fn rnnoise_suppresses_broadband_static_noise_at_48khz() {
-        let mut chain = VoiceDspChain::new(FS, 1);
-        chain.update_params(VoiceDspParams {
-            nr_enabled: 1,
-            nr_strength_db: 24.0,
-            ..bare()
-        });
+        let mut chain = chain_with(
+            FS,
+            1,
+            VoiceDspParams {
+                nr_enabled: 1,
+                nr_strength_db: 24.0,
+                ..bare()
+            },
+        );
         let mut buf = noise(14_400, 0.04, 0x1234_5678);
         let in_rms = rms(&buf[9_600..]);
         chain.process(&mut buf);
@@ -1234,18 +1470,21 @@ mod tests {
     #[test]
     fn non_finite_input_is_silenced_and_never_poisons_state() {
         for (fs, nr) in [(FS, 12.0), (44_100.0, 12.0)] {
-            let mut chain = VoiceDspChain::new(fs, 1);
-            chain.update_params(VoiceDspParams {
-                hpf_enabled: 1,
-                nr_enabled: 1,
-                nr_strength_db: nr,
-                gate_enabled: 1,
-                veq_enabled: 1,
-                veq_mid_db: 3.0,
-                deesser_enabled: 1,
-                comp_enabled: 1,
-                ..bare()
-            });
+            let mut chain = chain_with(
+                fs,
+                1,
+                VoiceDspParams {
+                    hpf_enabled: 1,
+                    nr_enabled: 1,
+                    nr_strength_db: nr,
+                    gate_enabled: 1,
+                    veq_enabled: 1,
+                    veq_mid_db: 3.0,
+                    deesser_enabled: 1,
+                    comp_enabled: 1,
+                    ..bare()
+                },
+            );
             let mut speech = voice_like(24_000);
             for block in speech.chunks_mut(480) {
                 chain.process(block);

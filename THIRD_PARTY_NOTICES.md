@@ -28,6 +28,19 @@ signature Authenticode) depuis sa source officielle.
 Copié à côté de l'exécutable par `crates/opengear-app/build.rs` depuis la crate
 `webview2-com-sys`. Redistribué selon les conditions du SDK Microsoft Edge WebView2.
 
+## DeepFilterNet3 (poids du réseau) — MIT ou Apache-2.0
+
+- Fichier : `tools/opengear-audio-apo/models/dfn3.bin`, incorporé dans `opengear_audio_apo.dll`
+- Projet : DeepFilterNet (Hendrik Schröter), <https://github.com/Rikorose/DeepFilterNet>
+- Origine : `models/DeepFilterNet3_onnx.tar.gz` (SHA-256 vérifié), converti en flottants 16 bits par
+  `tools/opengear-audio-apo/models/convert_dfn3.py`. Le code qui l'exécute est écrit pour OpenGear.
+
+## nnnoiseless / RNNoise — BSD-3-Clause
+
+- Fichiers : `tools/opengear-audio-apo/vendor/nnnoiseless/`, incorporé dans `opengear_audio_apo.dll`
+- Projet : nnnoiseless 0.5.2 (Joe Neeman), d'après RNNoise (Xiph.Org, Jean-Marc Valin) — texte complet
+  dans `tools/opengear-audio-apo/vendor/nnnoiseless/COPYING`
+
 ## Visuels matériels (`crates/opengear-app/assets/*.webp`)
 
 Rendus 3D studio originaux et sans marque produits pour OpenGear, distribués sous la même

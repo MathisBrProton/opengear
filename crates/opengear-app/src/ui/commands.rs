@@ -22,9 +22,14 @@ use opengear_core::{
     RgbLayer, SocdPair, scan_hid_devices,
 };
 use opengear_input::movement_keys_effective;
-use opengear_platform::mic_monitor::{MicMeter, NoiseSample};
+use opengear_platform::mic_monitor::{self, MicMeter};
 use opengear_platform::pawnio::install_official_pawnio;
+use opengear_platform::voice_analysis::{
+    NoiseProfile, TARGET_LUFS, Verification, VoiceMeasure, calibrated_params,
+};
+use opengear_platform::voice_apo;
 use opengear_platform::{is_elevated, relaunch_as_admin};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -187,49 +192,39 @@ pub(crate) fn check_import_size(raw: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// Seconds of each recording handed back to the UI for the before/after playback.
+const CALIBRATION_CLIP_S: f32 = 6.0;
+
 /// One guided-calibration phase, run on a worker thread. Returns the reply and whether new
 /// settings were applied (the backend then reloads the voice device).
-fn run_voice_calibration_phase(phase: &str, noise: NoiseSample) -> (Result<Value, String>, bool) {
-    use opengear_platform::{mic_monitor, voice_apo};
+fn run_voice_calibration_phase(phase: &str, noise: &Value) -> anyhow::Result<(Value, bool)> {
     match phase {
+        // Room noise and keyboard, on the raw microphone: bypass the DSP (live only, never
+        // persisted).
         "noise" => {
-            // Measure the raw microphone: bypass the DSP (live only, never persisted).
             voice_apo::begin_calibration_bypass();
-            match mic_monitor::measure_noise_step(4000) {
-                Ok(sample) => (
-                    Ok(json!({
-                        "noise_peak_db": sample.noise_peak_db,
-                        "noise_rms_db": sample.noise_rms_db,
-                    })),
-                    false,
-                ),
-                Err(e) => {
-                    voice_apo::cancel_calibration_bypass();
-                    (Err(e.to_string()), false)
-                }
-            }
+            let noise = NoiseProfile::measure(&mic_monitor::record(4_000)?)?;
+            Ok((json!({ "noise": noise }), false))
         }
         "voice" => {
-            let summary = match mic_monitor::measure_voice_step(noise, 5000) {
-                Ok(s) => s,
-                Err(e) => {
-                    // Failed: the user's previous settings (and on/off state) go live again.
-                    voice_apo::cancel_calibration_bypass();
-                    return (Err(e.to_string()), false);
-                }
-            };
-            let mut params = summary.params;
-            if let Err(e) = voice_apo::finish_calibration(&mut params) {
-                return (Err(e.to_string()), false);
-            }
+            let noise = NoiseProfile::deserialize(noise).map_err(|_| {
+                anyhow::anyhow!("Mesure du bruit manquante : relance la calibration.")
+            })?;
+            let rec = mic_monitor::record(10_000)?;
+            let voice = VoiceMeasure::measure(&rec, &noise)?;
+            let mut params = calibrated_params(&noise, &voice);
+            voice_apo::finish_calibration(&mut params)?;
             let reply = json!({
+                "clip": rec.clip(CALIBRATION_CLIP_S),
                 "summary": {
-                    "noise_peak_db": summary.noise_peak_db,
-                    "voice_rms_db": summary.voice_rms_db,
+                    "issues": voice.issues(),
+                    "noise_peak_db": noise.peak_db,
+                    "loudness_lufs": voice.loudness_lufs,
+                    "snr_db": voice.snr_db,
+                    "background_db": voice.background_db,
                     "gain_db": params.gain_db,
                     "gate_thresh_db": params.gate_thresh_db,
                     "nr_strength_db": params.nr_strength_db,
-                    "hpf_freq_hz": params.hpf_freq_hz,
                     "deesser_thresh_db": params.deesser_thresh_db,
                     "comp_thresh_db": params.comp_thresh_db,
                     "comp_ratio": params.comp_ratio,
@@ -238,29 +233,44 @@ fn run_voice_calibration_phase(phase: &str, noise: NoiseSample) -> (Result<Value
                     "veq_high_db": params.veq_high_db,
                 },
             });
-            (Ok(reply), true)
+            Ok((reply, true))
         }
-        other => (
-            Err(format!("Phase de calibration inconnue : {other}")),
-            false,
-        ),
+        // The same sentences again, as other applications now hear them.
+        "verify" => {
+            let (rec, processed) = voice_apo::watching_apo(|| mic_monitor::record(6_400));
+            let rec = rec?;
+            let check = Verification::measure(&rec)?;
+            let reply = json!({
+                "clip": rec.clip(CALIBRATION_CLIP_S),
+                "processed": processed,
+                "loudness_lufs": check.loudness_lufs,
+                "background_db": check.background_db,
+                "target_lufs": TARGET_LUFS,
+            });
+            Ok((reply, false))
+        }
+        other => anyhow::bail!("Phase de calibration inconnue : {other}"),
     }
 }
 
 impl BackendEngine {
-    /// Run a "noise"/"voice" calibration phase (4-5 s of capture) off the backend thread, which
+    /// Run a recording phase of the calibration (4 to 10 s) off the backend thread, which
     /// also drives fan curves and live lighting.
     pub(crate) fn spawn_voice_calibration(&self, id: u64, p: &Value, tx: mpsc::Sender<BackendMsg>) {
         let phase = p["phase"].as_str().unwrap_or("").to_string();
-        let noise = NoiseSample {
-            noise_peak_db: p["noise_peak_db"].as_f64().unwrap_or(-45.0) as f32,
-            noise_rms_db: p["noise_rms_db"].as_f64().unwrap_or(-60.0) as f32,
-        };
+        let noise = p["noise"].clone();
         let worker_tx = tx.clone();
         let spawned = std::thread::Builder::new()
             .name("opengear-voice-calibration".into())
             .spawn(move || {
-                let (result, applied) = run_voice_calibration_phase(&phase, noise);
+                let (result, applied) = match run_voice_calibration_phase(&phase, &noise) {
+                    Ok((reply, applied)) => (Ok(reply), applied),
+                    Err(e) => {
+                        // The user's previous settings (and on/off state) go live again.
+                        voice_apo::cancel_calibration_bypass();
+                        (Err(e.to_string()), false)
+                    }
+                };
                 let _ = worker_tx.send(BackendMsg::VoiceCalibrationDone {
                     id,
                     result,
@@ -2032,11 +2042,11 @@ impl BackendEngine {
                 }
                 Ok(json!({}))
             }
-            // "noise" and "voice" measure for seconds: they run on a worker thread
+            // The recording phases last for seconds: they run on a worker thread
             // (`spawn_voice_calibration`), never here on the backend thread.
             "voice_calibrate_step" => match p["phase"].as_str().unwrap_or("") {
                 "cancel" => {
-                    opengear_platform::voice_apo::cancel_calibration_bypass();
+                    voice_apo::cancel_calibration_bypass();
                     Ok(self.full_state_json())
                 }
                 other => Err(format!("Phase de calibration inconnue : {other}")),

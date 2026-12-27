@@ -10,48 +10,6 @@ pub struct AudioSpectrum {
     pub bands: [f32; 8],
 }
 
-/// In-place iterative Cooley-Tukey radix-2 FFT over `FFT_LEN` complex samples.
-fn fft_radix2_in_place(re: &mut [f32; FFT_LEN], im: &mut [f32; FFT_LEN]) {
-    let mut j = 0usize;
-    for i in 1..FFT_LEN {
-        let mut bit = FFT_LEN >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-
-    let mut len = 2usize;
-    while len <= FFT_LEN {
-        let half = len / 2;
-        let angle_step = -TAU / (len as f32);
-        let (w_sin_step, w_cos_step) = angle_step.sin_cos();
-        for start in (0..FFT_LEN).step_by(len) {
-            let mut wr = 1.0f32;
-            let mut wi = 0.0f32;
-            for k in 0..half {
-                let even = start + k;
-                let odd = even + half;
-                let tr = wr * re[odd] - wi * im[odd];
-                let ti = wr * im[odd] + wi * re[odd];
-                re[odd] = re[even] - tr;
-                im[odd] = im[even] - ti;
-                re[even] += tr;
-                im[even] += ti;
-                let next_wr = wr * w_cos_step - wi * w_sin_step;
-                wi = wr * w_sin_step + wi * w_cos_step;
-                wr = next_wr;
-            }
-        }
-        len <<= 1;
-    }
-}
-
 /// Computes 8 normalized frequency band energies (`20 Hz..16 kHz`) from mono PCM samples.
 pub fn compute_fft_bands(samples: &[f32], sample_rate: u32) -> [f32; 8] {
     if samples.is_empty() || sample_rate == 0 {
@@ -74,7 +32,7 @@ pub fn compute_fft_bands(samples: &[f32], sample_rate: u32) -> [f32; 8] {
         re[offset + idx] = (s - mean) * w;
     }
 
-    fft_radix2_in_place(&mut re, &mut im);
+    opengear_core::fft::fft_in_place(&mut re, &mut im);
 
     const EDGES_HZ: [f32; 9] = [
         20.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,

@@ -11,10 +11,16 @@ crate-type = ["cdylib"]
 [dependencies]
 # Patched copy: allocation-free on the audio thread (see vendor/nnnoiseless/Cargo.toml).
 nnnoiseless = { path = "vendor/nnnoiseless" }
+# Already used by nnnoiseless.
+realfft = "3.5"
 
 [dev-dependencies]
 # Unpatched upstream, only to prove the vendored patch produces the same output.
 nnnoiseless-upstream = { package = "nnnoiseless", version = "=0.5.2", default-features = false }
+
+# The denoisers are over ten times slower unoptimised.
+[profile.test]
+opt-level = 2
 
 [profile.release]
 opt-level = 3

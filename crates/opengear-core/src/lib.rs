@@ -4,6 +4,7 @@ pub mod cooling;
 pub mod device;
 pub mod driver;
 pub mod fans;
+pub mod fft;
 pub mod keyboard;
 pub mod lighting;
 pub mod onboard;

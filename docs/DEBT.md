@@ -64,10 +64,28 @@ Pour les règles d'architecture et de sécurité obligatoires, voir [AGENTS.md](
     détachement restaure valeurs, propriétaire et DACL d'origine. Non vérifié : chargement réel de la
     DLL en SFX/MFX, restauration du propriétaire `TrustedInstaller` (test `#[ignore]`, admin). Un
     micro laissé par une ancienne version d'OpenGear n'a plus ses droits d'origine à restaurer ;
-  - la chaîne DSP vit dans la DLL (`tools/opengear-audio-apo/src/dsp.rs`) : latence constante de
-    20 ms déclarée par `GetLatency` (48 kHz, y compris DSP coupé, pour ne jamais faire sauter le
-    son), remise à zéro et fondu de 10 ms aux bascules, FTZ/DAZ, vrai limiteur à -1 dBFS, de-esser
-    à bandes séparées. Non vérifié : prise en compte réelle de la latence par Windows, rendu sonore ;
+  - la chaîne DSP vit dans la DLL (`tools/opengear-audio-apo/src/dsp.rs`) : latence constante
+    déclarée par `GetLatency` (à 48 kHz : 41,5 ms avec DeepFilterNet3, 21,5 ms avec RNNoise ; jusqu'à
+    3,5 ms de plus aux autres fréquences ; la même DSP coupé, pour ne jamais faire sauter le son),
+    remise à zéro et fondu de 10 ms aux bascules (changer de modèle coupe le son environ 60 ms, et
+    Windows ne relit la latence qu'au flux suivant), FTZ/DAZ, limiteur à anticipation (1,5 ms) à -1 dBFS, compresseur à genou doux, de-esser à bandes
+    séparées. Non vérifié : prise en compte réelle de la latence par Windows, rendu sonore ;
+  - débruitage (`denoise.rs`, `resample.rs`) : de 16 à 192 kHz (multiples de 100 Hz, 2 canaux au
+    plus), le bruit ne baisse jamais de plus que « Réduction maximale » ; un modèle est coupé 10 s ou
+    plus s'il dépasse plusieurs fois 3 ms par trame : RNNoise remplace DeepFilterNet3, un réducteur
+    classique remplace RNNoise. Non vérifié : ce repli dans un `audiodg.exe` réellement chargé ;
+  - DeepFilterNet3 (`dfn.rs`, choisi par défaut) est un moteur écrit pour OpenGear, comparé à ONNX
+    Runtime sur 24 mélanges (écart de -55 dB ou moins). Environ 0,2 ms par trame de 10 ms et par canal
+    (Ryzen 5 7600X), 9 Mo de mémoire. Il garde les voix qui parlent autour, et prend une note tenue
+    pour du bruit. Mesuré sur voix de synthèse seulement ;
+  - le RNNoise de 2018 prend parfois un souffle constant pour une voix (19 bruits blancs sur 60 à
+    -39 dBFS, mesure sur signaux synthétiques) : le bruit passe alors presque en entier ;
+  - `voice_apo.bin` est en version 2 (`nr_strength_db` devient une atténuation en dB, `nr_model` est ajouté).
+    La version 1 est relue et convertie. Une DLL plus ancienne que l'application ignore les réglages :
+    toujours installer les deux ensemble ;
+  - la calibration (`voice_analysis.rs`) est testée sur signaux synthétiques seulement : loudness
+    BS.1770, spectre moyen de parole de Byrne et al. (1994), verdicts. « Micro trop loin » est déduit
+    du niveau et du rapport signal/bruit, pas mesuré. À valider avec de vraies voix et de vrais micros ;
   - l'écoute micro est pilotée par événements avec compensation de dérive ; latence et rendu réels
     à mesurer avec un micro et un casque.
   - RNNoise est une copie corrigée de `nnnoiseless` 0.5.2 (`tools/opengear-audio-apo/vendor/`,

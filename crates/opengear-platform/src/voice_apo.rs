@@ -9,7 +9,9 @@
 //! (with automatic backup/restore of any previous APO CLSID).
 
 use crate::mic_monitor::MicMonitor;
-use crate::voice_dsp::{HEARTBEAT_WORD, PARAMS_WORDS, SEQ_WORD, VoiceDspParams};
+use crate::voice_dsp::{
+    HEARTBEAT_WORD, NR_DEEP_FILTER, NR_MAX_DB, NR_RNNOISE, PARAMS_WORDS, SEQ_WORD, VoiceDspParams,
+};
 use anyhow::{Context, Result, bail};
 use opengear_core::driver::{
     ChoiceOption, Connection, Device, DeviceInfo, DeviceKind, DeviceSpec, DeviceStatus, Driver,
@@ -30,6 +32,7 @@ const S_GAIN: &str = "voice.apo.gain_db";
 const S_HPF_ENABLE: &str = "voice.apo.hpf_enable";
 const S_HPF_FREQ: &str = "voice.apo.hpf_freq";
 const S_NR_ENABLE: &str = "voice.apo.nr_enable";
+const S_NR_MODEL: &str = "voice.apo.nr_model";
 const S_NR_STRENGTH: &str = "voice.apo.nr_strength";
 const S_GATE_ENABLE: &str = "voice.apo.gate_enable";
 const S_GATE_THRESH: &str = "voice.apo.gate_thresh";
@@ -43,6 +46,9 @@ const S_COMP_ENABLE: &str = "voice.apo.comp_enable";
 const S_COMP_THRESH: &str = "voice.apo.comp_thresh";
 const S_COMP_RATIO: &str = "voice.apo.comp_ratio";
 const S_LIMITER_BOOST: &str = "voice.apo.limiter_boost";
+/// Options of [`S_NR_MODEL`].
+const MODEL_DEEP_FILTER: &str = "deepfilternet3";
+const MODEL_RNNOISE: &str = "rnnoise";
 
 pub fn programdata_opengear_dir() -> PathBuf {
     let base = std::env::var("ProgramData")
@@ -1276,7 +1282,16 @@ pub fn finish_calibration(params: &mut VoiceDspParams) -> Result<()> {
     if !running {
         bail!("Calibration annulée");
     }
+    // A matter of taste and of delay, not something the calibration measures.
+    params.nr_model = load_persisted_params().nr_model;
     save_and_publish_params(params)
+}
+
+/// Run `f` and tell whether the APO processed audio meanwhile.
+pub fn watching_apo<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    let before = imp::read_apo_heartbeat();
+    let out = f();
+    (out, imp::read_apo_heartbeat() != before)
 }
 
 pub fn save_and_publish_params(params: &mut VoiceDspParams) -> Result<()> {
@@ -1333,7 +1348,7 @@ impl VoiceMicDevice {
                 model: "Traitement vocal micro (APO autonome)".to_string(),
                 kind: DeviceKind::Other,
                 connection: Connection::Internal,
-                firmware: Some("DSP v1 + RNNoise".to_string()),
+                firmware: Some("DSP v2".to_string()),
             },
             endpoints,
             target_mic,
@@ -1361,7 +1376,7 @@ impl Device for VoiceMicDevice {
             DeviceSpec::simple(
                 "Moteur DSP",
                 if dll_ok {
-                    "OpenGear Voice APO (RNNoise IA + VAD Gate, sans G HUB)"
+                    "OpenGear Voice APO (sans G HUB)"
                 } else {
                     "DLL APO non installée (lancer OpenGear-Setup.exe en admin)"
                 },
@@ -1415,7 +1430,7 @@ impl Device for VoiceMicDevice {
                 Section::Audio,
                 self.params.enabled != 0,
             )
-            .help("Active le traitement vocal temps réel (RNNoise IA, HPF, gate, EQ, de-esser, compresseur, limiteur) sans aucun pilote constructeur."),
+            .help("Active le traitement vocal temps réel (débruitage IA, HPF, gate, EQ, de-esser, compresseur, limiteur) sans aucun pilote constructeur."),
             Setting::choice(
                 S_PRESET,
                 "Préréglage vocal",
@@ -1455,15 +1470,30 @@ impl Device for VoiceMicDevice {
             .expert(),
             Setting::toggle(
                 S_NR_ENABLE,
-                "Réduction de bruit IA (RNNoise)",
+                "Réduction de bruit IA",
                 Section::Audio,
                 self.params.nr_enabled != 0,
             ),
+            Setting::choice(
+                S_NR_MODEL,
+                "Modèle de réduction de bruit",
+                Section::Audio,
+                vec![
+                    ChoiceOption::new(MODEL_DEEP_FILTER, "Qualité"),
+                    ChoiceOption::new(MODEL_RNNOISE, "Rapide"),
+                ],
+                if self.params.nr_model == NR_RNNOISE {
+                    MODEL_RNNOISE
+                } else {
+                    MODEL_DEEP_FILTER
+                },
+            )
+            .help("Qualité (DeepFilterNet3) enlève mieux le bruit. Rapide (RNNoise) retarde ta voix de 20 ms de moins."),
             Setting::slider(
                 S_NR_STRENGTH,
-                "Intensité RNNoise IA",
+                "Réduction maximale du bruit",
                 Section::Audio,
-                (0.0, 24.0, 0.5),
+                (0.0, f64::from(NR_MAX_DB), 1.0),
                 "dB",
                 f64::from(self.params.nr_strength_db),
             )
@@ -1620,6 +1650,13 @@ impl Device for VoiceMicDevice {
             }
             S_NR_ENABLE => {
                 self.params.nr_enabled = u32::from(value.as_bool().context("booléen attendu")?);
+            }
+            S_NR_MODEL => {
+                self.params.nr_model = match value.as_str().context("modèle attendu")? {
+                    MODEL_RNNOISE => NR_RNNOISE,
+                    MODEL_DEEP_FILTER => NR_DEEP_FILTER,
+                    other => bail!("Modèle inconnu : {other}"),
+                };
             }
             S_NR_STRENGTH => {
                 self.params.nr_strength_db = value.as_f64().context("nombre attendu")? as f32;

@@ -15,7 +15,11 @@
 #[path = "../../../crates/opengear-platform/src/voice_dsp.rs"]
 mod voice_dsp;
 
+mod denoise;
+mod dfn;
 mod dsp;
+mod limiter;
+mod resample;
 
 use dsp::VoiceDspChain;
 use std::ffi::c_void;
@@ -683,7 +687,7 @@ unsafe fn nd_release_impl(obj: *mut OpenGearApo) -> u32 {
             drop(Box::from_raw(obj));
         }
         // Only now is no code of this DLL running for the object (Drop body, then every field's
-        // destructor: Arc<ShmState>, boxed RNNoise states): the DLL may be unloaded.
+        // destructor: Arc<ShmState>, boxed denoiser states): the DLL may be unloaded.
         DLL_LOCK_COUNT.fetch_sub(1, Ordering::AcqRel);
         0
     } else {
@@ -739,9 +743,9 @@ unsafe extern "system" fn apo_reset(this: *mut c_void) -> HRESULT {
     }
     S_OK
 }
-/// Added delay in 100-ns units: 20 ms at 48 kHz with 1–2 channels (RNNoise frame buffering +
-/// overlap-add), 0 for formats RNNoise can't take. Constant for the locked format: the bypass and
-/// non-RNNoise paths go through the same delay, so toggling the DSP never changes it.
+/// Added delay in 100-ns units: at 48 kHz with 1–2 channels, 21.5 ms with RNNoise and 41.5 ms with
+/// DeepFilterNet3 (limiter included). The bypass goes through the same delay, so toggling the DSP
+/// never changes it; only choosing the other model does.
 unsafe extern "system" fn apo_get_latency(this: *mut c_void, p_time: *mut i64) -> HRESULT {
     if p_time.is_null() {
         return E_POINTER;
@@ -1380,10 +1384,8 @@ mod tests {
             unsafe { ((*apo_vtbl).GetLatency)(apo_ptr, &mut latency) },
             S_OK
         );
-        assert_eq!(
-            latency, 200_000,
-            "20 ms (RNNoise) in 100-ns units at 48 kHz"
-        );
+        // RNNoise or DeepFilterNet3 (whichever this machine's settings file asks for) + limiter.
+        assert!([215_000, 415_000].contains(&latency), "{latency}");
 
         let mut mt = MockMediaType {
             vtbl: &mock_mt_vtbl,
@@ -1465,7 +1467,7 @@ mod tests {
         assert_eq!(out_prop.u32ValidFrameCount, 480);
         assert_eq!(unsafe { ((*rt_vtbl).Release)(rt_ptr) }, 1);
 
-        // 4b. A new format (44.1 kHz) re-locks: no RNNoise, no added latency.
+        // 4b. A new format (44.1 kHz) re-locks: its own latency, conversion to 48 kHz included.
         unsafe {
             (*(mt_ptr as *mut MockMediaType)).fmt.fFramesPerSecond = 44_100.0;
         }
@@ -1488,7 +1490,10 @@ mod tests {
             assert_eq!(((*apo_vtbl).GetLatency)(apo_ptr, &mut latency), S_OK);
             assert_eq!(((*apo_vtbl).Release)(apo_ptr), 1);
         }
-        assert_eq!(latency, 0);
+        assert!(
+            (220_000..230_000).contains(&latency) || (420_000..430_000).contains(&latency),
+            "{latency}"
+        );
 
         // 6. Query IAudioSystemEffects2 -> GetEffectsList
         let mut fx2_ptr: *mut c_void = std::ptr::null_mut();
@@ -1616,6 +1621,10 @@ mod tests {
     }
 
     fn lock_for_process(obj: *mut OpenGearApo) -> HRESULT {
+        lock_for_process_at(obj, 48_000.0)
+    }
+
+    fn lock_for_process_at(obj: *mut OpenGearApo, rate: f32) -> HRESULT {
         let vtbl = IAudioMediaTypeVtbl {
             QueryInterface: std::ptr::null(),
             AddRef: mock_mt_addref,
@@ -1633,7 +1642,7 @@ mod tests {
                 dwSamplesPerFrame: 1,
                 dwBytesPerSampleContainer: 4,
                 dwValidBitsPerSample: 32,
-                fFramesPerSecond: 48_000.0,
+                fFramesPerSecond: rate,
                 dwChannelMask: 4,
             },
         };
@@ -1788,7 +1797,13 @@ mod tests {
     }
 
     #[test]
-    fn audio_thread_never_allocates_even_on_first_rnnoise_frames() {
+    fn audio_thread_never_allocates_even_on_first_model_frames() {
+        for rate in [48_000.0, 44_100.0, 96_000.0] {
+            audio_thread_never_allocates_at(rate);
+        }
+    }
+
+    fn audio_thread_never_allocates_at(rate: f32) {
         let _com = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = test_shm_name("alloc");
         let shm = create_test_shm(name);
@@ -1801,19 +1816,19 @@ mod tests {
         };
         publish_params(shm.1, on);
         let obj = OpenGearApo::with_shm(std::ptr::null_mut(), name, Duration::from_millis(10));
-        assert_eq!(lock_for_process(obj), S_OK);
+        assert_eq!(lock_for_process_at(obj, rate), S_OK);
 
-        // A thread that never ran RNNoise, like a fresh audiodg thread.
+        // A thread that never ran a model, like a fresh audiodg thread.
         let (obj_addr, view_addr) = (obj as usize, shm.1 as usize);
-        let (heap_ops, rnnoise_ran) = std::thread::spawn(move || {
+        let (heap_ops, models_ran) = std::thread::spawn(move || {
             let obj = obj_addr as *mut OpenGearApo;
             let view = view_addr as *const AtomicU32;
             let mut buf = [0.0f32; 480];
             let mut seed = 0x1234_5678u32;
-            let mut rnnoise_ran = false;
+            let mut models_ran = [false; 2];
             let before = alloc_count::this_thread();
             for i in 0..300 {
-                // NR off then on again: RNNoise restart + flush also run on this thread.
+                // NR off then on again, then the other model: restarts also run on this thread.
                 if i == 100 {
                     publish_params(
                         view,
@@ -1827,15 +1842,27 @@ mod tests {
                 if i == 150 {
                     publish_params(view, VoiceDspParams { seq: 6, ..on });
                 }
+                if i == 200 {
+                    publish_params(
+                        view,
+                        VoiceDspParams {
+                            seq: 8,
+                            nr_model: voice_dsp::NR_RNNOISE,
+                            ..on
+                        },
+                    );
+                }
                 fill_signal(&mut buf, &mut seed, i * 480);
                 process_samples(obj, &mut buf, BUFFER_VALID);
-                rnnoise_ran |= unsafe { (*obj).dsp.rnnoise_running() };
+                if let Some(model) = unsafe { (*obj).dsp.denoiser_running() } {
+                    models_ran[model as usize] = true;
+                }
             }
-            (alloc_count::this_thread() - before, rnnoise_ran)
+            (alloc_count::this_thread() - before, models_ran)
         })
         .join()
         .expect("audio thread");
-        assert!(rnnoise_ran, "RNNoise path not exercised");
+        assert_eq!(models_ran, [true; 2], "a model was not exercised");
         assert_eq!(heap_ops, 0, "heap operations on the audio thread");
 
         assert_eq!(unlock_for_process(obj), S_OK);

@@ -14,6 +14,7 @@
 #[cfg(windows)]
 mod imp {
     use super::{DriftController, push_adjusted};
+    use crate::voice_analysis::Recording;
     use crate::wasapi::{self, CaptureStream, Event};
     use anyhow::{Context, Result, bail};
     use std::sync::Arc;
@@ -276,184 +277,42 @@ mod imp {
         Ok(())
     }
 
-    /// Result of Step 1 of the guided calibration wizard (ambient noise + keyboard/mouse clicks).
-    #[derive(Debug, Clone, Copy)]
-    pub struct NoiseSample {
-        pub noise_peak_db: f32,
-        pub noise_rms_db: f32,
-    }
-
-    /// Result of Step 2 of the guided calibration wizard (voice level + spectral balance -> optimal params).
-    #[derive(Debug, Clone, Copy)]
-    pub struct CalibrationSummary {
-        pub noise_peak_db: f32,
-        pub voice_rms_db: f32,
-        pub params: crate::voice_dsp::VoiceDspParams,
-    }
-
-    /// Capture raw microphone audio for `duration_ms` and measure ambient noise floor + click peaks.
-    pub fn measure_noise_step(duration_ms: u64) -> Result<NoiseSample> {
+    /// Record `duration_ms` of the microphone for the guided calibration.
+    pub fn record(duration_ms: u64) -> Result<Recording> {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let res = run_noise_step(duration_ms);
+        let res = run_record(duration_ms);
         unsafe { CoUninitialize() };
         res
     }
 
-    /// Capture raw microphone audio for `duration_ms` during speech and compute optimal voice DSP params.
-    pub fn measure_voice_step(noise: NoiseSample, duration_ms: u64) -> Result<CalibrationSummary> {
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let res = run_voice_step(noise, duration_ms);
-        unsafe { CoUninitialize() };
-        res
-    }
-
-    /// Calibration capture in 32-bit float, started.
-    fn start_calibration_capture() -> Result<CaptureStream> {
+    fn run_record(duration_ms: u64) -> Result<Recording> {
+        /// Left out: the stream opening, and the switch of the DSP to bypass or back.
+        const WARM_UP: Duration = Duration::from_millis(400);
         let cap = open_mic(CALIBRATION_BUFFER_HNS, false)?;
         if !cap.float32 {
             bail!("Format micro 32-bit float requis pour la calibration");
         }
         unsafe { cap.client.Start()? };
-        Ok(cap)
-    }
-
-    /// Peak and RMS of the first channel of a packet.
-    fn first_channel_levels(data: &[u8], channels: usize, frames: u32) -> (f32, f32) {
-        let mut sum_sq = 0.0f32;
-        let mut peak = 0.0f32;
-        for s in wasapi::f32_samples(data).step_by(channels) {
-            sum_sq += s * s;
-            peak = peak.max(s.abs());
-        }
-        (peak, (sum_sq / frames as f32).sqrt())
-    }
-
-    fn run_noise_step(duration_ms: u64) -> Result<NoiseSample> {
-        let cap = start_calibration_capture()?;
-        let ch = cap.channels;
         let start = std::time::Instant::now();
-        let dur = Duration::from_millis(duration_ms.clamp(500, 10_000));
-        let warmup = Duration::from_millis(350);
-        let mut peaks: Vec<f32> = Vec::with_capacity(400);
-        let mut rms_vals: Vec<f32> = Vec::with_capacity(400);
-        while start.elapsed() < dur {
-            let past_warmup = start.elapsed() >= warmup;
-            cap.drain(|data, frames| {
-                if let Some(data) = data
-                    && past_warmup
-                    && frames > 0
-                {
-                    let (peak, rms) = first_channel_levels(data, ch, frames);
-                    peaks.push(peak);
-                    rms_vals.push(rms);
-                }
+        let end = Duration::from_millis(duration_ms.clamp(1_000, 12_000));
+        let mut samples = Vec::with_capacity(cap.sample_rate as usize * 12);
+        while start.elapsed() < end {
+            let keep = start.elapsed() >= WARM_UP;
+            cap.drain(|data, frames| match data {
+                _ if !keep => {}
+                Some(d) => samples.extend(wasapi::f32_samples(d).step_by(cap.channels)),
+                None => samples.resize(samples.len() + frames as usize, 0.0),
             });
             thread::sleep(Duration::from_millis(5));
         }
         let _ = unsafe { cap.client.Stop() };
-        let to_db = |v: f32| 20.0 * v.max(1e-6).log10();
-        peaks.sort_by(|a, b| a.total_cmp(b));
-        rms_vals.sort_by(|a, b| a.total_cmp(b));
-        let p90 = peaks.get((peaks.len() * 9) / 10).copied().unwrap_or(0.005);
-        let r50 = rms_vals.get(rms_vals.len() / 2).copied().unwrap_or(0.002);
-        Ok(NoiseSample {
-            noise_peak_db: to_db(p90),
-            noise_rms_db: to_db(r50),
-        })
-    }
-
-    fn run_voice_step(noise: NoiseSample, duration_ms: u64) -> Result<CalibrationSummary> {
-        let noise_peak_db = noise.noise_peak_db;
-        let cap = start_calibration_capture()?;
-        let ch = cap.channels;
-        let sr = (cap.sample_rate as f32).max(8_000.0);
-        let start = std::time::Instant::now();
-        let dur = Duration::from_millis(duration_ms.clamp(500, 10_000));
-        let warmup = Duration::from_millis(400);
-        let mut all_rms: Vec<f32> = Vec::with_capacity(512);
-        let mut all_peaks: Vec<f32> = Vec::with_capacity(512);
-        let mut low_e = 0.0f64;
-        let mut mid_e = 0.0f64;
-        let mut high_e = 0.0f64;
-        let mut sib_e = 0.0f64;
-        let mut lp1 = 0.0f32;
-        let mut lp2 = 0.0f32;
-        let mut lp3 = 0.0f32;
-        let a_low = 1.0 - (-2.0 * std::f32::consts::PI * 300.0 / sr).exp();
-        let a_high = 1.0 - (-2.0 * std::f32::consts::PI * 3000.0 / sr).exp();
-        let a_sib = 1.0 - (-2.0 * std::f32::consts::PI * 5500.0 / sr).exp();
-        let active_thresh = super::speech_threshold(noise.noise_rms_db);
-        let mut active_frames = 0usize;
-
-        while start.elapsed() < dur {
-            let past_warmup = start.elapsed() >= warmup;
-            cap.drain(|data, frames| {
-                let Some(data) = data.filter(|_| past_warmup && frames > 0) else {
-                    return;
-                };
-                let (peak, rms) = first_channel_levels(data, ch, frames);
-                if rms < active_thresh {
-                    return;
-                }
-                active_frames += 1;
-                all_rms.push(rms);
-                all_peaks.push(peak);
-                for s in wasapi::f32_samples(data).step_by(ch) {
-                    lp1 += a_low * (s - lp1);
-                    lp2 += a_high * (s - lp2);
-                    lp3 += a_sib * (s - lp3);
-                    let low = lp1;
-                    let mid = lp2 - lp1;
-                    let high = s - lp2;
-                    let sib = s - lp3;
-                    low_e += f64::from(low * low);
-                    mid_e += f64::from(mid * mid);
-                    high_e += f64::from(high * high);
-                    sib_e += f64::from(sib * sib);
-                }
-            });
-            thread::sleep(Duration::from_millis(5));
+        // An unplugged microphone stops sending packets without an error.
+        if samples.len() as f64 / f64::from(cap.sample_rate) < (end - WARM_UP).as_secs_f64() * 0.8 {
+            bail!("Le micro a cessé d'envoyer du son : vérifie qu'il est branché.");
         }
-        let _ = unsafe { cap.client.Stop() };
-
-        if active_frames < 8 {
-            bail!(
-                "Aucune voix détectée pendant l'étape 2 — vérifie que ton micro n'est pas coupé (muet) et parle à volume normal."
-            );
-        }
-
-        let to_db = |v: f32| 20.0 * v.max(1e-6).log10();
-        all_rms.sort_by(|a, b| a.total_cmp(b));
-        all_peaks.sort_by(|a, b| a.total_cmp(b));
-        let speech_rms = all_rms
-            .get((all_rms.len() * 6) / 10)
-            .copied()
-            .unwrap_or(0.08);
-        let speech_peak = all_peaks
-            .get((all_peaks.len() * 9) / 10)
-            .copied()
-            .unwrap_or(speech_rms * 3.0);
-        let voice_rms_db = to_db(speech_rms);
-        let voice_peak_db = to_db(speech_peak);
-        if voice_rms_db < -56.0 {
-            bail!(
-                "Signal vocal trop faible ({voice_rms_db:.0} dBFS) — rapproche-toi du micro ou augmente le volume Windows du micro."
-            );
-        }
-
-        let total_e = (low_e + mid_e + high_e).max(1e-9);
-        let params = super::calibrated_params(&super::VoiceMeasure {
-            noise_peak_db,
-            voice_rms_db,
-            voice_peak_db,
-            low_ratio: (low_e / total_e) as f32,
-            high_ratio: (high_e / total_e) as f32,
-            sib_ratio: (sib_e / total_e) as f32,
-        });
-        Ok(CalibrationSummary {
-            noise_peak_db,
-            voice_rms_db,
-            params,
+        Ok(Recording {
+            sample_rate: cap.sample_rate,
+            samples,
         })
     }
 }
@@ -468,36 +327,17 @@ mod imp {
             bail!("Niveau micro WASAPI disponible sous Windows uniquement")
         }
     }
-    #[derive(Debug, Clone, Copy)]
-    pub struct NoiseSample {
-        pub noise_peak_db: f32,
-        pub noise_rms_db: f32,
-    }
-    #[derive(Debug, Clone, Copy)]
-    pub struct CalibrationSummary {
-        pub noise_peak_db: f32,
-        pub voice_rms_db: f32,
-        pub params: crate::voice_dsp::VoiceDspParams,
-    }
     impl MicMonitor {
         pub fn start() -> Result<Self> {
             bail!("Test micro WASAPI disponible sous Windows uniquement")
         }
     }
-    pub fn measure_noise_step(_duration_ms: u64) -> Result<NoiseSample> {
-        bail!("Calibration micro WASAPI disponible sous Windows uniquement")
-    }
-    pub fn measure_voice_step(
-        _noise: NoiseSample,
-        _duration_ms: u64,
-    ) -> Result<CalibrationSummary> {
+    pub fn record(_duration_ms: u64) -> Result<crate::voice_analysis::Recording> {
         bail!("Calibration micro WASAPI disponible sous Windows uniquement")
     }
 }
 
-pub use imp::{
-    CalibrationSummary, MicMeter, MicMonitor, NoiseSample, measure_noise_step, measure_voice_step,
-};
+pub use imp::{MicMeter, MicMonitor, record};
 
 /// Level of the microphone over a short window, in dBFS.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -533,102 +373,6 @@ impl LevelAccumulator {
             rms_db: db(rms),
         }
     }
-}
-
-/// What the guided calibration measured on the raw (DSP-bypassed) microphone signal.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct VoiceMeasure {
-    pub noise_peak_db: f32,
-    pub voice_rms_db: f32,
-    pub voice_peak_db: f32,
-    /// Share of speech energy below 300 Hz.
-    pub low_ratio: f32,
-    /// Share of speech energy above 3 kHz.
-    pub high_ratio: f32,
-    /// Share of speech energy above 5.5 kHz (sibilance).
-    pub sib_ratio: f32,
-}
-
-/// RMS above which a packet counts as speech: 10 dB over the median background. The peaks of the
-/// noise step are keyboard clicks, often louder than a voice: they must not hide it.
-pub(crate) fn speech_threshold(noise_rms_db: f32) -> f32 {
-    10.0f32.powf((noise_rms_db + 10.0) / 20.0).max(0.0025)
-}
-
-/// Voice DSP settings for a measured microphone and room (pure, unit-tested).
-pub(crate) fn calibrated_params(m: &VoiceMeasure) -> crate::voice_dsp::VoiceDspParams {
-    // Speech RMS to -18 dBFS, in 0.5 dB steps.
-    let gain_db = (((-18.0 - m.voice_rms_db) * 2.0).round() * 0.5).clamp(-4.0, 16.0);
-    let post_noise_db = m.noise_peak_db + gain_db;
-    let post_voice_db = m.voice_rms_db + gain_db;
-    // Gate just above the noise/click peaks, but always at least 8 dB below speech.
-    let gate_thresh_db = ((post_noise_db + 3.0)
-        .min(post_voice_db - 8.0)
-        .clamp(-48.0, -24.0))
-    .round();
-    let nr_strength_db = if post_noise_db > -36.0 {
-        24.0
-    } else if post_noise_db > -46.0 {
-        20.0
-    } else {
-        16.0
-    };
-    let veq_low_db = if m.low_ratio < 0.20 {
-        2.5
-    } else if m.low_ratio > 0.55 {
-        -2.0
-    } else {
-        1.0
-    };
-    let veq_high_db = if m.high_ratio < 0.10 {
-        3.0
-    } else if m.high_ratio > 0.35 {
-        -1.0
-    } else {
-        1.5
-    };
-    let deesser_thresh_db = if m.sib_ratio > 0.12 {
-        -24.0
-    } else if m.sib_ratio > 0.05 {
-        -20.0
-    } else {
-        -16.0
-    };
-    // Crest factor (peak - RMS) -> compressor threshold and ratio.
-    let crest_db = (m.voice_peak_db - m.voice_rms_db).clamp(6.0, 22.0);
-    let comp_thresh_db = ((-18.0 - (crest_db - 11.0) * 0.4).clamp(-24.0, -14.0)).round();
-    let comp_ratio = if crest_db > 15.5 {
-        4.0
-    } else if crest_db > 11.5 {
-        3.0
-    } else {
-        2.5
-    };
-
-    crate::voice_dsp::VoiceDspParams {
-        enabled: 1,
-        gain_db,
-        hpf_enabled: 1,
-        hpf_freq_hz: if m.low_ratio > 0.50 { 120.0 } else { 100.0 },
-        nr_enabled: 1,
-        nr_strength_db,
-        gate_enabled: 1,
-        gate_thresh_db,
-        gate_ratio: 5.0,
-        veq_enabled: 1,
-        veq_low_db,
-        veq_mid_db: 1.0,
-        veq_high_db,
-        deesser_enabled: 1,
-        deesser_thresh_db,
-        comp_enabled: 1,
-        comp_thresh_db,
-        comp_ratio,
-        comp_makeup_db: 1.5,
-        limiter_boost_db: 1.5,
-        ..Default::default()
-    }
-    .sanitized()
 }
 
 /// Keeps the live monitor's playback queue (frames waiting in the FIFO + render buffer) at a
@@ -811,15 +555,6 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_clicks_do_not_hide_the_voice() {
-        // Quiet room (-55 dBFS) with loud clicks: a -26 dBFS voice is heard.
-        assert!(speech_threshold(-55.0) < 10.0f32.powf(-26.0 / 20.0));
-        // Loud fans (-38 dBFS) are not taken for a voice.
-        assert!(speech_threshold(-38.0) > 10.0f32.powf(-32.0 / 20.0));
-        assert_eq!(speech_threshold(-90.0), 0.0025);
-    }
-
-    #[test]
     fn level_of_a_half_scale_sine_then_silence() {
         let mut acc = LevelAccumulator::default();
         (0..4_800).for_each(|i| acc.push(0.5 * (i as f32 * std::f32::consts::TAU / 48.0).sin()));
@@ -827,42 +562,5 @@ mod tests {
         assert!((l.peak_db + 6.02).abs() < 0.05, "{l:?}");
         assert!((l.rms_db + 9.03).abs() < 0.05, "{l:?}");
         assert_eq!(acc.take().peak_db, -100.0);
-    }
-
-    fn measure(noise_peak_db: f32, voice_rms_db: f32) -> VoiceMeasure {
-        VoiceMeasure {
-            noise_peak_db,
-            voice_rms_db,
-            voice_peak_db: voice_rms_db + 12.0,
-            low_ratio: 0.3,
-            high_ratio: 0.2,
-            sib_ratio: 0.08,
-        }
-    }
-
-    #[test]
-    fn quiet_mic_is_boosted_and_gate_stays_below_speech() {
-        let p = calibrated_params(&measure(-60.0, -34.0));
-        assert_eq!(p.gain_db, 16.0);
-        // Speech after gain is -18 dBFS: the gate must sit at least 8 dB under it.
-        assert!(p.gate_thresh_db <= -26.0, "gate {}", p.gate_thresh_db);
-        assert_eq!(p.enabled, 1);
-    }
-
-    #[test]
-    fn noisy_room_gets_strongest_noise_reduction_and_bounded_gate() {
-        let p = calibrated_params(&measure(-30.0, -20.0));
-        assert_eq!(p.nr_strength_db, 24.0);
-        assert!((-48.0..=-24.0).contains(&p.gate_thresh_db));
-        assert!((-4.0..=16.0).contains(&p.gain_db));
-    }
-
-    #[test]
-    fn sibilant_voice_lowers_the_deesser_threshold() {
-        let mut m = measure(-55.0, -22.0);
-        m.sib_ratio = 0.2;
-        assert_eq!(calibrated_params(&m).deesser_thresh_db, -24.0);
-        m.sib_ratio = 0.01;
-        assert_eq!(calibrated_params(&m).deesser_thresh_db, -16.0);
     }
 }

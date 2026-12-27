@@ -1504,7 +1504,10 @@ impl BackendEngine {
             }
             BackendMsg::Rpc(req) => {
                 let long_calibration = req.cmd == "voice_calibrate_step"
-                    && matches!(req.payload["phase"].as_str(), Some("noise" | "voice"));
+                    && matches!(
+                        req.payload["phase"].as_str(),
+                        Some("noise" | "voice" | "verify")
+                    );
                 if req.cmd == "pawnio_install" || req.cmd == "run_selftest" {
                     self.spawn_async_job(req.id, &req.cmd, backend_tx.clone());
                 } else if req.cmd == "installed_games" {

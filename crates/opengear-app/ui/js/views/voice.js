@@ -1,9 +1,9 @@
-import { ICONS, LABEL_FMT, arr, cssVar, esc, num } from "../utils.js";
+import { ICONS, arr, cssVar, esc, num } from "../utils.js";
 import { S, applyState, deviceById, isExpert } from "../state.js";
 import { modalStack, trapFocus } from "../modals.js";
 import { humanError, rpc, toast } from "../ipc.js";
 import { t, translateDom } from "../i18n.js";
-import { emptyState, pageHeader, sliderRow, sw, switchRow } from "../components.js";
+import { emptyState, pageHeader, seg, sliderRow, sw, switchRow } from "../components.js";
 
 const VOICE_DEV_ID = "platform:voice-apo";
 
@@ -50,14 +50,15 @@ export function viewVoice() {
     const v = num(val(id, fallback));
     return sliderRow(label, { min, max, step, value: v, input: "label", change: "dev-set", data: { ...data(id), unit }, display: `${v} ${unit}` });
   };
-  // How sure the detector must be that it hears a voice. The noise itself is always removed in full.
-  const nr = num(val("nr_strength", 16));
-  const strictness = sliderRow("Sévérité", { min: 0.5, max: 24, step: 0.5, value: nr, input: "label", change: "dev-set", data: { ...data("nr_strength"), fmt: "strict" }, display: LABEL_FMT.strict(nr) });
   /** One processing stage: a switch, then its parameters, dimmed while it is off. */
   const stage = (label, enableId, help, params) => {
     const on = !!val(enableId, true);
     return `<div class="vs-stage">${switchRow(on, label, "dev-set", data(enableId), { help })}<div class="${on ? "" : "dim"}">${params}</div></div>`;
   };
+  const nrModel = setting("nr_model");
+  const nrModelRow = nrModel
+    ? seg(arr(nrModel.control && nrModel.control.options).map((o) => [o.id, o.label]), nrModel.value, "dev-set", data("nr_model")) + `<p class="muted small">${esc(nrModel.help || "")}</p>`
+    : "";
   const bands = [
     { id: "veq_low", key: "low", label: "Graves" },
     { id: "veq_mid", key: "mid", label: "Médiums" },
@@ -99,7 +100,7 @@ export function viewVoice() {
         <section class="card panel">
           <div class="panel-head"><h2 class="card-title">Nettoyer</h2></div>
           <div class="panel-scroll" data-scroll="voice-clean">
-            ${stage("Suppression du bruit", "nr_enable", "Clavier, clics, ventilateurs : seule ta voix passe.", strictness)}
+            ${stage("Suppression du bruit", "nr_enable", "Clavier, clics, ventilateurs. Moins tu réduis, plus ta voix reste naturelle.", nrModelRow + slider("Réduction maximale", "nr_strength", 30, 0, 40, 1, "dB"))}
             ${stage("Silence entre les phrases", "gate_enable", "Coupe ce qui est plus faible que ta voix.", slider("Seuil", "gate_thresh", -40, -60, 0, 1, "dB"))}
             ${stage("Souffles et chocs", "hpf_enable", "Retire les graves inutiles sous cette fréquence.", slider("Coupure", "hpf_freq", 100, 50, 250, 5, "Hz"))}
           </div>
@@ -228,13 +229,15 @@ export function openVoiceCalibrationModal() {
   back.className = "modal-backdrop";
   back.id = "voice-cal-modal";
   calModal = {
-    step: 0, // 0=intro, 1=noise, 2=voice, 3=done, -1=error
+    step: 0, // 0=intro, 1=noise, 2=voice, 3=verification, 4=done, -1=error
     el: back,
     timer: null,
     pct: 0,
     secsLeft: 3,
-    noise: null,
     summary: null,
+    before: null, // recordings played back by the before/after buttons
+    after: null,
+    check: null,
     err: "",
     cancelled: false,
     prevFocus: document.activeElement,
@@ -250,6 +253,7 @@ function closeCalModal(restoreIfMid = false) {
   if (!calModal) return;
   calModal.cancelled = true;
   if (calModal.timer) clearInterval(calModal.timer);
+  stopClip();
   document.removeEventListener("keydown", onCalKey, true);
   const idx = modalStack.indexOf(calModal.el);
   if (idx >= 0) modalStack.splice(idx, 1);
@@ -285,7 +289,8 @@ function onCalClick(e) {
   const act = btn.dataset.cal;
   if (act === "close") closeCalModal(true);
   else if (act === "start") runCalSequence();
-  else if (act === "retry") { calModal.step = 0; renderCalModal(); }
+  else if (act === "retry") { stopClip(); calModal.step = 0; renderCalModal(); }
+  else if (act === "before" || act === "after") toggleClip(act);
   else if (act === "finish-monitor") {
     closeCalModal(false);
     rpc("device_set", { device: VOICE_DEV_ID, setting: "voice.apo.mic_test", value: true })
@@ -311,58 +316,123 @@ function startCountdown(durationMs) {
   }, 60);
 }
 
+/** The engine's calibration messages are full sentences, already written for the user. */
+function calError(err) {
+  const msg = String((err && err.message) || "");
+  return msg.endsWith(".") ? msg : humanError(msg);
+}
+
+/** Record one phase; `null` once the dialog is closed. */
+async function calPhase(step, phase, seconds, payload = {}) {
+  calModal.step = step;
+  calModal.pct = 0;
+  calModal.secsLeft = seconds;
+  renderCalModal();
+  startCountdown(seconds * 1000);
+  const modal = calModal;
+  try {
+    const res = await rpc("voice_calibrate_step", { phase, ...payload }, (seconds + 12) * 1000);
+    return modal.cancelled ? null : res;
+  } finally {
+    clearInterval(modal.timer);
+  }
+}
+
 async function runCalSequence() {
   if (!calModal) return;
+  const modal = calModal;
+  Object.assign(modal, { summary: null, before: null, after: null, check: null });
   try {
-    // Phase 1: Bruit ambiant & clavier (4 s)
-    calModal.step = 1;
-    calModal.secsLeft = 4;
+    const noiseRes = await calPhase(1, "noise", 4);
+    if (!noiseRes) return;
+    const voiceRes = await calPhase(2, "voice", 10, { noise: noiseRes.noise });
+    if (!voiceRes) return;
+    modal.summary = voiceRes.summary;
+    modal.before = voiceRes.clip;
+    if (voiceRes.state) applyState(voiceRes.state);
+    // The settings are applied: a failed check is reported, it does not undo them.
+    const check = await calPhase(3, "verify", 6).catch((err) => ({ error: calError(err) }));
+    if (!check) return;
+    modal.check = check;
+    modal.after = check.clip;
+    modal.step = 4;
     renderCalModal();
-    startCountdown(4000);
-    const noiseRes = await rpc("voice_calibrate_step", { phase: "noise" });
-    if (!calModal || calModal.cancelled) return;
-    if (calModal.timer) clearInterval(calModal.timer);
-    calModal.noise = noiseRes;
-
-    // Phase 2: Analyse de la voix (5 s)
-    calModal.step = 2;
-    calModal.secsLeft = 5;
-    renderCalModal();
-    startCountdown(5000);
-    const voiceRes = await rpc("voice_calibrate_step", {
-      phase: "voice",
-      noise_peak_db: num(noiseRes && noiseRes.noise_peak_db, -45),
-      noise_rms_db: num(noiseRes && noiseRes.noise_rms_db, -60),
-    });
-    if (!calModal || calModal.cancelled) return;
-    if (calModal.timer) clearInterval(calModal.timer);
-    calModal.summary = voiceRes && voiceRes.summary;
-    if (voiceRes && voiceRes.state) applyState(voiceRes.state);
-    calModal.step = 3;
-    renderCalModal();
-    toast("Microphone calibré avec succès !", "ok");
   } catch (err) {
-    if (!calModal || calModal.cancelled) return;
-    if (calModal.timer) clearInterval(calModal.timer);
-    calModal.err = humanError(err && err.message);
-    calModal.step = -1;
+    if (modal.cancelled) return;
+    modal.err = calError(err);
+    modal.step = -1;
     renderCalModal();
   }
 }
 
+// Recordings stay in this dialog's memory: nothing is written to disk or sent anywhere.
+let clipPlayer = null;
+
+function stopClip() {
+  if (!clipPlayer) return;
+  const { ctx } = clipPlayer;
+  clipPlayer = null;
+  ctx.close();
+  markClipButtons();
+}
+
+function markClipButtons() {
+  if (!calModal) return;
+  calModal.el.querySelectorAll("[data-clip]").forEach((b) => b.setAttribute("aria-pressed", String(!!clipPlayer && clipPlayer.which === b.dataset.clip)));
+}
+
+function toggleClip(which) {
+  const again = clipPlayer && clipPlayer.which === which;
+  stopClip();
+  const clip = calModal && calModal[which];
+  if (again || !clip) return;
+  const raw = atob(clip.pcm16);
+  const view = new DataView(Uint8Array.from(raw, (c) => c.charCodeAt(0)).buffer);
+  const ctx = new AudioContext();
+  const buf = ctx.createBuffer(1, Math.max(1, raw.length >> 1), clip.sample_rate);
+  const samples = buf.getChannelData(0);
+  for (let i = 0; i < raw.length >> 1; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(ctx.destination);
+  src.onended = () => { if (clipPlayer && clipPlayer.ctx === ctx) stopClip(); };
+  src.start();
+  clipPlayer = { ctx, which };
+  markClipButtons();
+}
+
+/** What the calibration could not fix by itself, most important first. */
+export function calAdvice(summary, check) {
+  const TEXT = {
+    clipping: "Ton micro sature avant OpenGear : baisse son volume dans Windows ou éloigne-toi un peu, puis recommence.",
+    too_far: "Ton micro est trop loin : rapproche-le à 10 ou 20 cm de ta bouche, puis recommence.",
+    noisy_room: "Le bruit de fond est presque aussi fort que ta voix : réduis-le ou rapproche-toi du micro, puis recommence.",
+    low_gain: "Ton micro est réglé très bas : monte son volume dans Windows, puis recommence.",
+  };
+  const out = arr(summary && summary.issues).map((i) => TEXT[i]).filter(Boolean);
+  if (!check) return out;
+  if (check.error) out.push(check.error);
+  else if (!check.processed) out.push("OpenGear n'a pas traité ce micro pendant la vérification : choisis-le dans la liste « Micro » du Studio voix, puis recommence.");
+  else if (check.loudness_lufs < check.target_lufs - 6) out.push("Ta voix sort encore faible : monte « Volume final ».");
+  else if (check.loudness_lufs > check.target_lufs + 5) out.push("Ta voix sort trop fort : baisse « Gain du micro ».");
+  return out;
+}
+
+const CAL_TEXT = "« Bonjour ! Ce matin, j'ai posé six tasses de café près de la fenêtre. Le chat gris dort au soleil, la rue est calme, et je parle comme d'habitude, sans forcer la voix. »";
+
 function renderCalModal() {
   if (!calModal) return;
   const st = calModal.step;
-  const dots = [0, 1, 2, 3].map((i) => `<span class="vs-step-dot ${st === i ? "active" : st > i ? "done" : ""}"></span>`).join("");
+  const dots = [0, 1, 2, 3, 4].map((i) => `<span class="vs-step-dot ${st === i ? "active" : st > i ? "done" : ""}"></span>`).join("");
 
   let body = "";
   let foot = "";
 
   if (st === 0) {
     body = `
-      <div class="vs-cal-badge">2 étapes · 9 secondes</div>
+      <div class="vs-cal-badge">3 étapes · 20 secondes</div>
       <h2 class="wizard-title">Calibration automatique du micro</h2>
-      <p class="wizard-lead">OpenGear analyse ta pièce, ton clavier et ta voix (dynamique, spectre et sibilantes) pour régler automatiquement toute ta chaîne studio.</p>
+      <p class="wizard-lead">OpenGear mesure ta pièce et ta voix, règle le micro, puis vérifie le résultat. Les enregistrements restent sur ce PC et disparaissent à la fermeture de cette fenêtre.</p>
       <div class="vs-cal-steps-preview">
         <div class="vs-cal-step-card">
           <div class="vs-cal-step-num">1</div>
@@ -374,8 +444,15 @@ function renderCalModal() {
         <div class="vs-cal-step-card">
           <div class="vs-cal-step-num">2</div>
           <div>
-            <div class="field-label">Empreinte de ta voix (5 s)</div>
-            <div class="muted small">Lis la phrase exemple à volume normal à ta distance habituelle du micro.</div>
+            <div class="field-label">Ta voix (10 s)</div>
+            <div class="muted small">Lis le texte à volume normal, à ta distance habituelle du micro.</div>
+          </div>
+        </div>
+        <div class="vs-cal-step-card">
+          <div class="vs-cal-step-num">3</div>
+          <div>
+            <div class="field-label">Vérification (6 s)</div>
+            <div class="muted small">Relis le début du texte pour comparer avant et après.</div>
           </div>
         </div>
       </div>`;
@@ -388,7 +465,7 @@ function renderCalModal() {
         <div class="vs-cal-pulse amber">
           <span class="vs-cal-count">${calModal.secsLeft} s</span>
         </div>
-        <div class="vs-cal-badge amber">Étape 1 / 2 · Analyse du bruit</div>
+        <div class="vs-cal-badge amber">Étape 1 / 3 · Analyse du bruit</div>
         <h2 class="wizard-title">Reste silencieux · tape sur ton clavier</h2>
         <p class="wizard-lead">Ne parle pas. Clique 2 ou 3 fois sur ta souris ou tape quelques touches pour calibrer la suppression anti-clavier.</p>
         <div class="vs-cal-bar"><div class="vs-cal-fill amber" style="width:${calModal.pct}%"></div></div>
@@ -400,29 +477,49 @@ function renderCalModal() {
         <div class="vs-cal-pulse cyan">
           <span class="vs-cal-count">${calModal.secsLeft} s</span>
         </div>
-        <div class="vs-cal-badge cyan">Étape 2 / 2 · Analyse de ta voix</div>
+        <div class="vs-cal-badge cyan">Étape 2 / 3 · Analyse de ta voix</div>
         <h2 class="wizard-title">Parle maintenant à voix normale</h2>
-        <div class="vs-sample-phrase">« Bonjour, je calibre mon microphone avec OpenGear pour une voix claire et naturelle. »</div>
+        <div class="vs-sample-phrase">${CAL_TEXT}</div>
         <div class="vs-cal-bar"><div class="vs-cal-fill cyan" style="width:${calModal.pct}%"></div></div>
       </div>`;
     foot = `<button type="button" class="btn btn-ghost" data-cal="close">Annuler</button>`;
   } else if (st === 3) {
-    const sm = calModal.summary || {};
     body = `
-      <div class="vs-cal-badge emerald">Calibration terminée et appliquée</div>
-      <h2 class="wizard-title">Ton micro est réglé</h2>
-      <p class="wizard-lead">Les réglages optimaux ont été calculés pour ta pièce et appliqués en temps réel.</p>
+      <div class="vs-cal-live">
+        <div class="vs-cal-pulse cyan">
+          <span class="vs-cal-count">${calModal.secsLeft} s</span>
+        </div>
+        <div class="vs-cal-badge cyan">Étape 3 / 3 · Vérification</div>
+        <h2 class="wizard-title">Réglages appliqués · relis le début</h2>
+        <div class="vs-sample-phrase">${CAL_TEXT}</div>
+        <div class="vs-cal-bar"><div class="vs-cal-fill cyan" style="width:${calModal.pct}%"></div></div>
+      </div>`;
+    foot = `<button type="button" class="btn btn-ghost" data-cal="close">Fermer sans vérifier</button>`;
+  } else if (st === 4) {
+    const sm = calModal.summary || {};
+    const ck = calModal.check || {};
+    const advice = calAdvice(sm, ck);
+    const change = (from, to, unit) => `${Math.round(num(from, 0))}${ck.processed ? ` → ${Math.round(num(to, 0))}` : ""} ${unit}`;
+    const clipBtn = (which, label) => `<button type="button" class="chip" data-cal="${which}" data-clip="${which}" aria-pressed="false" ${calModal[which] ? "" : "disabled"}>${label}</button>`;
+    body = `
+      <div class="vs-cal-badge ${advice.length ? "amber" : "emerald"}">Calibration appliquée</div>
+      <h2 class="wizard-title">${advice.length ? "À corriger pour un meilleur son" : "Ton micro est réglé"}</h2>
+      ${advice.length
+        ? `<ul class="vs-cal-advice">${advice.map((a) => `<li>${esc(a)}</li>`).join("")}</ul>`
+        : `<p class="wizard-lead">Niveau, bruit et timbre sont bons. Écoute la différence :</p>`}
+      <div class="row vs-cal-listen" role="group" aria-label="Écouter la différence">${clipBtn("before", "Écouter avant")}${clipBtn("after", "Écouter après")}</div>
       <div class="vs-cal-summary-grid">
-        <div class="vs-sum-item"><span class="muted small">Bruit / clics mesurés</span><span class="vs-sum-v">${Math.round(num(sm.noise_peak_db, -45))} dBFS</span></div>
-        <div class="vs-sum-item"><span class="muted small">Niveau de ta voix</span><span class="vs-sum-v">${Math.round(num(sm.voice_rms_db, -22))} dBFS</span></div>
-        <div class="vs-sum-item"><span class="muted small">Gain appliqué</span><span class="vs-sum-v cyan">${fmtDb(sm.gain_db)}</span></div>
-        <div class="vs-sum-item"><span class="muted small">Seuil de silence</span><span class="vs-sum-v cyan">${Math.round(num(sm.gate_thresh_db, -36))} dB</span></div>
-        <div class="vs-sum-item"><span class="muted small">Suppression du bruit</span><span class="vs-sum-v emerald">${LABEL_FMT.strict(num(sm.nr_strength_db, 20))}</span></div>
-        <div class="vs-sum-item"><span class="muted small">Timbre (graves / médiums / aigus)</span><span class="vs-sum-v">${fmtDb(sm.veq_low_db, 0)} / ${fmtDb(sm.veq_mid_db, 0)} / ${fmtDb(sm.veq_high_db, 0)}</span></div>
+        <div class="vs-sum-item"><span class="muted small">Niveau de ta voix</span><span class="vs-sum-v">${change(sm.loudness_lufs, ck.loudness_lufs, "LUFS")}</span></div>
+        <div class="vs-sum-item"><span class="muted small">Bruit entre les mots</span><span class="vs-sum-v">${change(sm.background_db, ck.background_db, "dB")}</span></div>
+        <div class="vs-sum-item"><span class="muted small">Écart voix / bruit</span><span class="vs-sum-v">${Math.round(num(sm.snr_db, 0))} dB</span></div>
+        <div class="vs-sum-item"><span class="muted small">Gain appliqué</span><span class="vs-sum-v">${fmtDb(sm.gain_db)}</span></div>
+        <div class="vs-sum-item"><span class="muted small">Timbre (graves / médiums / aigus)</span><span class="vs-sum-v">${fmtDb(sm.veq_low_db)} / ${fmtDb(sm.veq_mid_db)} / ${fmtDb(sm.veq_high_db)}</span></div>
+        <div class="vs-sum-item"><span class="muted small">Suppression du bruit</span><span class="vs-sum-v">${Math.round(num(sm.nr_strength_db, 30))} dB max</span></div>
+        <div class="vs-sum-item"><span class="muted small">Seuil de silence</span><span class="vs-sum-v">${Math.round(num(sm.gate_thresh_db, -36))} dB</span></div>
         <div class="vs-sum-item"><span class="muted small">Compresseur</span><span class="vs-sum-v">${Math.round(num(sm.comp_thresh_db, -18))} dB · ${num(sm.comp_ratio, 3).toFixed(1)}:1</span></div>
-        <div class="vs-sum-item"><span class="muted small">Atténuation des « s »</span><span class="vs-sum-v">${Math.round(num(sm.deesser_thresh_db, -20))} dB</span></div>
       </div>`;
     foot = `
+      <button type="button" class="btn btn-ghost" data-cal="retry">Recommencer</button>
       <button type="button" class="btn btn-secondary" data-cal="finish-monitor">Tester en direct (écoute)</button>
       <button type="button" class="btn btn-primary" data-cal="close">Terminer</button>`;
   } else {
