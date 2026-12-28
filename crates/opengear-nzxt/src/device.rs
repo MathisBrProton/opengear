@@ -7,7 +7,7 @@ use crate::proto::{
     pad_nzxt_report,
 };
 use anyhow::{Context, Result};
-use hidapi::{HidApi, HidDevice};
+use hidapi::HidDevice;
 use opengear_core::driver::{Connection, Device, DeviceInfo, DeviceKind, DeviceSpec, Driver};
 use opengear_core::fans::{Cooling, FanInfo, FanTarget, clamp_target};
 use std::ffi::CString;
@@ -60,7 +60,7 @@ impl Driver for NzxtDriver {
     }
 
     fn discover(&self) -> Vec<Box<dyn Device>> {
-        let Ok(api) = HidApi::new() else {
+        let Ok(api) = opengear_core::hid_devices() else {
             return Vec::new();
         };
         let mut out: Vec<Box<dyn Device>> = Vec::new();

@@ -4,8 +4,10 @@ use crate::keymap::{
 };
 use crate::proto::*;
 use crate::transport::{BragiHidCandidate, BragiTransport};
+use opengear_core::lighting::FrameSink;
 use opengear_core::{KeyboardLayout, OperatingMode, PollingRate, Rgb, RgbEffectConfig};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -130,11 +132,116 @@ pub struct CorsairDeviceInfo {
 /// Universal Corsair Bragi v2 device driver — automatically discovers & adapts to
 /// keyboards, mice, headsets, wireless SLIPSTREAM subdevices, and coolers/hubs.
 pub struct CorsairDevice {
-    pub(crate) transport: BragiTransport,
+    pub(crate) transport: SharedTransport,
     pub info: CorsairDeviceInfo,
     lighting_handle_open: bool,
     last_keepalive: Instant,
     restore_hw_on_drop: bool,
+}
+
+/// The transport of a device, shared with the thread that streams its frames. Each call is one
+/// whole exchange (or one whole frame): the two never mix their packets.
+#[derive(Clone)]
+pub(crate) struct SharedTransport(Arc<Mutex<BragiTransport>>);
+
+impl SharedTransport {
+    pub(crate) fn new(transport: BragiTransport) -> Self {
+        Self(Arc::new(Mutex::new(transport)))
+    }
+
+    /// Keep the transport for the whole of `f` (a flash session…).
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut BragiTransport) -> R) -> R {
+        f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn get_property(&self, prop: u8) -> Result<u32, BragiError> {
+        self.with(|t| t.get_property(prop))
+    }
+
+    fn set_property(&self, prop: u8, val: u16) -> Result<(), BragiError> {
+        self.with(|t| t.set_property(prop, val))
+    }
+
+    fn open_handle(&self, handle: u8, resource: u16) -> Result<u8, BragiError> {
+        self.with(|t| t.open_handle(handle, resource))
+    }
+
+    fn close_handle(&self, handle: u8) -> Result<(), BragiError> {
+        self.with(|t| t.close_handle(handle))
+    }
+
+    fn write_handle_data(&self, handle: u8, data: &[u8]) -> Result<(), BragiError> {
+        self.with(|t| t.write_handle_data(handle, data))
+    }
+
+    fn set_property_ext(&self, prop: u16, val: u32) -> Result<(), BragiError> {
+        self.with(|t| t.set_property_ext(prop, val))
+    }
+
+    fn set_property_u32(&self, prop: u8, val: u32) -> Result<(), BragiError> {
+        self.with(|t| t.set_property_u32(prop, val))
+    }
+
+    fn drain_input(&self) {
+        self.with(BragiTransport::drain_input);
+    }
+
+    fn reopen(&self) -> Result<(), BragiError> {
+        self.with(BragiTransport::reopen)
+    }
+
+    fn send_keepalive(&self) -> Result<(), BragiError> {
+        self.with(BragiTransport::send_keepalive)
+    }
+}
+
+/// How often a device in software mode wants to hear from us, whatever else is sent.
+const KEEPALIVE: Duration = Duration::from_secs(45);
+
+pub(crate) struct KeyboardSink {
+    transport: SharedTransport,
+    endpoint: LightingEndpoint,
+    keymap: (usize, Vec<KeyDef>),
+    last_keepalive: Instant,
+}
+
+impl FrameSink for KeyboardSink {
+    fn show(&mut self, colors: &[Rgb]) -> anyhow::Result<Duration> {
+        if self.last_keepalive.elapsed() >= KEEPALIVE {
+            if let Err(e) = self.transport.send_keepalive() {
+                warn!("Keepalive Bragi échoué: {e}");
+            }
+            self.last_keepalive = Instant::now();
+        }
+        let frame = keyboard_frame(&self.keymap, colors);
+        self.transport
+            .write_handle_data(HANDLE_LIGHTING, &frame_payload(self.endpoint, &frame))?;
+        Ok(Duration::ZERO)
+    }
+}
+
+/// LED buffer of a keyboard from the colours of its keys.
+pub(crate) fn keyboard_frame((led_count, keys): &(usize, Vec<KeyDef>), colors: &[Rgb]) -> Vec<Rgb> {
+    let mut frame = vec![Rgb::BLACK; *led_count];
+    for (key, &col) in keys.iter().zip(colors) {
+        if let Some(led) = frame.get_mut(key.led_index) {
+            *led = col;
+        }
+    }
+    frame
+}
+
+fn frame_payload(endpoint: LightingEndpoint, frame: &[Rgb]) -> Vec<u8> {
+    match endpoint {
+        LightingEndpoint::Triplets0x22 => [0x12, 0x00]
+            .into_iter()
+            .chain(frame.iter().flat_map(|c| [c.r, c.g, c.b]))
+            .collect(),
+        LightingEndpoint::Planar0x01 => (frame.iter().map(|c| c.r))
+            .chain(frame.iter().map(|c| c.g))
+            .chain(frame.iter().map(|c| c.b))
+            .collect(),
+    }
 }
 
 /// Stable per-device suffix for ids: the USB serial, or a FNV-1a hash of the HID path when the
@@ -592,7 +699,7 @@ impl CorsairDevice {
         // `corsair_cooling` driver (`bragi_cooling::CorsairHubCoolingDevice`) until validated
         // on hardware. This device only carries the hub's lighting.
         let mut dev = Self {
-            transport,
+            transport: SharedTransport::new(transport),
             info,
             lighting_handle_open: false,
             last_keepalive: Instant::now(),
@@ -612,7 +719,7 @@ impl CorsairDevice {
     }
 
     /// Flash a new onboard Hardware Lighting Effect (and optional name) directly into the keyboard's internal flash!
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // same parameters as `hwp`, which this only forwards to
     pub fn flash_hwp_lighting(
         &mut self,
         profile_idx: usize,
@@ -730,7 +837,7 @@ impl CorsairDevice {
 
         // Changing USB polling rate on AXON/Bragi keyboards triggers a USB re-enumeration that
         // invalidates the open HID handle (`os error 1167`). Wait briefly and re-open cleanly.
-        if !self.transport.path.starts_with("mock://") {
+        if !self.transport.with(|t| t.path.starts_with("mock://")) {
             match send_res {
                 Ok(()) | Err(BragiError::Hid(_)) | Err(BragiError::Timeout) => {
                     let was_sw = self.info.mode == OperatingMode::Software;
@@ -922,10 +1029,6 @@ impl CorsairDevice {
         Ok(())
     }
 
-    pub fn read_flash_file(&mut self, file_id: u16) -> Result<Vec<u8>, BragiError> {
-        self.with_flash_session(|t| t.read_file(file_id))
-    }
-
     /// Execute a batch of flash file operations inside a single Software-mode session,
     /// guaranteed by an RAII guard to restore Hardware mode even on early return or panic.
     pub fn with_flash_session<T, F: FnOnce(&mut BragiTransport) -> Result<T, BragiError>>(
@@ -968,7 +1071,7 @@ impl CorsairDevice {
             dev: self,
             restore_hw: was_hw,
         };
-        let res = f(&mut guard.dev.transport);
+        let res = guard.dev.transport.with(f);
         guard.dev.lighting_handle_open = false;
         if was_hw {
             guard.restore_hw = false;
@@ -976,18 +1079,6 @@ impl CorsairDevice {
             guard.dev.info.mode = OperatingMode::Hardware;
         }
         res
-    }
-
-    pub fn create_flash_file(&mut self, file_id: u16) -> Result<(), BragiError> {
-        self.with_flash_session(|t| t.create_file(file_id))
-    }
-
-    pub fn remove_flash_file(&mut self, file_id: u16) -> Result<(), BragiError> {
-        self.with_flash_session(|t| t.remove_file(file_id))
-    }
-
-    pub fn write_flash_file(&mut self, file_id: u16, data: &[u8]) -> Result<(), BragiError> {
-        self.with_flash_session(|t| t.write_file(file_id, data))
     }
 
     // ---- Universal Bragi Mouse Controls ----
@@ -1214,7 +1305,7 @@ impl CorsairDevice {
         let interval = if self.info.kind == CorsairDeviceKind::CoolerHub {
             Duration::from_secs(25)
         } else {
-            Duration::from_secs(45)
+            KEEPALIVE
         };
         if self.info.mode == OperatingMode::Software && self.last_keepalive.elapsed() >= interval {
             if let Err(e) = self.transport.send_keepalive() {
@@ -1228,7 +1319,7 @@ impl CorsairDevice {
     pub fn render_effect(
         &mut self,
         effect: &RgbEffectConfig,
-        t_sec: f32,
+        t_sec: f64,
     ) -> Result<(), BragiError> {
         self.render_custom_frame(|led_idx, nx, ny, _id| effect.sample(led_idx, nx, ny, t_sec))
     }
@@ -1266,45 +1357,36 @@ impl CorsairDevice {
         (desc.led_count, keys_for_layout(&desc, self.info.layout))
     }
 
-    pub(crate) fn write_raw_frame(&mut self, frame: &[Rgb]) -> Result<(), BragiError> {
+    /// Take over the LEDs, ready for a frame.
+    fn enter_software(&mut self) -> Result<(), BragiError> {
         if self.info.mode != OperatingMode::Software {
             self.set_mode(OperatingMode::Software)?;
         }
-        self.ensure_lighting_handle()?;
-        self.tick_keepalive();
+        self.ensure_lighting_handle()
+    }
 
-        let led_count = frame.len();
-        let payload = match self.info.lighting_endpoint {
-            LightingEndpoint::Triplets0x22 => {
-                let mut buf = Vec::with_capacity(2 + led_count * 3);
-                buf.push(0x12);
-                buf.push(0x00);
-                for c in frame {
-                    buf.push(c.r);
-                    buf.push(c.g);
-                    buf.push(c.b);
-                }
-                buf
-            }
-            LightingEndpoint::Planar0x01 => {
-                let mut buf = vec![0u8; led_count * 3];
-                for (i, c) in frame.iter().enumerate() {
-                    buf[i] = c.r;
-                    buf[led_count + i] = c.g;
-                    buf[led_count * 2 + i] = c.b;
-                }
-                buf
-            }
-        };
-        self.transport
-            .write_handle_data(HANDLE_LIGHTING, &payload)?;
-        Ok(())
+    pub(crate) fn write_raw_frame(&mut self, frame: &[Rgb]) -> Result<(), BragiError> {
+        self.enter_software()?;
+        self.tick_keepalive();
+        let payload = frame_payload(self.info.lighting_endpoint, frame);
+        self.transport.write_handle_data(HANDLE_LIGHTING, &payload)
+    }
+
+    /// Streams the frames of a keyboard, on the same transport as this device.
+    pub(crate) fn keyboard_sink(&mut self) -> Result<KeyboardSink, BragiError> {
+        self.enter_software()?;
+        Ok(KeyboardSink {
+            transport: self.transport.clone(),
+            endpoint: self.info.lighting_endpoint,
+            keymap: self.active_keymap(),
+            last_keepalive: Instant::now(),
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn from_test_transport(transport: BragiTransport, info: CorsairDeviceInfo) -> Self {
         Self {
-            transport,
+            transport: SharedTransport::new(transport),
             info,
             lighting_handle_open: false,
             last_keepalive: Instant::now(),

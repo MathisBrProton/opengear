@@ -385,6 +385,17 @@ pub fn scan(
     found
 }
 
+/// [`scan`] of the addresses that answer at the first call.
+pub(crate) fn scan_answering(
+    bus: &(impl SmbusBus + ?Sized),
+    bus_arg: u16,
+    backend: &str,
+) -> Vec<EneRamModule> {
+    let all = ENE_RAM_ADDRESSES.iter().copied();
+    let answering: Vec<u8> = all.filter(|&a| !address_free(bus, a)).collect();
+    scan(bus, &answering, bus_arg, backend)
+}
+
 fn address_free(bus: &(impl SmbusBus + ?Sized), addr: u8) -> bool {
     bus.receive_byte(addr).is_none() && bus.read_byte_data(addr, 0x00).is_none()
 }
@@ -645,15 +656,27 @@ pub fn set_mode(bus: &(impl SmbusBus + ?Sized), module: &EneRamModule, mode: u8)
     Ok(true)
 }
 
+/// One colour per LED for one module.
+#[derive(Debug, Clone, Copy)]
+pub struct DirectFrame<'a> {
+    pub module: &'a EneRamModule,
+    pub colors: &'a [Rgb],
+    /// Colours the module already shows, which are not sent again. Empty when unknown.
+    pub shown: &'a [Rgb],
+    /// The module still runs its own effect: switch it to direct mode first.
+    pub enter: bool,
+}
+
 /// Write individual per-LED direct RGB values (`0x8000` on V1, `0x8100` on V2) onto one ENE
-/// module. When `enter_direct` is true, enables `REG_DIRECT = 1` + `APPLY_NOW` before streaming.
+/// module. When `enter` is set, enables `REG_DIRECT = 1` + `APPLY_NOW` before streaming.
 /// Returns `Ok(false)` if the ENE fingerprint / non-Micron guard rejects the address.
-pub fn apply_direct(
-    bus: &(impl SmbusBus + ?Sized),
-    module: &EneRamModule,
-    colors: &[Rgb],
-    enter_direct: bool,
-) -> Result<bool> {
+pub fn apply_direct(bus: &(impl SmbusBus + ?Sized), frame: &DirectFrame) -> Result<bool> {
+    let DirectFrame {
+        module,
+        colors,
+        shown,
+        enter,
+    } = *frame;
     let addr = module.address_7bit;
     if !is_writable_ene(bus, addr) {
         warn!(
@@ -664,7 +687,7 @@ pub fn apply_direct(
         );
         return Ok(false);
     }
-    if enter_direct {
+    if enter {
         write_reg(bus, addr, REG_DIRECT, 1)?;
         apply_now(bus, addr)?;
     }
@@ -674,13 +697,17 @@ pub fn apply_direct(
         COLORS_DIRECT_V1
     };
     let count = driven_leds(module) as usize;
-    let fallback = colors.last().copied().unwrap_or(Rgb::BLACK);
+    // A short frame ends on its last colour.
+    let color_at = |frame: &[Rgb], idx: usize| frame.get(idx).or(frame.last()).copied();
     for idx in 0..count {
-        let c = colors.get(idx).copied().unwrap_or(fallback);
-        let reg = base_reg + (idx as u16) * 3;
-        write_reg(bus, addr, reg, c.r)?;
-        write_reg(bus, addr, reg + 1, c.b)?;
-        write_reg(bus, addr, reg + 2, c.g)?;
+        let c = color_at(colors, idx).unwrap_or(Rgb::BLACK);
+        let old = color_at(shown, idx).filter(|_| !enter);
+        let old = old.map(|o| [o.r, o.b, o.g]);
+        for (i, val) in [c.r, c.b, c.g].into_iter().enumerate() {
+            if old.is_none_or(|o| o[i] != val) {
+                write_reg(bus, addr, base_reg + (idx * 3 + i) as u16, val)?;
+            }
+        }
     }
     Ok(true)
 }
@@ -1072,8 +1099,14 @@ pub(crate) mod tests {
         let m_v2 = read_module(&bus, 0x71, 0, "fake").unwrap();
 
         let leds = [Rgb::new(0xAA, 0xBB, 0xCC), Rgb::new(0x10, 0x20, 0x30)];
-        assert!(apply_direct(&bus, &m_v1, &leds, true).unwrap());
-        assert!(apply_direct(&bus, &m_v2, &leds, false).unwrap());
+        let frame = |module, enter| DirectFrame {
+            module,
+            colors: &leds,
+            shown: &[],
+            enter,
+        };
+        assert!(apply_direct(&bus, &frame(&m_v1, true)).unwrap());
+        assert!(apply_direct(&bus, &frame(&m_v2, false)).unwrap());
 
         let w = bus.writes.borrow();
         assert!(w.contains(&(0x70, REG_DIRECT, 1)));
@@ -1090,6 +1123,69 @@ pub(crate) mod tests {
         assert!(w.contains(&(0x71, 0x8100, 0xAA)));
         assert!(w.contains(&(0x71, 0x8101, 0xCC)));
         assert!(w.contains(&(0x71, 0x8102, 0xBB)));
+    }
+
+    #[test]
+    fn apply_direct_sends_only_what_changed_behind_the_same_checks() {
+        let mut bus = FakeEneBus::with_module(0x71, "AUDA0-E6K5-0101", 2);
+        let module = read_module(&bus, 0x71, 0, "fake").unwrap();
+        let shown = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+        let colors = [Rgb::new(1, 9, 3), Rgb::new(4, 5, 6)];
+        let mut frame = DirectFrame {
+            module: &module,
+            colors: &colors,
+            shown: &shown,
+            enter: false,
+        };
+        assert!(apply_direct(&bus, &frame).unwrap());
+        assert_eq!(*bus.writes.borrow(), [(0x71, 0x8102, 9)]);
+
+        // Entering direct mode, the registers hold anything: everything is written.
+        bus.writes.borrow_mut().clear();
+        frame.enter = true;
+        assert!(apply_direct(&bus, &frame).unwrap());
+        let is_color = |&&(_, reg, _): &&(u8, u16, u8)| (0x8100..0x8106).contains(&reg);
+        assert_eq!(bus.writes.borrow().iter().filter(is_color).count(), 6);
+
+        // Another chip answers at this address: not a single write, however small the change.
+        bus.writes.borrow_mut().clear();
+        bus.present.clear();
+        frame.enter = false;
+        assert!(!apply_direct(&bus, &frame).unwrap());
+        assert!(bus.writes.borrow().is_empty());
+    }
+
+    /// How long the safety checks and one bus transfer take on the real sticks. Read-only: as in
+    /// `live_report_ene_sticks`, only the register pointer is written, behind a valid fingerprint.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires administrator rights, PawnIO and physical ENE RAM"]
+    fn live_timing_ene_reads() {
+        use crate::smbus::{PawnIoSmbus, SmbusController, lock_smbus};
+        use std::time::Instant;
+        let ms = |t: Instant, n: u32| t.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
+        for round in 0..5 {
+            let t = Instant::now();
+            let _lock = lock_smbus().expect("SMBus busy");
+            let bus = PawnIoSmbus::open(SmbusController::Piix4).expect("PIIX4");
+            println!("{round} lock+open {:.2} ms", ms(t, 1));
+            bus.select_port(0).expect("port 0");
+            for addr in ENE_RAM_ADDRESSES.iter().copied() {
+                if !fingerprint_ok(&bus, addr) {
+                    continue;
+                }
+                let t = Instant::now();
+                let ok = (0..5).all(|_| fingerprint_ok(&bus, addr));
+                let fingerprint = ms(t, 5);
+                let t = Instant::now();
+                let vendor = (0..5).all(|_| read_vendor(&bus, addr).is_some());
+                println!(
+                    "{round} 0x{addr:02X} ok={ok}/{vendor} fingerprint {fingerprint:.2} ms ({:.3} ms per read), vendor {:.2} ms",
+                    fingerprint / 16.0,
+                    ms(t, 5)
+                );
+            }
+        }
     }
 
     /// Read-only view of the real ENE sticks: what each address answers, ten times over 3 s.

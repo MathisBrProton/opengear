@@ -149,7 +149,7 @@ function infoPane(d, dev) {
   const pm = dev.battery_model;
   const rrHz = dev.pointer && dev.pointer.report_rate_hz;
   const kind = dev.info.kind;
-  const hi = kind === "headset" ? headsetImage() : null;
+  const hi = kind === "headset" ? headsetImage(dev) : null;
   const bv = kind === "headset" ? arr(S.local_assets.blue_voice_presets) : [];
   return `
     ${infoTable([

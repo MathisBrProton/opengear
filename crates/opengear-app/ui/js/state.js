@@ -191,8 +191,9 @@ export function getEq(dev) {
   return local.eqDrafts[id];
 }
 
-export function mouseImage() {
-  const vars = arr(S && S.local_assets.mouse_variants);
+/** Picture of a mouse: its vendor's own when installed, else a generic one. */
+export function mouseImage(dev) {
+  const vars = arr(dev && dev.photos && dev.photos.variants);
   if (vars.length) {
     const idx = Math.min(local.selectedMouseVariant, vars.length - 1);
     return { url: vars[idx].asset_url, official: true, variants: vars };
@@ -205,8 +206,8 @@ export function mouseImage() {
   return { url: builtin[idx].asset_url, official: false, variants: builtin };
 }
 
-export function headsetImage() {
-  const vars = arr(S && S.local_assets.headset_variants);
+export function headsetImage(dev) {
+  const vars = arr(dev && dev.photos && dev.photos.variants);
   if (vars.length) {
     const idx = Math.min(local.selectedHeadsetVariant, vars.length - 1);
     return { url: vars[idx].asset_url, official: true, variants: vars };
@@ -286,16 +287,6 @@ const KIND_LABEL = {
 };
 const KIND_ICON = { keyboard: "keyboard", mouse: "mouse", headset: "headset", cooler: "fan", gpu: "fan", motherboard: "board", laptop: "laptop", display: "laptop" };
 
-export function k70Image() {
-  const imgs = arr(S && S.local_assets.k70_images);
-  if (imgs.length) {
-    const wanted = S.keyboard && S.keyboard.standard === "ansi" ? "na" : "fr";
-    const f = imgs.find((x) => x.id === wanted) || imgs.find((x) => x.id === "thumb") || imgs[0];
-    return { url: f.asset_url, official: true };
-  }
-  return { url: "/assets/keyboard.webp", official: false };
-}
-
 const qa = (label, act, data = {}, title = "") => ({ label, act, data, title });
 const fmtHzShort = (hz) => (hz >= 1000 ? `${hz / 1000} kHz` : `${hz} Hz`);
 
@@ -325,13 +316,10 @@ export function devicesList() {
     const bat = d.status.battery_pct;
     const icon = KIND_ICON[kind] || (kind === "memory" ? "ram" : "chip");
     let img = KIND_IMG[kind] || "/assets/generic_device.webp";
-    if (kind === "mouse" && /logitech|pro\s*x|corsair|mouse/i.test(`${d.info.vendor} ${d.info.model}`)) {
-      img = mouseImage().url;
-    } else if (kind === "headset" && /logitech|pro\s*x|corsair|headset/i.test(`${d.info.vendor} ${d.info.model}`)) {
-      img = headsetImage().url;
-    } else if (kind === "keyboard" && /k70/i.test(d.info.model)) {
-      img = k70Image().url;
-    }
+    const photo = arr(d.photos && d.photos.variants)[0];
+    if (kind === "mouse") img = mouseImage(d).url;
+    else if (kind === "headset") img = headsetImage(d).url;
+    else if (photo) img = photo.asset_url;
     const sysBat = kind === "laptop" && S.laptop_battery && S.laptop_battery.present ? S.laptop_battery : null;
     const settings = arr(d.settings);
     const findS = (sid) => settings.find((s) => s.id === sid);

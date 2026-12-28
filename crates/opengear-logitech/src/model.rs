@@ -1279,8 +1279,8 @@ impl PointerDevice for LogitechMouse {
 }
 
 fn parse_hex4(hex: &str) -> Option<[u8; 4]> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 8 {
+    // Sliced by byte below: a non-ASCII character would panic.
+    if hex.len() != 8 || !hex.is_ascii() {
         return None;
     }
     let hex_byte = |off: usize| u8::from_str_radix(&hex[off..off + 2], 16).ok();
@@ -1688,21 +1688,20 @@ mod tests {
             .unwrap();
         kb.apply_setting(POWER_OFF_MINUTES, &Value::Text("30".into()))
             .unwrap();
-        kb.set_all_per_key_color(Rgb::new(10, 20, 30)).unwrap();
-        kb.set_per_key_batch(&[(0x04, Rgb::new(0x11, 0x22, 0x33))])
-            .unwrap();
 
         let writes = io.writes.lock().unwrap();
         assert_eq!(writes[0][2..5], [1, 0x1A, 0x01]); // 0x40A2 fn 1 [1]
         assert_eq!(writes[1][2..5], [2, 0x2A, 0x07]); // 0x4521 fn 2 [0x07]
         assert_eq!(writes[2][2..7], [3, 0x5A, 0x00, 0x02, 30]); // 0x8103 fn 5 [0x0002, 30]
-        assert_eq!(writes[3][2..9], [4, 0x4A, 0x00, 0x00, 10, 20, 30]); // 0x8080 fn 4 setAll
-        assert_eq!(writes[4][2..5], [4, 0x5A, 0x00]); // 0x8080 fn 5 flush
-        assert_eq!(
-            writes[5][2..12],
-            [5, 0x1A, 0x04, 0x11, 0x22, 0x33, 0xFF, 0xFF, 0xFF, 0xFF]
-        ); // 0x8081 fn 1
-        assert_eq!(writes[6][2..9], [5, 0x7A, 0x01, 0x00, 0x00, 0x00, 0x00]); // 0x8081 fn 7 FrameEnd
+    }
+
+    #[test]
+    fn button_codes_are_eight_hex_digits_and_never_panic() {
+        assert_eq!(parse_hex4("80010a02"), Some([0x80, 0x01, 0x0A, 0x02]));
+        assert_eq!(parse_hex4("8001"), None);
+        assert_eq!(parse_hex4("8001zz02"), None);
+        // Eight bytes, cut in the middle of a character.
+        assert_eq!(parse_hex4("8é010a0"), None);
     }
 
     #[test]

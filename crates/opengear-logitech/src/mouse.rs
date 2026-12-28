@@ -36,39 +36,7 @@ pub struct BatteryPowerModel {
     pub estimated_hours: f32,
 }
 
-impl BatteryPowerModel {
-    /// Compute remaining runtime from dynamic `battery.xml` power parameters.
-    pub fn from_params(
-        battery_pct: u8,
-        capacity_mwh: f32,
-        sensor_mw: f32,
-        mcu_mw: f32,
-        radio_mw: f32,
-    ) -> Self {
-        let total_mw = (sensor_mw + mcu_mw + radio_mw).max(0.5);
-        let remaining_mwh = capacity_mwh * (battery_pct.min(100) as f32 / 100.0);
-        let estimated_hours = remaining_mwh / total_mw;
-        Self {
-            capacity_mwh,
-            sensor_mw,
-            mcu_mw,
-            radio_mw,
-            total_mw,
-            estimated_hours,
-        }
-    }
-
-    /// Fallback exact G HUB power consumption model from `pro_x_wireless_mouse/battery/battery.xml` (`046D:4093`).
-    pub fn for_pro_x_wireless(battery_pct: u8, report_rate_hz: u16) -> Self {
-        let radio_mw = match report_rate_hz {
-            0..=180 => 2.2036,
-            181..=350 => 3.0738,
-            351..=750 => 4.8142,
-            _ => 8.2951,
-        };
-        Self::from_params(battery_pct, 874.0, 1.5456, 2.3064, radio_mw)
-    }
-}
+impl BatteryPowerModel {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LodLevel {

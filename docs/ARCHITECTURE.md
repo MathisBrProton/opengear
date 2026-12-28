@@ -36,7 +36,14 @@ Niveau 3 (Application / UI) :
   opengear-app (838 nœuds)
     ├── Point d'entrée : CLI, backend IPC, WebView2, zone de notification
     ├── src/drivers.rs : SEUL endroit où tous les pilotes sont branchés dans device_drivers()
-    └── ui/ : Interface WebView2 (HTML/CSS/JS)
+    ├── src/ui/commands/ : commandes de l'interface, un fichier par domaine
+    ├── src/ui/backend/ : moteur (ventilation, éclairage en direct, branchements, batterie, profil)
+    ├── src/ui/backend/player.rs : un fil d'éclairage par appareil, à la cadence de son bus
+    ├── src/{tray_icon,app_icon,autostart,single_instance,install}.rs : intégration à Windows
+    └── ui/js/ : interface WebView2, sans étape de build
+        ├── main.js (événements), router.js (écran affiché), state.js (état reçu du moteur)
+        ├── views/ : le HTML de chaque écran ; actions/ : ce que font ses boutons et ses champs
+        └── tests/ui_contract.rs (côté Rust) échoue si une commande ou une action n'a pas de code
 ```
 
 ## 2. Dépendances autorisées (stricte conformité vérifiée par architecture.rs)

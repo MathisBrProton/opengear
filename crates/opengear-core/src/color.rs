@@ -23,11 +23,6 @@ impl Rgb {
         g: 210,
         b: 255,
     };
-    pub const CORSAIR_YELLOW: Self = Self {
-        r: 255,
-        g: 200,
-        b: 0,
-    };
 
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b }
@@ -170,6 +165,15 @@ impl EffectKind {
             speed,
             reverse,
             brightness: self != Self::Off,
+            sideways: matches!(
+                self,
+                Self::RainbowWave
+                    | Self::SpiralRainbow
+                    | Self::ColorWave
+                    | Self::Visor
+                    | Self::Gradient
+                    | Self::AudioVisualizer
+            ),
         }
     }
 }
@@ -182,6 +186,9 @@ pub struct EffectParams {
     pub speed: bool,
     pub reverse: bool,
     pub brightness: bool,
+    /// Changes from left to right: a device can ask for it upright (see `EffectFlow`). Rain falls
+    /// by itself; the screen and typing effects keep the real place of the device.
+    pub sideways: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -218,7 +225,7 @@ impl Default for RgbEffectConfig {
 impl RgbEffectConfig {
     /// Compute the RGB color for a key at normalized position (x in 0..1, y in 0..1)
     /// and LED index `led_idx` at elapsed time `t_sec`.
-    pub fn sample(&self, led_idx: usize, norm_x: f32, norm_y: f32, t_sec: f32) -> Rgb {
+    pub fn sample(&self, led_idx: usize, norm_x: f32, norm_y: f32, t_sec: f64) -> Rgb {
         self.sample_led(led_idx, None, norm_x, norm_y, t_sec)
     }
 
@@ -229,8 +236,13 @@ impl RgbEffectConfig {
         key_code: Option<&str>,
         norm_x: f32,
         norm_y: f32,
-        t_sec: f32,
+        t_sec: f64,
     ) -> Rgb {
+        // Wrapped before it loses digits: an `f32` clock visibly stutters after a few days.
+        let phase = |rate: f32, period: f64| {
+            (t_sec * f64::from(rate) * f64::from(self.speed)).rem_euclid(period) as f32
+        };
+        const TURN: f64 = std::f64::consts::TAU;
         let base = match self.kind {
             EffectKind::Off => Rgb::BLACK,
             EffectKind::Static => self.primary,
@@ -240,7 +252,7 @@ impl RgbEffectConfig {
                 .unwrap_or(self.primary),
             EffectKind::RainbowWave => {
                 let dir = if self.reverse { -1.0 } else { 1.0 };
-                let hue = (norm_x * 360.0 - dir * t_sec * 120.0 * self.speed).rem_euclid(360.0);
+                let hue = (norm_x * 360.0 - dir * phase(120.0, 360.0)).rem_euclid(360.0);
                 Rgb::from_hsv(hue, 1.0, 1.0)
             }
             EffectKind::SpiralRainbow => {
@@ -249,16 +261,12 @@ impl RgbEffectConfig {
                 let dy = (norm_y - 0.5) * 0.45;
                 let angle = dy.atan2(dx).to_degrees();
                 let dist = (dx * dx + dy * dy).sqrt();
-                let hue =
-                    (angle + dist * 240.0 - dir * t_sec * 140.0 * self.speed).rem_euclid(360.0);
+                let hue = (angle + dist * 240.0 - dir * phase(140.0, 360.0)).rem_euclid(360.0);
                 Rgb::from_hsv(hue, 1.0, 1.0)
             }
-            EffectKind::SpectrumCycle => {
-                let hue = (t_sec * 45.0 * self.speed).rem_euclid(360.0);
-                Rgb::from_hsv(hue, 1.0, 1.0)
-            }
+            EffectKind::SpectrumCycle => Rgb::from_hsv(phase(45.0, 360.0), 1.0, 1.0),
             EffectKind::Breathing => {
-                let phase = (t_sec * 2.0 * self.speed).sin() * 0.5 + 0.5;
+                let phase = phase(2.0, TURN).sin() * 0.5 + 0.5;
                 self.primary
                     .lerp(self.secondary, phase)
                     .scale(0.15 + 0.85 * phase)
@@ -266,12 +274,11 @@ impl RgbEffectConfig {
             EffectKind::ColorWave => {
                 let dir = if self.reverse { -1.0 } else { 1.0 };
                 let wave =
-                    ((norm_x * std::f32::consts::TAU) - dir * t_sec * 3.0 * self.speed).sin() * 0.5
-                        + 0.5;
+                    ((norm_x * std::f32::consts::TAU) - dir * phase(3.0, TURN)).sin() * 0.5 + 0.5;
                 self.primary.lerp(self.secondary, wave)
             }
             EffectKind::Visor => {
-                let scan = (t_sec * 1.8 * self.speed).sin() * 0.5 + 0.5;
+                let scan = phase(1.8, TURN).sin() * 0.5 + 0.5;
                 let dist = (norm_x - scan).abs();
                 let glow = (1.0 - dist * 5.0).clamp(0.0, 1.0);
                 self.secondary.scale(0.15).lerp(self.primary, glow * glow)
@@ -279,7 +286,7 @@ impl RgbEffectConfig {
             EffectKind::Rain => {
                 // Deterministic pseudo-random vertical drops per column
                 let col_seed = ((norm_x * 23.0).floor() * 37.7 + 11.3).sin().abs();
-                let drop_y = (t_sec * 0.85 * self.speed + col_seed * 7.0).fract();
+                let drop_y = (phase(0.85, 1.0) + col_seed * 7.0).fract();
                 let dy = (drop_y - norm_y).rem_euclid(1.0);
                 let tail = (1.0 - dy * 3.2).clamp(0.0, 1.0);
                 self.secondary.scale(0.10).lerp(self.primary, tail * tail)
@@ -407,6 +414,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn effects_stay_smooth_after_weeks_of_uptime() {
+        let rainbow = RgbEffectConfig::default();
+        let month = 30.0 * 86_400.0;
+        let step = |from: f64| {
+            let (a, b) = (
+                rainbow.sample(0, 0.1, 0.5, from),
+                rainbow.sample(0, 0.1, 0.5, from + 1.0 / 60.0),
+            );
+            a.r.abs_diff(b.r)
+                .max(a.g.abs_diff(b.g))
+                .max(a.b.abs_diff(b.b))
+        };
+        for i in 0..60 {
+            let at = f64::from(i) / 60.0;
+            // 2 degrees of hue per frame: 8 or 9 levels, at any age.
+            assert!((7..=10).contains(&step(at)), "{}", step(at));
+            assert!((7..=10).contains(&step(month + at)), "{}", step(month + at));
+        }
+    }
+
+    #[test]
     fn effect_params_match_what_the_effect_shows() {
         // Live effects are drawn by the backend from the screen, the sound or the sensors.
         let live = [
@@ -423,7 +451,7 @@ mod tests {
         let shows = |c: &RgbEffectConfig| -> Vec<Rgb> {
             (0..40)
                 .flat_map(|i| {
-                    let t = i as f32 * 0.37;
+                    let t = f64::from(i) * 0.37;
                     (0..12).map(move |x| (x as f32 / 11.0, t))
                 })
                 .map(|(x, t)| c.sample(0, x, 0.4, t))

@@ -5,16 +5,19 @@
 //! tries them in order and routes every later command to the backend that found each module.
 //! Adding a transport = implementing the trait and registering it in the app.
 
-pub use crate::ene::{EneRamMode, EneRamModule, RamEffect};
+pub use crate::ene::{DirectFrame, EneRamMode, EneRamModule, RamEffect};
+use crate::ram_stream::{RamSink, Sticks, lock};
 use anyhow::Result;
 use opengear_core::Rgb;
 use opengear_core::driver::{
     Connection, Device, DeviceInfo, DeviceKind, DeviceStatus, Driver, Setting, Value,
 };
-use opengear_core::lighting::{EffectParams, EffectRequest, HardwareEffect, Lighting, Zone};
+use opengear_core::lighting::{
+    EffectParams, EffectRequest, FrameSink, HardwareEffect, Lighting, Zone,
+};
 use opengear_platform::{PawnIoAvailability, is_elevated, pawnio::pawnio_availability};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,9 +66,9 @@ pub trait RamRgbBackend: Send + Sync {
     fn apply(&self, modules: &[&EneRamModule], effect: &RamEffect) -> Result<String>;
     /// Switch modules to raw ENE modes; returns how many were updated.
     fn set_modes(&self, modules: &[(&EneRamModule, u8)]) -> Result<usize>;
-    /// Stream per-LED direct RGB frames (`(module, led_colors, enter_direct_mode)`). Backends
+    /// Stream per-LED direct RGB frames. Backends
     /// returning `Ok(None)` fall back to uniform Static updates via [`Self::apply`].
-    fn apply_direct(&self, _frames: &[(&EneRamModule, &[Rgb], bool)]) -> Result<Option<usize>> {
+    fn apply_direct(&self, _frames: &[DirectFrame]) -> Result<Option<usize>> {
         Ok(None)
     }
 }
@@ -341,15 +344,15 @@ impl RamRgb {
     }
 
     /// Stream per-LED direct RGB frames; returns `Ok(Some(n))` when every backend supports direct mode.
-    pub fn apply_direct(&self, frames: &[(&EneRamModule, &[Rgb], bool)]) -> Result<Option<usize>> {
+    pub fn apply_direct(&self, frames: &[DirectFrame]) -> Result<Option<usize>> {
         if frames.is_empty() {
             return Ok(Some(0));
         }
         let mut total = 0usize;
         for backend in &self.backends {
-            let mine: Vec<(&EneRamModule, &[Rgb], bool)> = frames
+            let mine: Vec<DirectFrame> = frames
                 .iter()
-                .filter(|(m, _, _)| backend.handles(&m.backend))
+                .filter(|f| backend.handles(&f.module.backend))
                 .copied()
                 .collect();
             if mine.is_empty() {
@@ -426,18 +429,16 @@ impl Driver for RamRgbDriver {
 pub struct RamRgbDevice {
     ram: Arc<RamRgb>,
     pub status: RamRgbStatus,
-    last_frames: Vec<Vec<Rgb>>,
-    direct_active: Vec<bool>,
+    sticks: Arc<Mutex<Sticks>>,
 }
 
 impl RamRgbDevice {
     pub fn new(ram: Arc<RamRgb>, status: RamRgbStatus) -> Self {
-        let count = status.ene_modules.len();
+        let sticks = Sticks::new(Arc::clone(&ram), status.ene_modules.clone());
         Self {
             ram,
             status,
-            last_frames: vec![Vec::new(); count],
-            direct_active: vec![false; count],
+            sticks: Arc::new(Mutex::new(sticks)),
         }
     }
 
@@ -513,24 +514,27 @@ impl Device for RamRgbDevice {
 
 impl Lighting for RamRgbDevice {
     fn zones(&self) -> Vec<Zone> {
+        // Sticks stand side by side in their slots, each one an upright strip.
+        let sticks = self.status.ene_modules.len().max(1) as f32;
         self.status
             .ene_modules
             .iter()
-            .map(|m| {
+            .enumerate()
+            .map(|(i, m)| {
                 let count = (m.led_count as usize).max(1);
-                Zone::linear(
+                Zone::column(
                     &format!("dimm_{:02x}", m.address_7bit),
                     &format!("Barrette 0x{:02X} ({})", m.address_7bit, m.backend),
                     count,
-                    0.5,
+                    (i as f32 + 0.5) / sticks,
                 )
             })
             .collect()
     }
 
     fn max_fps(&self) -> u8 {
-        // SMBus host transfers are relatively slow (~ms per register write).
-        2
+        // Two sticks take about 12: the bus is left alone as long as it was used.
+        15
     }
 
     fn hardware_effects(&self) -> Vec<HardwareEffect> {
@@ -559,98 +563,11 @@ impl Lighting for RamRgbDevice {
     }
 
     fn set_frame(&mut self, colors: &[Rgb]) -> Result<()> {
-        let mut slices: Vec<(usize, &[Rgb])> = Vec::with_capacity(self.status.ene_modules.len());
-        let mut offset = 0usize;
-        for idx in 0..self.status.ene_modules.len() {
-            let count = (self.status.ene_modules[idx].led_count as usize).max(1);
-            let end = (offset + count).min(colors.len());
-            let slice = &colors[offset..end];
-            offset = end;
-            if slice.is_empty() {
-                continue;
-            }
-            if self
-                .last_frames
-                .get(idx)
-                .is_some_and(|prev| prev.as_slice() == slice)
-            {
-                continue;
-            }
-            slices.push((idx, slice));
-        }
-        if slices.is_empty() {
-            return Ok(());
-        }
+        lock(&self.sticks).send(colors).map(drop)
+    }
 
-        let direct_req: Vec<(&EneRamModule, &[Rgb], bool)> = slices
-            .iter()
-            .map(|&(idx, slice)| {
-                let m = &self.status.ene_modules[idx];
-                let enter = !self.direct_active.get(idx).copied().unwrap_or(false);
-                (m, slice, enter)
-            })
-            .collect();
-        match self.ram.apply_direct(&direct_req) {
-            // A skipped stick (fingerprint lost, port busy) did not get the frame: report it and
-            // keep nothing cached, so the next frame (identical or not) is sent again.
-            Ok(Some(n)) if n < direct_req.len() => {
-                let err = anyhow::anyhow!(
-                    "Trame RAM RGB incomplète : {n}/{} barrette(s) mise(s) à jour",
-                    direct_req.len()
-                );
-                warn!(?err, "Échec trame Direct per-LED RAM RGB");
-                return Err(err);
-            }
-            Ok(Some(_)) => {
-                for (idx, slice) in slices {
-                    if let Some(prev) = self.last_frames.get_mut(idx) {
-                        prev.clear();
-                        prev.extend_from_slice(slice);
-                    }
-                    if let Some(d) = self.direct_active.get_mut(idx) {
-                        *d = true;
-                    }
-                }
-                return Ok(());
-            }
-            Ok(None) => {}
-            Err(err) => {
-                warn!(?err, "Échec trame Direct per-LED RAM RGB");
-                return Err(err);
-            }
-        }
-
-        for (idx, slice) in slices {
-            let color = slice[slice.len() / 2];
-            if self
-                .last_frames
-                .get(idx)
-                .is_some_and(|prev| prev.len() == 1 && prev[0] == color)
-            {
-                continue;
-            }
-            let addr = self.status.ene_modules[idx].address_7bit;
-            let eff = RamEffect {
-                mode: EneRamMode::Static,
-                color,
-                speed: 2,
-                reverse: false,
-                save_eeprom: false,
-            };
-            if let Err(err) = self.ram.apply(&self.status.ene_modules, Some(addr), &eff) {
-                warn!(
-                    addr = format_args!("0x{addr:02X}"),
-                    ?err,
-                    "Échec trame Direct RAM RGB"
-                );
-                return Err(err);
-            }
-            if let Some(prev) = self.last_frames.get_mut(idx) {
-                prev.clear();
-                prev.push(color);
-            }
-        }
-        Ok(())
+    fn open_sink(&mut self) -> Result<Option<Box<dyn FrameSink>>> {
+        Ok(Some(Box::new(RamSink(Arc::clone(&self.sticks)))))
     }
 
     fn apply_hardware_effect(&mut self, req: &EffectRequest) -> Result<()> {
@@ -676,9 +593,12 @@ impl Lighting for RamRgbDevice {
             reverse: req.reverse,
             save_eeprom: req.save,
         };
+        let mut sticks = lock(&self.sticks);
+        sticks.forget();
         let summary = self
             .ram
             .apply(&self.status.ene_modules, target_addr, &effect)?;
+        drop(sticks);
         info!(summary = %summary, "Effet matériel RAM RGB appliqué");
         self.status.last_mode = mode.id().to_string();
         self.status.last_color = color.to_hex();
@@ -688,8 +608,6 @@ impl Lighting for RamRgbDevice {
                 m.current_mode = mode as u8;
             }
         }
-        self.direct_active.fill(false);
-        self.last_frames.iter_mut().for_each(Vec::clear);
         Ok(())
     }
 
@@ -700,14 +618,14 @@ impl Lighting for RamRgbDevice {
             .iter()
             .map(|m| (m, m.current_mode))
             .collect();
+        let mut sticks = lock(&self.sticks);
+        sticks.forget();
         if !pairs.is_empty() {
             match self.ram.set_modes(&pairs) {
                 Ok(n) => info!(restored = n, total = pairs.len(), "Contrôle RAM RGB libéré"),
                 Err(err) => warn!(?err, "Échec restauration modes RAM RGB à la libération"),
             }
         }
-        self.direct_active.fill(false);
-        self.last_frames.iter_mut().for_each(Vec::clear);
         Ok(())
     }
 }
@@ -768,6 +686,13 @@ pub(crate) mod smbus_backend {
         }
     }
 
+    /// Addresses where no stick was found yet.
+    fn missing_addresses(modules: &[EneRamModule]) -> Vec<u8> {
+        let all = ene::ENE_RAM_ADDRESSES.iter().copied();
+        all.filter(|&a| !modules.iter().any(|m| m.address_7bit == a))
+            .collect()
+    }
+
     pub(crate) fn probe<H: SmbusHost>(host: &H) -> RamProbe {
         let Some(_lock) = host.lock() else {
             warn!("Mutex SMBus occupé : impossible de sonder la RAM via PawnIO");
@@ -800,7 +725,15 @@ pub(crate) mod smbus_backend {
                     continue;
                 }
                 ene::remap_from_0x77(&bus);
-                let mut modules = ene::scan(&bus, ene::ENE_RAM_ADDRESSES, port, controller.tag());
+                // First the addresses that answer at once: insisting on the empty ones takes a
+                // second per port, only worth it when a stick is missing.
+                let mut modules = ene::scan_answering(&bus, port, controller.tag());
+                let complete = |n: usize| installed > 0 && n >= installed;
+                if !complete(found.len() + modules.len()) {
+                    let missing = missing_addresses(&modules);
+                    let extra = ene::scan(&bus, &missing, port, controller.tag());
+                    merge_port_modules(&mut modules, extra);
+                }
                 // If an ENE stick was missed due to transient SMBus contention on boot/resume,
                 // retry the remaining addresses after growing settle windows (one of 40 ms was
                 // not always enough on real hardware). The SMBus mutex stays held on purpose:
@@ -811,12 +744,8 @@ pub(crate) mod smbus_backend {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(settle_ms));
-                    let remaining: Vec<u8> = ene::ENE_RAM_ADDRESSES
-                        .iter()
-                        .copied()
-                        .filter(|&a| !modules.iter().any(|m| m.address_7bit == a))
-                        .collect();
-                    let extra = ene::scan(&bus, &remaining, port, controller.tag());
+                    let missing = missing_addresses(&modules);
+                    let extra = ene::scan(&bus, &missing, port, controller.tag());
                     merge_port_modules(&mut modules, extra);
                 }
                 if !modules.is_empty() {
@@ -827,6 +756,9 @@ pub(crate) mod smbus_backend {
                         "Modules ENE trouvés sur le port SMBus"
                     );
                     merge_port_modules(&mut found, modules);
+                }
+                if complete(found.len()) {
+                    break;
                 }
             }
             if !found.is_empty() {
@@ -955,15 +887,12 @@ pub(crate) mod smbus_backend {
         Ok(applied)
     }
 
-    pub(crate) fn apply_direct<H: SmbusHost>(
-        host: &H,
-        frames: &[(&EneRamModule, &[Rgb], bool)],
-    ) -> Result<usize> {
+    pub(crate) fn apply_direct<H: SmbusHost>(host: &H, frames: &[DirectFrame]) -> Result<usize> {
         let (applied, _, _) = for_each_module(
             host,
             frames,
-            |t| t.0,
-            |bus, (m, cols, enter)| ene::apply_direct(bus, m, cols, *enter),
+            |f| f.module,
+            |bus, f| ene::apply_direct(bus, f),
         )?;
         Ok(applied)
     }
@@ -1059,7 +988,7 @@ impl RamRgbBackend for PawnIoRamBackend {
         }
     }
 
-    fn apply_direct(&self, frames: &[(&EneRamModule, &[Rgb], bool)]) -> Result<Option<usize>> {
+    fn apply_direct(&self, frames: &[DirectFrame]) -> Result<Option<usize>> {
         #[cfg(windows)]
         {
             Ok(Some(smbus_backend::apply_direct(
@@ -1080,7 +1009,6 @@ mod tests {
     use super::smbus_backend::{merge_port_modules, should_rescan_port};
     use super::*;
     use opengear_core::Rgb;
-    use std::sync::Mutex;
 
     struct FakeBackend {
         tag: &'static str,
@@ -1370,13 +1298,10 @@ mod tests {
                 }
                 Ok(n)
             }
-            fn apply_direct(
-                &self,
-                frames: &[(&EneRamModule, &[Rgb], bool)],
-            ) -> Result<Option<usize>> {
+            fn apply_direct(&self, frames: &[DirectFrame]) -> Result<Option<usize>> {
                 let mut n = 0;
-                for (m, cols, enter) in frames {
-                    if crate::ene::apply_direct(self.0.as_ref(), m, cols, *enter)? {
+                for f in frames {
+                    if crate::ene::apply_direct(self.0.as_ref(), f)? {
                         n += 1;
                     }
                 }

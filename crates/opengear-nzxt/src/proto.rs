@@ -2,10 +2,6 @@
 
 pub const NZXT_VID: u16 = 0x1E71;
 
-pub const NZXT_SMART2_PIDS: &[u16] = &[
-    0x2006, 0x2009, 0x200D, 0x200E, 0x200F, 0x2010, 0x2011, 0x2019, 0x2020,
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KrakenSeries {
     /// Kraken X53/X63/X73 (coolant temp + pump PWM only).

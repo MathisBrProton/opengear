@@ -1,6 +1,33 @@
 use crate::device::{DetectedDevice, DeviceVendor};
 use anyhow::Result;
-use hidapi::HidApi;
+use hidapi::{HidApi, HidError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long drivers looking for their devices share one list.
+const SHARED_FOR: Duration = Duration::from_millis(300);
+
+static LAST_LIST: Mutex<Option<(Instant, Arc<HidApi>)>> = Mutex::new(None);
+
+fn list_hid(max_age: Duration) -> Result<Arc<HidApi>, HidError> {
+    // Held while listing: drivers starting together wait for the first one and share its list.
+    let mut last = LAST_LIST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, api)) = &*last
+        && at.elapsed() < max_age
+    {
+        return Ok(Arc::clone(api));
+    }
+    let api = Arc::new(HidApi::new()?);
+    *last = Some((Instant::now(), Arc::clone(&api)));
+    Ok(api)
+}
+
+/// The HID interfaces of the PC, for a driver looking for its devices. Listing them opens every
+/// one of them, over 100 ms: drivers looking at the same moment share the result. To wait for a
+/// device to come back, list again with `HidApi::new`.
+pub fn hid_devices() -> Result<Arc<HidApi>, HidError> {
+    list_hid(SHARED_FOR)
+}
 
 fn classify_device(vid: u16, pid: u16, usage_page: u16) -> (&'static str, &'static str) {
     match (vid, pid) {
@@ -53,7 +80,7 @@ fn classify_device(vid: u16, pid: u16, usage_page: u16) -> (&'static str, &'stat
 
 /// Enumerate all connected HID interfaces belonging to known gaming/hardware vendors.
 pub fn scan_hid_devices(include_all: bool) -> Result<Vec<DetectedDevice>> {
-    let api = HidApi::new()?;
+    let api = list_hid(Duration::ZERO)?;
     let mut results = Vec::new();
 
     for dev in api.device_list() {

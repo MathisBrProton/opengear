@@ -1,5 +1,5 @@
 import { ICONS, SWATCHES, arr, clamp, cssVar, dataAttrs, esc, fmtHz, num, setTxt } from "./utils.js";
-import { S, deviceById, isExpert, k70Image, local, settingOf, telemetryHistory } from "./state.js";
+import { S, deviceById, isExpert, local, settingOf, telemetryHistory } from "./state.js";
 import { curLang, t, translateDom } from "./i18n.js";
 
 /** One-line page toolbar: title, sections and page actions share the same row. */
@@ -86,7 +86,6 @@ export function advancedHint(text) {
     </div>`;
 }
 
-export const expertTag = () => `<span class="expert-tag">Expert</span>`;
 export const memTag = () => `<span class="tag-meta" title="Enregistré dans la mémoire de l'appareil : conservé même débranché" aria-label="Enregistré dans l'appareil">${ICONS.chip}</span>`;
 
 export function sw(checked, labelHtml, change, data = {}, opts = {}) {
@@ -394,7 +393,8 @@ export function renderKeyboard(mode, kb, { lead = "", actions = "", describe = n
   const maxX = num(kbv.width, 1);
   const maxY = num(kbv.height, 1);
   const hasPhoto = !!kbv.device_name;
-  const photo = hasPhoto ? k70Image() : null;
+  const official = arr(kb && kb.photos && kb.photos.variants)[0];
+  const photo = { url: official ? official.asset_url : "/assets/keyboard.webp" };
   const showPhoto = hasPhoto && mode === "paint" && local.kbViewMode === "photo";
   const name = (kb && ((kb.info && kb.info.model) || kb.product_name)) || kbv.device_name || "Clavier";
   const pollSetting = kb && kb.info ? settingOf(kb.info.id, "polling_rate") : kb && kb.pollrate_hz;

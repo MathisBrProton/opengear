@@ -523,7 +523,7 @@ pub fn read_all_hwp_profiles(t: &mut BragiTransport) -> Result<Vec<HwpProfileInf
 
 /// Safely flash a Hardware Lighting Effect (and optional profile name) with durable backups,
 /// byte-for-byte read-back verification, and automatic rollback on verification failure.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // each parameter is one field of the stored effect
 pub fn flash_hwp_profile_lighting(
     t: &mut BragiTransport,
     profile: &HwpProfileInfo,

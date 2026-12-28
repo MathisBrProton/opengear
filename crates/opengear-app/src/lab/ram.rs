@@ -71,6 +71,53 @@ fn shows(bus: &SimSmbus, color: Rgb) -> bool {
         .all(|st| !st.active.direct && st.active.colors.iter().all(|c| *c == color))
 }
 
+/// The lighting thread of the sticks while the user plays an effect, picks one the sticks run by
+/// themselves, comes back, then quits: no frame may land on a stick that was handed back.
+#[test]
+fn an_effect_streams_then_leaves_the_sticks_to_their_own() {
+    let (mut lab, bus) = bench("ram_stream");
+    let play = |lab: &mut Lab| {
+        lab.cmd(
+            "lighting_set_device",
+            json!({ "device_id": RAM_ID, "enabled": true, "override": { "mode": "global" } }),
+        )
+        .expect("global effect");
+        lab.eng.tick_lighting();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
+    lab.cmd("set_rgb_config", json!({ "kind": "RainbowWave" }))
+        .expect("rainbow");
+    play(&mut lab);
+    assert!(bus.ene_states().iter().all(|st| st.active.direct));
+    let shown = |bus: &SimSmbus| -> Vec<Vec<Rgb>> {
+        let states = bus.ene_states();
+        states.into_iter().map(|st| st.direct_colors).collect()
+    };
+    let before = shown(&bus);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert_ne!(shown(&bus), before, "the rainbow moves by itself");
+    let first = &before[0];
+    // Both ends show the same hue: a whole turn fits on the stick.
+    assert_ne!(first[0], first[first.len() / 2], "and runs along the stick");
+
+    set_static(&mut lab, "#FF0000").expect("static red");
+    for _ in 0..5 {
+        lab.eng.tick_lighting();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(shows(&bus, Rgb::RED), "{:?}", bus.ene_states());
+    }
+
+    play(&mut lab);
+    assert!(bus.ene_states().iter().all(|st| st.active.direct));
+    let stopped = lab.exit();
+    let after = bus.core().events().len();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert_eq!(bus.core().events().len(), after, "nothing after the exit");
+    assert!(bus.ene_states().iter().all(|st| !st.active.direct));
+    assert_bus_safe(&bus);
+    drop(stopped);
+}
+
 #[test]
 fn user_sets_a_static_colour_then_quits() {
     let (mut lab, bus) = bench("ram_static");

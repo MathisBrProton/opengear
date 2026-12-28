@@ -189,7 +189,10 @@ pub(crate) fn discover_dormant_wireless(
 }
 
 impl BackendEngine {
+    /// The device `id`, for a command. Its lighting thread stops first, so that nothing is sent
+    /// in the middle of what follows (flash writes, effect changes…); it starts again afterwards.
     pub(crate) fn device_mut(&mut self, id: &str) -> Option<&mut (dyn Device + 'static)> {
+        self.stop_player(id);
         self.driver_devices
             .iter_mut()
             .find(|d| d.info().id == id)
@@ -228,6 +231,7 @@ impl BackendEngine {
 
     /// Re-discover only the USB driver(s) whose vendor matches a hotplug change.
     pub(crate) fn rediscover_drivers_for(&mut self, vendors: &[u16]) {
+        self.stop_players();
         let enabled = &self.config.experimental_drivers;
         rediscover_for_vendors(&mut self.driver_devices, &self.drivers, enabled, vendors);
     }
@@ -275,6 +279,7 @@ impl BackendEngine {
     pub(crate) fn device_list_json(&mut self) -> Json {
         let placements = self.config.device_placements.clone();
         let curves_snapshot = self.curve_states.clone();
+        let ansi = self.keyboard_view().standard == opengear_core::device::KeyboardLayout::Ansi;
         let mut out = Vec::with_capacity(self.driver_devices.len());
         for d in &mut self.driver_devices {
             let info = d.info();
@@ -366,6 +371,7 @@ impl BackendEngine {
                 "battery_model": battery_model,
                 "equalizer": equalizer,
                 "onboard": onboard,
+                "photos": self.local_assets.photos_of(&info, ansi),
             }));
         }
         Json::Array(out)
@@ -408,7 +414,8 @@ impl BackendEngine {
         let target = clamp_for(cooling, fan, target)?;
         let res = cooling.set_fan(fan, target).map_err(|e| e.to_string());
         // The manual level was just sent: the next keep-alive is due one interval from now.
-        self.cooling_keepalive
+        self.fans
+            .keepalive
             .insert(device_id.to_string(), std::time::Instant::now());
         self.sync_cooling_marker();
         res
@@ -437,10 +444,8 @@ impl BackendEngine {
                     self.persist_config();
                 }
                 self.invalidate_rgb_frame_for(device_id);
-                self.live_active_devices.remove(device_id);
-                if self.lighting_activity_flags().0 {
-                    self.push_live_rgb_frame();
-                }
+                self.live.active_devices.remove(device_id);
+                self.tick_lighting();
                 None
             }
             setting_ids::HW_BRIGHTNESS if kind == DeviceKind::Keyboard => {

@@ -6,14 +6,13 @@ pub(crate) mod keyboard_view;
 pub(crate) mod scenes;
 pub(crate) mod state;
 
+use crate::app_icon::{build_window_icon, ensure_ico_beside_exe};
 use crate::fan_watchdog;
 use crate::local_assets::LocalAssetCatalog;
 use crate::selftest::SelfTestReport;
+use crate::single_instance::{acquire_single_instance, release_single_instance, trim_working_set};
 use crate::system_events::{self, SysEvent};
-use crate::tray_icon::{
-    TrayAction, acquire_single_instance, build_window_icon, ensure_ico_beside_exe,
-    release_single_instance, start_system_tray, stop_system_tray, trim_working_set,
-};
+use crate::tray_icon::{TrayAction, start_system_tray, stop_system_tray};
 use anyhow::Result;
 use opengear_core::AppConfig;
 use opengear_mainboard::{HardwareSensorsSnapshot, read_hardware_sensors};
@@ -32,6 +31,16 @@ use wry::{WebViewBuilder, http};
 const INDEX_HTML: &[u8] = include_bytes!("../../ui/index.html");
 const APP_CSS: &[u8] = include_bytes!("../../ui/app.css");
 const JS_MAIN: &[u8] = include_bytes!("../../ui/js/main.js");
+const JS_ROUTER: &[u8] = include_bytes!("../../ui/js/router.js");
+const JS_WIZARD: &[u8] = include_bytes!("../../ui/js/wizard.js");
+const JS_LOADS: &[u8] = include_bytes!("../../ui/js/loads.js");
+const JS_DESK_CANVAS: &[u8] = include_bytes!("../../ui/js/desk-canvas.js");
+const JS_ACTIONS_LIGHTING: &[u8] = include_bytes!("../../ui/js/actions/lighting.js");
+const JS_ACTIONS_DEVICES: &[u8] = include_bytes!("../../ui/js/actions/devices.js");
+const JS_ACTIONS_COOLING: &[u8] = include_bytes!("../../ui/js/actions/cooling.js");
+const JS_ACTIONS_INPUT: &[u8] = include_bytes!("../../ui/js/actions/input.js");
+const JS_ACTIONS_PROFILES: &[u8] = include_bytes!("../../ui/js/actions/profiles.js");
+const JS_ACTIONS_APP: &[u8] = include_bytes!("../../ui/js/actions/app.js");
 const JS_I18N: &[u8] = include_bytes!("../../ui/js/i18n.js");
 const JS_UTILS: &[u8] = include_bytes!("../../ui/js/utils.js");
 const JS_IPC: &[u8] = include_bytes!("../../ui/js/ipc.js");
@@ -133,6 +142,44 @@ pub(crate) fn resolve_static_asset(path: &str) -> Option<(&'static [u8], &'stati
         "/" | "/index.html" => Some((INDEX_HTML, "text/html; charset=utf-8", true)),
         "/app.css" => Some((APP_CSS, "text/css; charset=utf-8", false)),
         "/js/main.js" => Some((JS_MAIN, "application/javascript; charset=utf-8", false)),
+        "/js/router.js" => Some((JS_ROUTER, "application/javascript; charset=utf-8", false)),
+        "/js/wizard.js" => Some((JS_WIZARD, "application/javascript; charset=utf-8", false)),
+        "/js/loads.js" => Some((JS_LOADS, "application/javascript; charset=utf-8", false)),
+        "/js/desk-canvas.js" => Some((
+            JS_DESK_CANVAS,
+            "application/javascript; charset=utf-8",
+            false,
+        )),
+        "/js/actions/lighting.js" => Some((
+            JS_ACTIONS_LIGHTING,
+            "application/javascript; charset=utf-8",
+            false,
+        )),
+        "/js/actions/devices.js" => Some((
+            JS_ACTIONS_DEVICES,
+            "application/javascript; charset=utf-8",
+            false,
+        )),
+        "/js/actions/cooling.js" => Some((
+            JS_ACTIONS_COOLING,
+            "application/javascript; charset=utf-8",
+            false,
+        )),
+        "/js/actions/input.js" => Some((
+            JS_ACTIONS_INPUT,
+            "application/javascript; charset=utf-8",
+            false,
+        )),
+        "/js/actions/profiles.js" => Some((
+            JS_ACTIONS_PROFILES,
+            "application/javascript; charset=utf-8",
+            false,
+        )),
+        "/js/actions/app.js" => Some((
+            JS_ACTIONS_APP,
+            "application/javascript; charset=utf-8",
+            false,
+        )),
         "/js/i18n.js" => Some((JS_I18N, "application/javascript; charset=utf-8", false)),
         "/js/utils.js" => Some((JS_UTILS, "application/javascript; charset=utf-8", false)),
         "/js/ipc.js" => Some((JS_IPC, "application/javascript; charset=utf-8", false)),
@@ -572,5 +619,34 @@ mod webview_data_dir_tests {
             "{} is beside the exe",
             dir.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_allowed_origin, resolve_static_asset};
+
+    #[test]
+    fn static_routes_allow_known_modules_and_reject_unknown_or_external_origins() {
+        assert!(resolve_static_asset("/").is_some());
+        assert!(resolve_static_asset("/js/main.js").is_some());
+        assert!(resolve_static_asset("/js/i18n.js").is_some());
+        assert!(resolve_static_asset("/js/palette.js").is_some());
+        assert!(resolve_static_asset("/js/dialogs.js").is_some());
+        assert!(resolve_static_asset("/assets/mouse.webp").is_some());
+        assert!(resolve_static_asset("/assets/ram.webp").is_some());
+        assert!(resolve_static_asset("/assets/laptop.webp").is_some());
+        assert!(resolve_static_asset("/assets/gpu.webp").is_some());
+        assert!(resolve_static_asset("/assets/fan.webp").is_some());
+        assert!(resolve_static_asset("/assets/led_strip.webp").is_some());
+        assert!(resolve_static_asset("/assets/display.webp").is_some());
+        assert!(resolve_static_asset("/assets/mousepad.webp").is_some());
+        assert!(resolve_static_asset("/assets/generic_device.webp").is_some());
+        assert!(resolve_static_asset("/../src/main.rs").is_none());
+        assert!(resolve_static_asset("/app.js").is_none());
+
+        assert!(is_allowed_origin("http://opengear.localhost/"));
+        assert!(is_allowed_origin("https://opengear.localhost/index.html"));
+        assert!(!is_allowed_origin("https://evil.example/"));
     }
 }

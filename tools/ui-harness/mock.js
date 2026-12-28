@@ -42,6 +42,7 @@
 
   const ms = [["1", "1 ms"], ["5", "5 ms"], ["10", "10 ms"], ["15", "15 ms"], ["20", "20 ms"], ["30", "30 ms"]];
   const linear = (id, name, n, resizable = null) => ({ id, name, resizable, leds: Array.from({ length: n }, (_, i) => ({ x: (i + 0.5) / n, y: 0.5, key_code: null })) });
+  const column = (id, name, n, x) => ({ id, name, resizable: null, leds: Array.from({ length: n }, (_, i) => ({ x, y: i / (n - 1), key_code: null })) });
   const HW = (id, label, zones, colors, speed) => ({ id, label, zones, params: { colors, speed, direction: false, savable: true } });
 
   const MOCK_DEVICES = scen === "empty" ? [] : [
@@ -146,7 +147,7 @@
       status: connected,
       settings: [],
       specs: [{ label: "Bus", value: "SMBus PIIX4 · 0x70, 0x71", expert: true, mono: true }],
-      lighting: { zones: [linear("s0", "Barrette 1", 8), linear("s1", "Barrette 2", 8)], hardware_effects: [], max_fps: 15, placement: { x: 0.62, y: 0.62, width: 0.2, height: 0.18, rotation_deg: 0 } },
+      lighting: { zones: [column("s0", "Barrette 1", 8, 0.25), column("s1", "Barrette 2", 8, 0.75)], hardware_effects: [], max_fps: 15, placement: { x: 0.62, y: 0.62, width: 0.2, height: 0.18, rotation_deg: 0 } },
     },
     // One device per remaining kind, to review their pictures.
     ...(scen === "kinds" ? [["gpu", "AMD Radeon RX 7900 XT"], ["laptop", "PC portable HP OMEN"], ["display", "Écran du PC portable"], ["mousepad", "QcK Prism XL"], ["led_controller", "Ruban LED"], ["cooler", "Commander Core"], ["other", "HyperX Quadcast"]].map(([kind, model]) => ({
@@ -213,7 +214,7 @@
     ],
     system_prefs: { autostart: false, minimize_to_tray: true, auto_profile_switch: true, lights_off_on_lock: true, idle_lights_off_min: 15, battery_alerts: true, openrgb_server: true, openrgb_clients: 1, visible_apps: ["cs2.exe", "valorant.exe", "discord.exe", "chrome.exe", "spotify.exe"], foreground_app: "chrome.exe", chatter_blocked: 12, mouse_dblclick_blocked: 3, is_admin: true, pawnio_ready: true, fan_calibration_active: null },
     firmware_inventory: scen === "empty" ? [] : [["CORSAIR K70 RGB TKL", "Corsair", "1.8.25"], ["PRO X SUPERLIGHT 2", "Logitech", "32.1.14"], ["PRO X 2 LIGHTSPEED", "Logitech", "14.0.3"], ["Aura (carte mère)", "ASUS", "AULA3-6K75"]].map(([device, vendor, version]) => ({ device, vendor, version, status: "Pilote natif OpenGear" })),
-    local_assets: { k70_images: [], mouse_variants: [], headset_variants: [], mouse_markers: [], blue_voice_presets: ["a", "b"] },
+    local_assets: { blue_voice_presets: ["a", "b"] },
     telemetry: { cpu_usage_pct: 14, ram_used_gb: 11.4, ram_total_gb: 31.7, ram_usage_pct: 36, gpu: { available: true, temp_c: 44, power_watts: 38, activity_pct: 8 }, sensors: { available: true, source: "PawnIO + ADL2", cpu_temp_c: 48, motherboard_temp_c: 34, nvme_temp_c: 39, aio_pump_rpm: 2850, fans: [{ name: "CPU", rpm: 980 }, { name: "Châssis 1", rpm: 1120 }, { name: "Châssis 2", rpm: 1054 }] }, audio: { available: true, output_volume_pct: 25, output_muted: false, mic_available: true, mic_volume_pct: 80, mic_muted: false } },
     config: { active_profile: "Default", profiles: ["Default", "Gaming", "Travail", "Montage", "Nuit"], device_placements: {}, fan_calibrations: { "superio:mainboard::fan_0": { min_spinning_pct: 30, zero_rpm_supported: false, max_rpm: 1850, samples: [[30, 520], [50, 910], [80, 1480], [100, 1850]] } }, profile: {
       name: "Default", enable_rgb: true, win_lock: false,
@@ -228,7 +229,7 @@
     bindable_mouse_buttons: [{ id: "Middle", label: "Clic molette (M3)" }, { id: "Back", label: "Précédent (M4)" }, { id: "Forward", label: "Suivant (M5)" }, { id: "WheelUp", label: "Molette vers le haut" }, { id: "WheelDown", label: "Molette vers le bas" }],
     bindable_mouse_targets: [{ id: "MouseLeft", label: "Clic gauche (M1)" }, { id: "VolumeUp", label: "Volume +" }],
     keyboard: scen === "empty" ? { keys: [], os_layout: {}, form_factors: [] } : { width: 18.25, height: 6.5, standard: "iso", device_name: qs.get("kb") === "generic" ? null : "CORSAIR K70 RGB TKL", form_factor: "tkl", form_factor_auto: true, standard_auto: true, os_layout: { top_row: "AZERTY", lang_id: "040C" }, form_factors: [{ id: "tkl", label: "TKL" }], keys: KEYS },
-    effects: effect.map(([id, label, p]) => ({ id, label, params: { primary: p.includes("p"), secondary: p.includes("s"), speed: p.includes("v"), reverse: p.includes("r"), brightness: id !== "Off" } })),
+    effects: effect.map(([id, label, p]) => ({ id, label, params: { primary: p.includes("p"), secondary: p.includes("s"), speed: p.includes("v"), reverse: p.includes("r"), brightness: id !== "Off", sideways: ["RainbowWave", "SpiralRainbow", "ColorWave", "Visor", "Gradient", "AudioVisualizer"].includes(id) } })),
     blend_modes: [{ id: "Normal", label: "Normal" }, { id: "Add", label: "Addition" }],
     sensor_kinds: [{ id: "Cpu", label: "Processeur" }, { id: "GpuEdge", label: "GPU cœur" }],
     power_plans: [{ guid: "1", name: "Usage normal", active: true }, { guid: "2", name: "Performances élevées", active: false }, { guid: "3", name: "Économie d'énergie", active: false }],
@@ -289,6 +290,7 @@
     },
     set_rgb_config(p) { Object.assign(STATE.config.profile.rgb, p); },
     sys_set_prefs(p) { Object.assign(STATE.system_prefs, p); },
+    lighting_set_placement({ device_id, ...pl }) { STATE.config.device_placements[device_id] = { ...STATE.config.device_placements[device_id], ...pl }; },
     lighting_set_device(p) {
       const map = STATE.config.profile.device_lighting;
       const c = (map[p.device_id] = map[p.device_id] || { enabled: true, mode: null, zones: {}, zone_led_counts: {} });

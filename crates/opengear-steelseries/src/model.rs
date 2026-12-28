@@ -45,7 +45,7 @@ impl Driver for SteelSeriesDriver {
     }
 
     fn discover(&self) -> Vec<Box<dyn Device>> {
-        let Ok(api) = hidapi::HidApi::new() else {
+        let Ok(api) = opengear_core::hid_devices() else {
             return Vec::new();
         };
         let mut seen = HashSet::new();

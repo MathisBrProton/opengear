@@ -1708,7 +1708,6 @@ dependencies = [
  "hidapi",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
 ]
@@ -1824,8 +1823,6 @@ dependencies = [
  "hidapi",
  "opengear-core",
  "opengear-platform",
- "serde",
- "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -1836,7 +1833,6 @@ dependencies = [
  "anyhow",
  "hidapi",
  "opengear-core",
- "tracing",
 ]
 
 [[package]]

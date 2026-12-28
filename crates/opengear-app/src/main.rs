@@ -1,13 +1,19 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod app_icon;
 mod app_log;
 mod audio_ext;
+mod autostart;
 mod drivers;
 mod fan_watchdog;
+mod install;
 #[cfg(test)]
 mod lab;
+#[cfg(all(test, windows))]
+mod lighting_bench;
 mod local_assets;
 mod selftest;
+mod single_instance;
 mod system_events;
 mod system_ext;
 mod tray_icon;
@@ -211,7 +217,7 @@ fn main() -> Result<()> {
         return fan_watchdog::run_watchdog(parent_pid);
     }
     if cli.install {
-        tray_icon::install_to_windows(
+        install::install_to_windows(
             cli.install_dir.as_deref(),
             cli.install_user.as_deref(),
             cli.cleanup_dir.as_deref(),
@@ -219,10 +225,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if let Some(dir) = cli.cleanup_dir.as_deref() {
-        tray_icon::cleanup_installer_temp_dir(dir);
+        install::cleanup_installer_temp_dir(dir);
     }
     if cli.uninstall {
-        tray_icon::uninstall_from_windows()?;
+        install::uninstall_from_windows()?;
         return Ok(());
     }
 
@@ -230,7 +236,7 @@ fn main() -> Result<()> {
     if is_gui
         && !cli.elevated_entry
         && !opengear_platform::is_elevated()
-        && tray_icon::try_launch_via_elevated_task(cli.minimized)
+        && autostart::try_launch_via_elevated_task(cli.minimized)
     {
         return Ok(());
     }
@@ -244,7 +250,7 @@ fn main() -> Result<()> {
     if is_gui {
         tracing::info!("OpenGear {} démarré", env!("CARGO_PKG_VERSION"));
         if opengear_platform::is_elevated() {
-            std::thread::spawn(tray_icon::retire_user_writable_elevated_tasks);
+            std::thread::spawn(autostart::retire_user_writable_elevated_tasks);
         }
     }
 
@@ -571,7 +577,7 @@ fn cmd_corsair(action: CorsairCmd) -> Result<()> {
                         &zones,
                         &Placement::default(),
                         &cfg,
-                        start.elapsed().as_secs_f32(),
+                        start.elapsed().as_secs_f64(),
                     );
                     lighting.set_frame(&colors)?;
                     std::thread::sleep(Duration::from_millis(33));
@@ -719,7 +725,7 @@ fn cmd_asus(action: AsusCmd) -> Result<()> {
                     &zones,
                     &Placement::default(),
                     &cfg,
-                    start.elapsed().as_secs_f32(),
+                    start.elapsed().as_secs_f64(),
                 );
                 lighting.set_frame(&colors)?;
                 std::thread::sleep(Duration::from_millis(33));

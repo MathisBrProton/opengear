@@ -183,11 +183,6 @@ impl OmenKeyboardType {
             Self::Unknown(_) => "Clavier OMEN",
         }
     }
-
-    /// True only when the keyboard exposes software-controllable RGB via `hpqBIntM`.
-    pub fn is_software_rgb(self) -> bool {
-        matches!(self, Self::FourZoneRgb | Self::PerKeyRgb)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

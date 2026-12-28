@@ -29,7 +29,7 @@
 //! - `smbus.open` (host controller module load) and `smbus.port_sel.N` (PIIX4 port select).
 
 use crate::ram::smbus_backend::{self, SmbusHost};
-use crate::ram::{EneRamModule, RamEffect, RamProbe, RamRgbBackend};
+use crate::ram::{DirectFrame, EneRamModule, RamEffect, RamProbe, RamRgbBackend};
 use crate::smbus::{SmbusBus, SmbusController};
 use anyhow::Result;
 use opengear_core::Rgb;
@@ -967,7 +967,7 @@ impl RamRgbBackend for SimRamBackend {
         smbus_backend::set_modes(self, modules)
     }
 
-    fn apply_direct(&self, frames: &[(&EneRamModule, &[Rgb], bool)]) -> Result<Option<usize>> {
+    fn apply_direct(&self, frames: &[DirectFrame]) -> Result<Option<usize>> {
         Ok(Some(smbus_backend::apply_direct(self, frames)?))
     }
 }

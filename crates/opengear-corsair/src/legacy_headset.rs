@@ -9,7 +9,6 @@ use crate::model::{CORSAIR_EQ_FREQS_HZ, CORSAIR_EQ_PRESETS};
 use crate::proto::CORSAIR_VID;
 use crate::transport::HidIo;
 use anyhow::{Context, Result, bail};
-use hidapi::HidApi;
 use opengear_core::Rgb;
 use opengear_core::audio::{EqInfo, EqPresetInfo, Equalizer};
 use opengear_core::driver::{
@@ -26,7 +25,6 @@ const REPORT_DIRECT_LED: u8 = 0xCB;
 
 const PARAM_EQ_INDEX: u8 = 0x01;
 const PARAM_SURROUND: u8 = 0x02;
-const PARAM_MIC: u8 = 0x03;
 const PARAM_AUDIO_IND: u8 = 0x04;
 const PARAM_SIDETONE: u8 = 0x05;
 
@@ -129,7 +127,7 @@ pub struct CorsairLegacyHeadsetDevice {
 
 impl CorsairLegacyHeadsetDevice {
     pub fn discover_all() -> Vec<Self> {
-        let Ok(api) = HidApi::new() else {
+        let Ok(api) = opengear_core::hid_devices() else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -256,11 +254,6 @@ impl CorsairLegacyHeadsetDevice {
         let clamped = idx.min(4);
         self.send_cmd(REPORT_SET_VALUE, &[PARAM_EQ_INDEX, clamped])?;
         self.eq_preset = clamped;
-        Ok(())
-    }
-
-    pub fn set_mic_enabled(&mut self, enabled: bool) -> Result<()> {
-        self.send_cmd(REPORT_SET_VALUE, &[PARAM_MIC, u8::from(enabled)])?;
         Ok(())
     }
 }

@@ -16,7 +16,6 @@ use crate::model::COOLING_DRIVER_NAME;
 use crate::proto::CORSAIR_VID;
 use crate::transport::HidIo;
 use anyhow::{Context, Result, bail};
-use hidapi::HidApi;
 use opengear_core::driver::{
     ChoiceOption, Connection, Device, DeviceInfo, DeviceKind, DeviceSpec, Section, Setting, Value,
 };
@@ -131,7 +130,7 @@ fn valid_ocp_mode(v: u8) -> bool {
 
 impl CorsairPsuDevice {
     pub fn discover_all() -> Vec<Self> {
-        let Ok(api) = HidApi::new() else {
+        let Ok(api) = opengear_core::hid_devices() else {
             return Vec::new();
         };
         let mut out = Vec::new();

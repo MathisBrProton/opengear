@@ -30,4 +30,4 @@ pub use pointer::{PointerDevice, PointerDpiInfo};
 pub use profile::{
     AppConfig, KeyAction, KeyboardProfile, MacroMode, MacroStep, SocdConfig, SocdPair,
 };
-pub use scanner::scan_hid_devices;
+pub use scanner::{hid_devices, scan_hid_devices};

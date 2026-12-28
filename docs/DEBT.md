@@ -18,7 +18,7 @@ Pour les règles d'architecture et de sécurité obligatoires, voir [AGENTS.md](
 - **Traits transverses `opengear-core`** : `Device`, `Lighting`, `Cooling`, `CurveCooling`,
   `PointerDevice`, `Equalizer`, `OnboardMemory` — zéro `as_any`/downcast dans le workspace et zéro
   import marque dans `opengear-app` hors `src/drivers.rs` (sauf pont serveur TCP
-  `opengear_openrgb::server` dans `ui/backend.rs`).
+  `opengear_openrgb::server` dans `ui/backend.rs` et `ui/backend/lighting.rs`).
 - **Ventilateurs carte mère** : les courbes WMI (`CurveCooling`), le contrôle direct SuperIO
   (`Cooling`), et leur surface IPC/UI (`S.device_list[].curves` / `cooling`, `device_curve_*`,
   `device_pump_preset`, `device_fan_set`, `device_fan_refresh`) sont entièrement unifiés sur les
@@ -91,8 +91,14 @@ Pour les règles d'architecture et de sécurité obligatoires, voir [AGENTS.md](
   - RNNoise est une copie corrigée de `nnnoiseless` 0.5.2 (`tools/opengear-audio-apo/vendor/`,
     licence BSD conservée) dont les plans FFT sont construits hors du thread audio : à
     resynchroniser à la main si l'amont évolue (un test compare la sortie à la version amont).
-- **RAM ENE** : mode direct par LED RAM ENE (seul le registre uniforme `REG_DIRECT = 0` est utilisé
-  sans fiche ENE détaillée) reste à compléter.
+- **RAM ENE** (`ram_stream.rs`) : 12 images/s sur deux barrettes, pour la moitié d'un cœur : le
+  processeur attend chaque octet du SMBus. Une image prend 40 ms, dont 27 ms de vérifications avant
+  écriture, gardées exprès. L'écriture par bloc n'aiderait pas : seuls 8 octets sur 24 changent par
+  image. Pour un effet fluide sans aucun coût, utiliser un effet interne aux barrettes.
+- **Cadence de l'éclairage** (`ui/backend/player.rs`) : le clavier Corsair, l'Aura ASUS et la RAM ont
+  leur propre fil (`Lighting::open_sink`). Les autres appareils passent encore par la boucle du
+  backend (au plus 22 images/s) : leur ouvrir un `FrameSink` demande de mesurer chaque bus sur le
+  vrai matériel (`lighting_bench.rs`).
 - **Logitech** : corrections faites à partir des spécifications HID++ publiques (molette `0x2121`,
   rétroéclairage `0x1982`, égaliseur `0x8310` en persistance RAM + EEPROM). Restent sans source
   publique et à confirmer par capture : ANC `0x0605` (utilisé seulement s'il figure dans la table de

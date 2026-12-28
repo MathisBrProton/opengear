@@ -1805,6 +1805,66 @@ mod win_sio {
         }
     }
 
+    /// Write back the registers a channel had before OpenGear took it over. The only restore path:
+    /// used for one fan, on exit and by the crash watchdog. A channel this chip does not have was
+    /// never overridden: nothing to do. Stops at the first failed transfer. In particular a failed
+    /// read never leads to a write, which would clear the bits of the other channels.
+    fn restore_channel(
+        sess: &PawnIoSession,
+        chip: DetectedChip,
+        s: &SuperIoSavedState,
+    ) -> Result<()> {
+        let base = chip.hwm_base;
+        match chip.family {
+            ChipFamily::NuvotonBank { .. } => {
+                if s.index < chip.fan_count {
+                    hwm_write(sess, base, FAN_PWM_CMD_REGS[s.index], s.cmd)?;
+                    hwm_write(sess, base, FAN_CTRL_MODE_REGS[s.index], s.mode)?;
+                }
+            }
+            ChipFamily::NuvotonEc { dr_handshake } => {
+                if let Some(ch) = ec_channel_for(dr_handshake, s.index) {
+                    let was_manual = (s.mode & (1u8 << ch.mode_bit)) != 0;
+                    ec_apply_state(sess, base, dr_handshake, ch, was_manual, s.cmd)?;
+                }
+            }
+            ChipFamily::Ite(spec) => {
+                if s.index < chip.fan_count {
+                    let ctrl_regs = if spec.alt_regs {
+                        &ITE_PWM_CTRL_ALT_REGS
+                    } else {
+                        &ITE_PWM_CTRL_REGS
+                    };
+                    if spec.pwm_8bit {
+                        ite_ec_write(sess, base, ITE_PWM_DUTY_REGS[s.index], s.cmd)?;
+                    }
+                    ite_ec_write(sess, base, ctrl_regs[s.index], s.mode)?;
+                    if s.extra != 0 && s.index < 3 {
+                        let main = ite_ec_read(sess, base, ITE_FAN_MAIN_CTRL_REG)?;
+                        ite_ec_write(sess, base, ITE_FAN_MAIN_CTRL_REG, main & !(1 << s.index))?;
+                    }
+                }
+            }
+            ChipFamily::Fintek(spec) => {
+                if s.index < FINTEK_PWM_REGS.len() {
+                    if spec.has_pwm_enable {
+                        let mask = fintek_pwm_enable_mask(s.index);
+                        let enable = ite_ec_read(sess, base, FINTEK_PWM_ENABLE_REG)?;
+                        ite_ec_write(
+                            sess,
+                            base,
+                            FINTEK_PWM_ENABLE_REG,
+                            (enable & !mask) | (s.mode & mask),
+                        )?;
+                        ite_ec_write(sess, base, FINTEK_TARGET_REGS[s.index], s.extra)?;
+                    }
+                    ite_ec_write(sess, base, FINTEK_PWM_REGS[s.index], s.cmd)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn restore_fan_auto(channel_idx: usize) -> Result<String> {
         if channel_idx >= MAX_SUPERIO_CHANNELS {
             anyhow::bail!("Canal SuperIO invalide ({channel_idx})");
@@ -1818,87 +1878,16 @@ mod win_sio {
             ));
         };
         let (sess, chip) = detect_and_prepare()?;
-        match chip.family {
-            ChipFamily::NuvotonBank { .. } => {
-                hwm_write(
-                    &sess,
-                    chip.hwm_base,
-                    FAN_PWM_CMD_REGS[channel_idx],
-                    saved.cmd,
-                )?;
-                hwm_write(
-                    &sess,
-                    chip.hwm_base,
-                    FAN_CTRL_MODE_REGS[channel_idx],
-                    saved.mode,
-                )?;
-            }
-            ChipFamily::NuvotonEc { dr_handshake } => {
-                if let Some(ch) = ec_channel_for(dr_handshake, channel_idx) {
-                    let bit_mask = 1u8 << ch.mode_bit;
-                    ec_apply_state(
-                        &sess,
-                        chip.hwm_base,
-                        dr_handshake,
-                        ch,
-                        (saved.mode & bit_mask) != 0,
-                        saved.cmd,
-                    )?;
-                }
-            }
-            ChipFamily::Ite(spec) => {
-                let ctrl_regs = if spec.alt_regs {
-                    &ITE_PWM_CTRL_ALT_REGS
-                } else {
-                    &ITE_PWM_CTRL_REGS
-                };
-                if spec.pwm_8bit {
-                    ite_ec_write(
-                        &sess,
-                        chip.hwm_base,
-                        ITE_PWM_DUTY_REGS[channel_idx],
-                        saved.cmd,
-                    )?;
-                }
-                ite_ec_write(&sess, chip.hwm_base, ctrl_regs[channel_idx], saved.mode)?;
-                if saved.extra != 0 && channel_idx < 3 {
-                    // Abort on a failed read rather than clearing other channels' bits.
-                    let cur_main = ite_ec_read(&sess, chip.hwm_base, ITE_FAN_MAIN_CTRL_REG)?;
-                    ite_ec_write(
-                        &sess,
-                        chip.hwm_base,
-                        ITE_FAN_MAIN_CTRL_REG,
-                        cur_main & !(1 << channel_idx),
-                    )?;
-                }
-            }
-            ChipFamily::Fintek(spec) => {
-                if channel_idx < FINTEK_PWM_REGS.len() {
-                    if spec.has_pwm_enable {
-                        let mask = fintek_pwm_enable_mask(channel_idx);
-                        let cur_enable = ite_ec_read(&sess, chip.hwm_base, FINTEK_PWM_ENABLE_REG)?;
-                        ite_ec_write(
-                            &sess,
-                            chip.hwm_base,
-                            FINTEK_PWM_ENABLE_REG,
-                            (cur_enable & !mask) | (saved.mode & mask),
-                        )?;
-                        ite_ec_write(
-                            &sess,
-                            chip.hwm_base,
-                            FINTEK_TARGET_REGS[channel_idx],
-                            saved.extra,
-                        )?;
-                    }
-                    ite_ec_write(
-                        &sess,
-                        chip.hwm_base,
-                        FINTEK_PWM_REGS[channel_idx],
-                        saved.cmd,
-                    )?;
-                }
-            }
-        }
+        restore_channel(
+            &sess,
+            chip,
+            &SuperIoSavedState {
+                index: channel_idx,
+                mode: saved.mode,
+                cmd: saved.cmd,
+                extra: saved.extra,
+            },
+        )?;
         if let Ok(mut guard) = saved_states().lock() {
             guard[channel_idx] = None;
         }
@@ -1929,125 +1918,18 @@ mod win_sio {
         };
         let mut report = SuperIoRestoreReport::default();
         for s in states {
-            {
-                let r = match chip.family {
-                    ChipFamily::NuvotonBank { .. } => {
-                        if s.index >= chip.fan_count {
-                            Ok(())
-                        } else {
-                            hwm_write(&sess, chip.hwm_base, FAN_PWM_CMD_REGS[s.index], s.cmd)
-                                .and_then(|_| {
-                                    hwm_write(
-                                        &sess,
-                                        chip.hwm_base,
-                                        FAN_CTRL_MODE_REGS[s.index],
-                                        s.mode,
-                                    )
-                                })
-                        }
-                    }
-                    ChipFamily::NuvotonEc { dr_handshake } => {
-                        match ec_channel_for(dr_handshake, s.index) {
-                            Some(ch) => {
-                                let bit_mask = 1u8 << ch.mode_bit;
-                                ec_apply_state(
-                                    &sess,
-                                    chip.hwm_base,
-                                    dr_handshake,
-                                    ch,
-                                    (s.mode & bit_mask) != 0,
-                                    s.cmd,
-                                )
-                            }
-                            None => Ok(()),
-                        }
-                    }
-                    ChipFamily::Ite(spec) => {
-                        if s.index >= chip.fan_count {
-                            Ok(())
-                        } else {
-                            let ctrl_regs = if spec.alt_regs {
-                                &ITE_PWM_CTRL_ALT_REGS
-                            } else {
-                                &ITE_PWM_CTRL_REGS
-                            };
-                            let res = if spec.pwm_8bit {
-                                ite_ec_write(
-                                    &sess,
-                                    chip.hwm_base,
-                                    ITE_PWM_DUTY_REGS[s.index],
-                                    s.cmd,
-                                )
-                            } else {
-                                Ok(())
-                            };
-                            res.and_then(|_| {
-                                ite_ec_write(&sess, chip.hwm_base, ctrl_regs[s.index], s.mode)
-                            })
-                            .and_then(|_| {
-                                if s.extra != 0 && s.index < 3 {
-                                    // Never read-modify-write from a default: a failed read
-                                    // must abort, not clear the other channels' bits.
-                                    ite_ec_read(&sess, chip.hwm_base, ITE_FAN_MAIN_CTRL_REG)
-                                        .and_then(|cur_main| {
-                                            ite_ec_write(
-                                                &sess,
-                                                chip.hwm_base,
-                                                ITE_FAN_MAIN_CTRL_REG,
-                                                cur_main & !(1 << s.index),
-                                            )
-                                        })
-                                } else {
-                                    Ok(())
-                                }
-                            })
-                        }
-                    }
-                    ChipFamily::Fintek(spec) => {
-                        if s.index >= FINTEK_PWM_REGS.len() {
-                            Ok(())
-                        } else {
-                            let res = if spec.has_pwm_enable {
-                                let mask = fintek_pwm_enable_mask(s.index);
-                                ite_ec_read(&sess, chip.hwm_base, FINTEK_PWM_ENABLE_REG)
-                                    .and_then(|cur_enable| {
-                                        ite_ec_write(
-                                            &sess,
-                                            chip.hwm_base,
-                                            FINTEK_PWM_ENABLE_REG,
-                                            (cur_enable & !mask) | (s.mode & mask),
-                                        )
-                                    })
-                                    .and_then(|_| {
-                                        ite_ec_write(
-                                            &sess,
-                                            chip.hwm_base,
-                                            FINTEK_TARGET_REGS[s.index],
-                                            s.extra,
-                                        )
-                                    })
-                            } else {
-                                Ok(())
-                            };
-                            res.and_then(|_| {
-                                ite_ec_write(&sess, chip.hwm_base, FINTEK_PWM_REGS[s.index], s.cmd)
-                            })
-                        }
-                    }
-                };
-                match r {
-                    Ok(()) => report.logs.push(format!(
-                        "SuperIO ch#{} restauré (mode=0x{:02X})",
-                        s.index + 1,
-                        s.mode
-                    )),
-                    Err(e) => {
-                        report.logs.push(format!(
-                            "SuperIO ch#{} : restauration échouée : {e}",
-                            s.index + 1
-                        ));
-                        report.failed.push(*s);
-                    }
+            match restore_channel(&sess, chip, s) {
+                Ok(()) => report.logs.push(format!(
+                    "SuperIO ch#{} restauré (mode=0x{:02X})",
+                    s.index + 1,
+                    s.mode
+                )),
+                Err(e) => {
+                    report.logs.push(format!(
+                        "SuperIO ch#{} : restauration échouée : {e}",
+                        s.index + 1
+                    ));
+                    report.failed.push(*s);
                 }
             }
         }

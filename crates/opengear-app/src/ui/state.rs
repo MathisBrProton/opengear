@@ -1,6 +1,6 @@
 use super::backend::BackendEngine;
+use crate::autostart::is_autostart_enabled;
 use crate::local_assets::LocalAssetCatalog;
-use crate::tray_icon::is_autostart_enabled;
 use opengear_core::cooling::FanHeaderKind;
 use opengear_core::driver::{DeviceKind, DeviceStatus, Setting, Value as DriverValue, setting_ids};
 use opengear_core::{EffectKind, OnboardButtonBinding};
@@ -387,7 +387,7 @@ impl BackendEngine {
                 "openrgb_server": self.config.openrgb_server_enabled,
                 "openrgb_clients": self.openrgb_server.as_ref().map(|s| s.client_count()).unwrap_or(0),
                 "openrgb_server_error": self.openrgb_server_error,
-                "lights_blackout": self.blackout_lock || self.blackout_idle,
+                "lights_blackout": self.blackout.lock || self.blackout.idle,
                 "foreground_app": self.foreground_app,
                 "auto_switched": self.auto_switched,
                 "socd_suspended": self.input_engine.is_socd_suspended(),
@@ -401,7 +401,7 @@ impl BackendEngine {
                         opengear_platform::pawnio::pawnio_availability(),
                         opengear_platform::PawnIoAvailability::Ready
                     ),
-                "fan_calibration_active": self.fan_calibration.as_ref().map(|c| json!({
+                "fan_calibration_active": self.fans.calibration.as_ref().map(|c| json!({
                     "device_id": c.device_id,
                     "fan_id": c.fan_id,
                     "fan_name": c.fan_name,

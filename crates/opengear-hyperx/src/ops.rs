@@ -3,8 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
-use hidapi::HidApi;
+use anyhow::{Context, Result};
 use opengear_core::Rgb;
 use opengear_core::driver::{
     ChoiceOption, Device, DeviceKind, DeviceStatus, Section, Setting, Value, polling_rate_options,
@@ -327,18 +326,6 @@ pub fn build_settings(def: &'static HxDeviceDef, st: &HxState) -> Vec<Setting> {
 
 fn rgb_to_hex(c: Rgb) -> String {
     format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
-}
-
-fn parse_hex_rgb(hex: &str) -> Result<Rgb> {
-    let s = hex.trim().trim_start_matches('#');
-    if s.len() != 6 {
-        anyhow::bail!("Couleur hexadécimale attendue (#RRGGBB)");
-    }
-    Ok(Rgb::new(
-        u8::from_str_radix(&s[0..2], 16)?,
-        u8::from_str_radix(&s[2..4], 16)?,
-        u8::from_str_radix(&s[4..6], 16)?,
-    ))
 }
 
 fn append_mouse_settings(caps: &HxCapabilities, st: &HxState, out: &mut Vec<Setting>) {
@@ -839,7 +826,8 @@ pub fn apply_device_setting(
             let hex = value
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("couleur #RRGGBB attendue"))?;
-            st.dpi_colors[idx] = parse_hex_rgb(hex)?;
+            st.dpi_colors[idx] =
+                Rgb::from_hex(hex).context("Couleur hexadécimale attendue (#RRGGBB)")?;
             flush_mouse_dpi(io, def, st)?;
         }
         setting_ids::POLLING_RATE => {
@@ -1421,7 +1409,7 @@ pub fn send_universal_frame(
 
 /// Discover all HyperX peripherals matching `DEVICES`, deduplicating multi-collection HID entries.
 pub fn discover_hyperx_devices() -> Vec<Box<dyn Device>> {
-    let Ok(api) = HidApi::new() else {
+    let Ok(api) = opengear_core::hid_devices() else {
         return Vec::new();
     };
     let mut best: BTreeMap<(u16, u16, String), (i32, &hidapi::DeviceInfo, &'static HxDeviceDef)> =

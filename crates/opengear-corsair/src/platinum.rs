@@ -18,7 +18,6 @@ use crate::model::COOLING_DRIVER_NAME;
 use crate::proto::CORSAIR_VID;
 use crate::transport::HidIo;
 use anyhow::{Context, Result, bail};
-use hidapi::HidApi;
 use opengear_core::Rgb;
 use opengear_core::driver::{Connection, Device, DeviceInfo, DeviceKind, DeviceSpec};
 use opengear_core::fans::{Cooling, FanInfo, FanTarget, clamp_target};
@@ -212,7 +211,7 @@ pub struct CorsairPlatinumDevice {
 
 impl CorsairPlatinumDevice {
     pub fn discover_all() -> Vec<Self> {
-        let Ok(api) = HidApi::new() else {
+        let Ok(api) = opengear_core::hid_devices() else {
             return Vec::new();
         };
         let mut out = Vec::new();

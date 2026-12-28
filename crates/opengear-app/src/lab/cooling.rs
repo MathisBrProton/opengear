@@ -111,7 +111,7 @@ fn device_unplugged_during_the_crash_is_restored_at_next_launch() {
             .any(|e| matches!(e, SimEvent::FanFirmware { .. })),
         "the AIO left manual by the crashed session was not given back at launch"
     );
-    assert!(lab.eng.stale_marker.cooling_devices.is_empty());
+    assert!(lab.eng.fans.stale_marker.cooling_devices.is_empty());
     let stopped = lab.exit();
     assert_all_released(&stopped.world);
     assert!(stopped.marker().is_none());
@@ -152,7 +152,7 @@ fn stale_entry_survives_a_new_session_until_the_device_is_back() {
     aio.core().set_connected(true);
     lab.cmd("reconnect_all", json!({})).expect("reconnect");
     lab.tick();
-    assert!(lab.eng.stale_marker.cooling_devices.is_empty());
+    assert!(lab.eng.fans.stale_marker.cooling_devices.is_empty());
     let stopped = lab.exit();
     assert_all_released(&stopped.world);
     assert!(stopped.marker().is_none());

@@ -58,7 +58,7 @@ impl Lab {
         let devices = crate::ui::devices::discover_all(&drivers, &config.experimental_drivers);
         let mut eng = BackendEngine::new_headless(dir.join("profiles.toml"), config, devices);
         eng.drivers = drivers;
-        eng.fan_marker_path = Some(dir.join("fan_override.json"));
+        eng.fans.marker_path = Some(dir.join("fan_override.json"));
         eng.arm_cooling_on_start();
         Self { eng, world, dir }
     }

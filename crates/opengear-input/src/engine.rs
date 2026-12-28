@@ -585,6 +585,16 @@ fn recorder_store() -> &'static Mutex<MacroRecorderState> {
     MACRO_RECORDER.get_or_init(|| Mutex::new(MacroRecorderState::default()))
 }
 
+/// Keys pressed within the last `max_age_secs`, with their age, for the typing effect.
+pub fn recent_key_ripples(max_age_secs: f32) -> Vec<(&'static str, f32)> {
+    let mut presses = ripples_store().lock().unwrap_or_else(|e| e.into_inner());
+    presses.retain(|(_, at)| at.elapsed().as_secs_f32() <= max_age_secs);
+    let aged = presses
+        .iter()
+        .map(|(key, at)| (*key, at.elapsed().as_secs_f32()));
+    aged.collect()
+}
+
 fn ripples_store() -> &'static Mutex<VecDeque<(&'static str, Instant)>> {
     REACTIVE_RIPPLES.get_or_init(|| Mutex::new(VecDeque::with_capacity(32)))
 }
@@ -1749,7 +1759,7 @@ impl InputEngine {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // one parameter per kind of rule of the profile
     pub fn update_rules(
         &self,
         win_lock: bool,
@@ -1873,28 +1883,6 @@ impl InputEngine {
             .try_lock()
             .map(|r| r.recording)
             .unwrap_or(false)
-    }
-
-    /// Snapshot of keys pressed within the last `max_age_secs` for reactive RGB ripples.
-    pub fn recent_key_ripples(&self, max_age_secs: f32) -> Vec<(String, f32)> {
-        let now = Instant::now();
-        let mut out = Vec::new();
-        if let Ok(mut q) = ripples_store().try_lock() {
-            while let Some((_, ts)) = q.front() {
-                if now.saturating_duration_since(*ts).as_secs_f32() > max_age_secs {
-                    q.pop_front();
-                } else {
-                    break;
-                }
-            }
-            for (k, ts) in q.iter() {
-                let age = now.saturating_duration_since(*ts).as_secs_f32();
-                if age <= max_age_secs {
-                    out.push(((*k).to_string(), age));
-                }
-            }
-        }
-        out
     }
 
     /// Install the low-level hooks on a dedicated thread and wait until the keyboard hook is

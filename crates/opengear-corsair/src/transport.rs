@@ -196,7 +196,10 @@ impl BragiTransport {
 
     /// Enumerate ALL Corsair Bragi command HID interfaces (`VID 1B1C`, `UsagePage 0xFF42`, `Usage 0x0001`).
     pub fn enumerate_candidates() -> Result<Vec<BragiHidCandidate>, BragiError> {
-        let api = HidApi::new()?;
+        Ok(Self::candidates_in(&*opengear_core::hid_devices()?))
+    }
+
+    fn candidates_in(api: &HidApi) -> Vec<BragiHidCandidate> {
         let mut out = Vec::new();
         for d in api.device_list() {
             if d.vendor_id() == CORSAIR_VID
@@ -221,12 +224,12 @@ impl BragiTransport {
                 });
             }
         }
-        Ok(out)
+        out
     }
 
     /// Open a specific Corsair Bragi candidate for a given subdevice slot (`0` = direct/wired, `1..=7` = Slipstream subdevice).
     pub fn open_candidate(cand: &BragiHidCandidate, subdevice_id: u8) -> Result<Self, BragiError> {
-        let api = HidApi::new()?;
+        let api = opengear_core::hid_devices()?;
         let caps = query_windows_hid_caps(&cand.path);
         let (out_report_len, in_report_len) = match caps {
             Some(c) if c.out_report_len >= 65 => {
@@ -281,15 +284,6 @@ impl BragiTransport {
         Ok(transport)
     }
 
-    pub fn open_first(target_pid: Option<u16>) -> Result<Self, BragiError> {
-        let cands = Self::enumerate_candidates()?;
-        let chosen = cands
-            .into_iter()
-            .find(|c| target_pid.is_none_or(|p| c.pid == p))
-            .ok_or(BragiError::DeviceNotFound)?;
-        Self::open_candidate(&chosen, 0)
-    }
-
     #[inline]
     pub fn magic(&self) -> u8 {
         BRAGI_MAGIC | (self.subdevice_id & 0x07)
@@ -324,7 +318,8 @@ impl BragiTransport {
         }
         let deadline = std::time::Instant::now() + Duration::from_millis(3500);
         loop {
-            if let Ok(cands) = Self::enumerate_candidates() {
+            if let Ok(api) = HidApi::new() {
+                let cands = Self::candidates_in(&api);
                 let found = cands
                     .iter()
                     .find(|c| {
@@ -716,16 +711,6 @@ impl BragiTransport {
         res
     }
 
-    pub fn create_file(&mut self, file_id: u16) -> Result<(), BragiError> {
-        let b = file_id.to_le_bytes();
-        let rx = self.exchange(&[self.magic(), CMD_CREATE_FILE, b[0], b[1]])?;
-        let err = rx[2];
-        if err != ERR_OK {
-            return Err(BragiError::from_code(err));
-        }
-        Ok(())
-    }
-
     pub fn remove_file(&mut self, file_id: u16) -> Result<(), BragiError> {
         let b = file_id.to_le_bytes();
         let rx = self.exchange(&[self.magic(), CMD_REMOVE_FILE, b[0], b[1]])?;
@@ -961,5 +946,50 @@ mod tests {
         ]);
         let mut t = BragiTransport::from_io(Box::new(io), 0, 16, 16);
         assert!(t.read_handle_data(0, 64).is_err());
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Two ways of pacing the packets of a frame on the real keyboard.
+    #[test]
+    #[ignore = "requires a Corsair Bragi keyboard, OpenGear closed"]
+    fn live_frame_pacing() {
+        let cand = BragiTransport::enumerate_candidates().unwrap().remove(0);
+        let mut t = BragiTransport::open_candidate(&cand, 0).unwrap();
+        println!("report {} bytes", t.out_report_len());
+        t.set_property(PROP_MODE, MODE_SOFTWARE).unwrap();
+        let code = t.open_handle(HANDLE_LIGHTING, RES_LIGHTING_PLANAR).unwrap();
+        println!("handle {code}");
+        for reliable in [false, true, false, true] {
+            let mut took = Vec::new();
+            let mut errors = 0;
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(1500) {
+                let k = (start.elapsed().as_millis() / 6 % 256) as u8;
+                let data: Vec<u8> = (0..123 * 3).map(|i| k.wrapping_add(i as u8)).collect();
+                let at = Instant::now();
+                let r = if reliable {
+                    t.write_handle_data_reliable(HANDLE_LIGHTING, &data)
+                } else {
+                    t.write_handle_data(HANDLE_LIGHTING, &data)
+                };
+                errors += usize::from(r.is_err());
+                took.push(at.elapsed().as_secs_f64() * 1000.0);
+            }
+            took.sort_by(f64::total_cmp);
+            let n = took.len();
+            println!(
+                "acks={reliable}: {n} frames, p50 {:.2} p95 {:.2} max {:.2} ms, errors {errors}",
+                took[n / 2],
+                took[n * 95 / 100],
+                took[n - 1]
+            );
+        }
+        let _ = t.close_handle(HANDLE_LIGHTING);
+        t.set_property(PROP_MODE, MODE_HARDWARE).unwrap();
     }
 }

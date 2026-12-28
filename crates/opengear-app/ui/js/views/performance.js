@@ -94,14 +94,16 @@ function normSwSource(src) {
   return map[src] || normTempSource(src);
 }
 
-/** Collect every controllable `Cooling` fan across devices, omitting ASUS WMI duplicate when BIOS curves or SuperIO already cover it. */
+/** Motherboard whose fan headers are driven directly (a board driven through its BIOS has curves). */
+const hasDirectBoard = () => arr(S && S.device_list).some((d) => d.info.kind === "motherboard" && d.cooling && !d.curves);
+
+/** Every controllable `Cooling` fan across devices. The fans of a board driven through its BIOS are left out when direct control or the BIOS curves already show them. */
 export function unifiedCoolingFans() {
-  const hasSuperio = arr(S && S.device_list).some((d) => d.info.id === "superio:mainboard");
-  const hasBiosCurves = !!curveDevice();
+  const shownElsewhere = hasDirectBoard() || !!curveDevice();
   const out = [];
   coolingDeviceIds().forEach((devId) => {
-    if (devId === "asus_wmi_cooling:mainboard" && (hasSuperio || hasBiosCurves)) return;
     const d = deviceById(devId);
+    if (d && d.info.kind === "motherboard" && d.curves && shownElsewhere) return;
     const live = S && S.telemetry && S.telemetry.device_fans && S.telemetry.device_fans[devId];
     const c = live || (d && d.cooling);
     if (!d || !c) return;
@@ -333,7 +335,7 @@ function swCurvePointsHtml(curve, fanKey, subIdx) {
 }
 
 function missingPawnIoNote(sp) {
-  if (S.is_laptop || arr(S.device_list).some((d) => d.info.id === "superio:mainboard")) return "";
+  if (S.is_laptop || hasDirectBoard()) return "";
   return `
     <div class="note" title="Installe PawnIO et lance OpenGear en administrateur pour piloter directement tous les ventilateurs PWM de la carte mère.">
       <div class="mb-6">${sp.is_admin ? (sp.pawnio_ready ? "Aucune puce SuperIO supportée" : "Contrôle direct : pilote PawnIO absent") : "Contrôle direct : administrateur requis"}</div>

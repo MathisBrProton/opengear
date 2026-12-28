@@ -9,9 +9,10 @@
 //! matrix; modes with speed, direction, brightness and colour parameters), so native drivers and
 //! bridges to other tools map onto it directly.
 
-use crate::color::{Rgb, RgbEffectConfig};
+use crate::color::{EffectKind, Rgb, RgbEffectConfig};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// One LED, positioned in the device's own space (`0.0..=1.0` on both axes, origin top-left).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -81,6 +82,15 @@ impl Zone {
             leds,
             resizable: None,
         }
+    }
+
+    /// An upright strip of `count` LEDs at `x`, from top to bottom.
+    pub fn column(id: &str, name: &str, count: usize, x: f32) -> Self {
+        let mut zone = Self::linear(id, name, count, 0.0);
+        for led in &mut zone.leds {
+            (led.x, led.y) = (x.clamp(0.0, 1.0), led.x);
+        }
+        zone
     }
 
     /// A single-colour zone centred on `(x, y)`.
@@ -206,6 +216,13 @@ pub trait Lighting {
         Ok(())
     }
 
+    /// Open the fast way to stream frames, used by the lighting thread while the device keeps
+    /// answering the rest of the app; `None` = frames go through [`Lighting::set_frame`].
+    /// Whoever holds the sink drops it before asking the device anything else about its lights.
+    fn open_sink(&mut self) -> Result<Option<Box<dyn FrameSink>>> {
+        Ok(None)
+    }
+
     /// Highest useful frame rate (slow buses such as SMBus need fewer frames).
     fn max_fps(&self) -> u8 {
         30
@@ -216,6 +233,16 @@ pub trait Lighting {
         let _ = (zone_id, led_count);
         bail!("Cette zone ne peut pas être redimensionnée")
     }
+}
+
+/// Streams frames to one device from its own thread (see [`Lighting::open_sink`]).
+pub trait FrameSink: Send {
+    /// Show one colour per LED, in [`Lighting::zones`] order. Returns how long to leave the
+    /// device alone before the next frame.
+    fn show(&mut self, colors: &[Rgb]) -> Result<Duration>;
+
+    /// The device may not show the last frame: send the next one in full.
+    fn forget(&mut self) {}
 }
 
 /// Optional per-device or per-zone lighting override stored in a profile.
@@ -272,6 +299,21 @@ impl Default for DeviceLightingConfig {
     }
 }
 
+/// Which way the effects that run sideways cross a device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectFlow {
+    /// Along the LEDs: upwards on an upright strip (RAM stick), across the desk otherwise.
+    #[default]
+    Auto,
+    /// Across the desk, in step with the other devices.
+    Across,
+    /// The whole effect from the bottom to the top of the device.
+    Up,
+    /// The whole effect from the top to the bottom of the device.
+    Down,
+}
+
 /// Where a device sits on the shared desk canvas (`0.0..=1.0` on both axes), with optional
 /// clockwise rotation in degrees around the device's centre.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -282,6 +324,8 @@ pub struct Placement {
     pub height: f32,
     #[serde(default)]
     pub rotation_deg: f32,
+    #[serde(default)]
+    pub flow: EffectFlow,
 }
 
 impl Default for Placement {
@@ -293,14 +337,15 @@ impl Default for Placement {
             width: 1.0,
             height: 1.0,
             rotation_deg: 0.0,
+            flow: EffectFlow::Auto,
         }
     }
 }
 
 impl Placement {
-    /// Canvas position of a LED of a device placed here (including optional rotation).
-    pub fn map(&self, led: &Led) -> (f32, f32) {
-        let (lx, ly) = if self.rotation_deg.abs() > 0.01 {
+    /// Position of a LED inside the device once rotated.
+    fn turned(&self, led: &Led) -> (f32, f32) {
+        if self.rotation_deg.abs() > 0.01 {
             let rad = self.rotation_deg.to_radians();
             let (s, c) = rad.sin_cos();
             let dx = led.x - 0.5;
@@ -308,11 +353,54 @@ impl Placement {
             (0.5 + dx * c - dy * s, 0.5 + dx * s + dy * c)
         } else {
             (led.x, led.y)
-        };
+        }
+    }
+
+    /// Canvas position of a LED of a device placed here (including optional rotation).
+    pub fn map(&self, led: &Led) -> (f32, f32) {
+        let (lx, ly) = self.turned(led);
         (
             (self.x + lx * self.width).clamp(0.0, 1.0),
             (self.y + ly * self.height).clamp(0.0, 1.0),
         )
+    }
+
+    /// Where each LED of `zone` reads an effect of this kind. The UI preview follows the same rule
+    /// (`effectPositions` in `rgb-preview.js`).
+    pub fn effect_positions(&self, zone: &Zone, kind: EffectKind) -> Vec<(f32, f32)> {
+        let upright = self.is_upright(zone);
+        let flow = match self.flow {
+            _ if !kind.params().sideways => EffectFlow::Across,
+            EffectFlow::Auto if upright => EffectFlow::Up,
+            flow => flow,
+        };
+        zone.leds
+            .iter()
+            .map(|led| {
+                let (x, y) = self.turned(led);
+                let y = y.clamp(0.0, 1.0);
+                // Strips side by side show the same thing: neither is "higher" in the effect.
+                let x = if upright { 0.5 } else { x.clamp(0.0, 1.0) };
+                match flow {
+                    EffectFlow::Up => (1.0 - y, x),
+                    EffectFlow::Down => (y, x),
+                    EffectFlow::Auto | EffectFlow::Across => self.map(led),
+                }
+            })
+            .collect()
+    }
+
+    /// A single column of LEDs: an effect that runs sideways would give them all one colour.
+    fn is_upright(&self, zone: &Zone) -> bool {
+        let Some((x0, y0)) = zone.leds.first().map(|l| self.turned(l)) else {
+            return false;
+        };
+        let all = |f: fn((f32, f32)) -> f32, first: f32| {
+            zone.leds
+                .iter()
+                .all(|l| (f(self.turned(l)) - first).abs() < 1e-3)
+        };
+        all(|p| p.0, x0) && !all(|p| p.1, y0)
     }
 }
 
@@ -322,16 +410,17 @@ pub fn render_frame(
     zones: &[Zone],
     placement: &Placement,
     effect: &RgbEffectConfig,
-    t_sec: f32,
+    t_sec: f64,
 ) -> Vec<Rgb> {
     zones
         .iter()
-        .flat_map(|z| z.leds.iter())
-        .enumerate()
-        .map(|(i, led)| {
-            let (x, y) = placement.map(led);
-            effect.sample_led(i, led.key_code.as_deref(), x, y, t_sec)
+        .flat_map(|z| {
+            z.leds
+                .iter()
+                .zip(placement.effect_positions(z, effect.kind))
         })
+        .enumerate()
+        .map(|(i, (led, (x, y)))| effect.sample_led(i, led.key_code.as_deref(), x, y, t_sec))
         .collect()
 }
 
@@ -343,7 +432,6 @@ pub fn frame_len(zones: &[Zone]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::EffectKind;
 
     fn wave() -> HardwareEffect {
         HardwareEffect {
@@ -440,6 +528,48 @@ mod tests {
         };
         let (rx, ry) = rotated.map(&Led::at("r", 1.0, 0.5));
         assert!((rx - 0.5).abs() < 1e-4 && (ry - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn an_upright_strip_shows_the_whole_effect_along_its_length() {
+        let stick = Zone::column("s", "Stick", 5, 0.25);
+        let small = Placement {
+            x: 0.87,
+            y: 0.07,
+            width: 0.08,
+            height: 0.2,
+            ..Default::default()
+        };
+        let along = |p: &Placement, zone: &Zone, kind| -> Vec<f32> {
+            let at = p.effect_positions(zone, kind);
+            at.into_iter().map(|(x, _)| x).collect()
+        };
+        let wave = EffectKind::RainbowWave;
+        assert_eq!(along(&small, &stick, wave), [1.0, 0.75, 0.5, 0.25, 0.0]);
+        let down = Placement {
+            flow: EffectFlow::Down,
+            ..small
+        };
+        assert_eq!(along(&down, &stick, wave), [0.0, 0.25, 0.5, 0.75, 1.0]);
+
+        // Across the desk, a stick is one point; rain already falls: it keeps the real place.
+        let across = Placement {
+            flow: EffectFlow::Across,
+            ..small
+        };
+        let one = along(&across, &stick, wave);
+        assert!(one.iter().all(|x| (x - 0.89).abs() < 1e-4), "{one:?}");
+        assert_eq!(along(&down, &stick, EffectKind::Rain), one);
+
+        // A flat strip still follows the desk, until it is turned upright.
+        let flat = Zone::linear("f", "Flat", 3, 0.5);
+        assert_eq!(along(&Placement::default(), &flat, wave), [0.0, 0.5, 1.0]);
+        let turned = Placement {
+            rotation_deg: 90.0,
+            ..Default::default()
+        };
+        let x = along(&turned, &flat, wave);
+        assert!((x[0] - 1.0).abs() < 1e-4 && x[2].abs() < 1e-4, "{x:?}");
     }
 
     #[test]

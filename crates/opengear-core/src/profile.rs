@@ -454,13 +454,6 @@ impl AppConfig {
         Ok(())
     }
 
-    pub fn placement_for(&self, device_id: &str) -> Placement {
-        self.device_placements
-            .get(device_id)
-            .copied()
-            .unwrap_or_default()
-    }
-
     pub fn set_placement(&mut self, device_id: impl Into<String>, p: Placement) {
         let w = p.width.clamp(0.05, 1.0);
         let h = p.height.clamp(0.05, 1.0);
@@ -475,6 +468,7 @@ impl AppConfig {
                 width: w,
                 height: h,
                 rotation_deg,
+                flow: p.flow,
             },
         );
     }
@@ -591,6 +585,7 @@ mod tests {
                 width: 0.6,
                 height: 0.4,
                 rotation_deg: 0.0,
+                flow: crate::lighting::EffectFlow::Down,
             },
         );
         {
@@ -629,7 +624,7 @@ mod tests {
                 .get("ch_1"),
             Some(&60)
         );
-        assert_eq!(back.placement_for("corsair:k70").width, 0.6);
+        assert_eq!(back.device_placements["corsair:k70"].width, 0.6);
         let _ = fs::remove_dir_all(dir);
     }
 

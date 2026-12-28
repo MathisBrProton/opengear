@@ -54,7 +54,7 @@ impl CorsairKeyboard {
     pub fn render_effect(
         &mut self,
         effect: &RgbEffectConfig,
-        t_sec: f32,
+        t_sec: f64,
     ) -> Result<(), BragiError> {
         self.inner.render_effect(effect, t_sec)
     }

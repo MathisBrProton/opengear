@@ -1,4 +1,4 @@
-import { clamp, num, safeHex } from "./utils.js";
+import { arr, clamp, num, safeHex } from "./utils.js";
 import { S, local } from "./state.js";
 
 function hexToRgb(hex) {
@@ -72,6 +72,26 @@ function sampleEffect(rgb, keyCode, nx, ny, t) {
   return `rgb(${Math.round(c[0] * br)},${Math.round(c[1] * br)},${Math.round(c[2] * br)})`;
 }
 
+/** Where each LED of a zone reads the effect. Same rule as `Placement::effect_positions` (opengear-core). */
+export function effectPositions(zone, pl, sideways) {
+  const rad = (num(pl.rotation_deg, 0) * Math.PI) / 180;
+  const turned = arr(zone.leds).map((l) => {
+    const dx = l.x - 0.5;
+    const dy = l.y - 0.5;
+    return [0.5 + dx * Math.cos(rad) - dy * Math.sin(rad), 0.5 + dx * Math.sin(rad) + dy * Math.cos(rad)];
+  });
+  const same = (k) => turned.every((p) => Math.abs(p[k] - turned[0][k]) < 1e-3);
+  const upright = turned.length > 0 && same(0) && !same(1);
+  let flow = pl.flow || "auto";
+  if (!sideways) flow = "across";
+  else if (flow === "auto") flow = upright ? "up" : "across";
+  return turned.map(([x, y]) => {
+    if (flow === "across") return [clamp(pl.x + x * pl.width, 0, 1), clamp(pl.y + y * pl.height, 0, 1)];
+    const along = clamp(y, 0, 1);
+    return [flow === "up" ? 1 - along : along, upright ? 0.5 : clamp(x, 0, 1)];
+  });
+}
+
 /** Still picture of an effect, for its button: time runs from left to right when it is uniform. */
 export function effectSwatch(kind, primary, secondary) {
   const strip = {
@@ -89,40 +109,37 @@ export function effectSwatch(kind, primary, secondary) {
   return `linear-gradient(90deg,${Array.from({ length: 13 }, (_, i) => at(i / 12)).join(",")})`;
 }
 
-let lastStepMs = 0;
-
+// The page is redrawn whenever a frame is asked for, even an empty one: up to 60 times per second
+// while an effect moves, whatever the screen, and only now and then the rest of the time.
 function stepPreview(nowMs) {
-  requestAnimationFrame(stepPreview);
-  if (document.visibilityState !== "visible" || !S) return;
-  if (local.tab !== "lighting") return;
-  if (nowMs - lastStepMs < 85) return;
-  lastStepMs = nowMs;
+  const moving = paintPreview(nowMs);
+  setTimeout(() => requestAnimationFrame(stepPreview), moving ? 12 : 150);
+}
 
+/** Colours the previews on screen; tells whether they move. */
+function paintPreview(nowMs) {
+  if (document.visibilityState !== "visible" || !S || local.tab !== "lighting") return false;
   const keys = document.querySelectorAll("[data-live] .kb-key");
   const canvasLeds = document.querySelectorAll(".canvas-led");
-  if (!keys.length && !canvasLeds.length) return;
+  if (!keys.length && !canvasLeds.length) return false;
 
   const prof = S.config.profile;
   const rgb = prof.rgb;
   const t = (nowMs - local.animStart) / 1000;
   const staticEff = ["Static", "PerKey", "Off", "Gradient"].includes(rgb.kind);
 
-  if (keys.length) {
-    const sig = `k|${rgb.kind}|${rgb.primary}|${rgb.secondary}|${rgb.brightness}|${rgb.reverse}|${JSON.stringify(rgb.per_key || {})}|${prof.enable_rgb}`;
-    if (!(staticEff && sig === local.lastPreviewSig)) {
-      local.lastPreviewSig = sig;
-      keys.forEach((el) => {
-        el.style.borderColor = prof.enable_rgb === false
-          ? "rgba(255,255,255,0.14)"
-          : sampleEffect(rgb, el.dataset.code || "", Number(el.dataset.nx), Number(el.dataset.ny), t);
-      });
-    }
-  }
-  if (canvasLeds.length) {
-    canvasLeds.forEach((el) => {
-      el.style.background = sampleEffect(rgb, el.dataset.code || "", Number(el.dataset.cx), Number(el.dataset.cy), t);
-    });
-  }
+  const sig = `${rgb.kind}|${rgb.primary}|${rgb.secondary}|${rgb.brightness}|${rgb.reverse}|${JSON.stringify(rgb.per_key || {})}|${prof.enable_rgb}`;
+  if (staticEff && sig === local.lastPreviewSig) return false;
+  local.lastPreviewSig = sig;
+  keys.forEach((el) => {
+    el.style.borderColor = prof.enable_rgb === false
+      ? "rgba(255,255,255,0.14)"
+      : sampleEffect(rgb, el.dataset.code || "", Number(el.dataset.nx), Number(el.dataset.ny), t);
+  });
+  canvasLeds.forEach((el) => {
+    el.style.background = sampleEffect(rgb, el.dataset.code || "", Number(el.dataset.cx), Number(el.dataset.cy), t);
+  });
+  return !staticEff;
 }
 
 export function startRgbPreviewLoop() {

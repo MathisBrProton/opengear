@@ -1,7 +1,7 @@
 //! Corsair Bragi devices in the shared device model (`opengear_core::driver`).
 
 use crate::bragi_cooling::apply_icue_link_current_limit;
-use crate::device::{CorsairDevice, CorsairDeviceKind};
+use crate::device::{CorsairDevice, CorsairDeviceKind, keyboard_frame};
 use crate::hwp::HwpLightingKind;
 use crate::keymap::{K70_TKL_KEYS, keys_for_layout, layout_for_device};
 use crate::proto::{
@@ -15,7 +15,7 @@ use opengear_core::driver::{
     DeviceSpec, DeviceStatus, Driver, Section, Setting, Value, polling_rate_options, setting_ids,
 };
 use opengear_core::lighting::{
-    EffectParams, EffectRequest, HardwareEffect, Led, Lighting, Zone, ZoneKind,
+    EffectParams, EffectRequest, FrameSink, HardwareEffect, Led, Lighting, Zone, ZoneKind,
 };
 use opengear_core::{
     OnboardBackupEntry, OnboardMemory, OnboardMemoryInfo, OnboardProfileSummary, OperatingMode,
@@ -1035,14 +1035,7 @@ impl Lighting for CorsairDevice {
     fn set_frame(&mut self, colors: &[Rgb]) -> Result<()> {
         match self.info.kind {
             CorsairDeviceKind::Keyboard => {
-                let (led_count, keys) = self.active_keymap();
-                let mut frame = vec![Rgb::BLACK; led_count];
-                for (key, &col) in keys.iter().zip(colors) {
-                    if key.led_index < led_count {
-                        frame[key.led_index] = col;
-                    }
-                }
-                self.write_raw_frame(&frame)?;
+                self.write_raw_frame(&keyboard_frame(&self.active_keymap(), colors))?;
                 Ok(())
             }
             CorsairDeviceKind::Mouse
@@ -1056,6 +1049,21 @@ impl Lighting for CorsairDevice {
                 Ok(())
             }
             _ => Ok(()),
+        }
+    }
+
+    fn open_sink(&mut self) -> Result<Option<Box<dyn FrameSink>>> {
+        Ok(match self.info.kind {
+            CorsairDeviceKind::Keyboard => Some(Box::new(self.keyboard_sink()?)),
+            _ => None,
+        })
+    }
+
+    fn max_fps(&self) -> u8 {
+        match self.info.kind {
+            // One packet per frame, 7.6 ms on a K70 TKL.
+            CorsairDeviceKind::Keyboard => 60,
+            _ => 30,
         }
     }
 
@@ -1281,7 +1289,8 @@ impl OnboardMemory for CorsairDevice {
     }
 
     fn onboard_backups(&self) -> Vec<OnboardBackupEntry> {
-        crate::hwp::HWP_BACKUPS.list_for_device(&crate::hwp::corsair_backup_key(&self.transport))
+        let key = self.transport.with(|t| crate::hwp::corsair_backup_key(t));
+        crate::hwp::HWP_BACKUPS.list_for_device(&key)
     }
 
     fn restore_onboard_backup(&mut self, file: &str) -> Result<String> {

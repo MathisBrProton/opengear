@@ -1,5 +1,5 @@
 use crate::features::*;
-use hidapi::{HidApi, HidDevice};
+use hidapi::HidDevice;
 use serde::{Deserialize, Serialize};
 use std::ffi::CString;
 use std::time::{Duration, Instant};
@@ -299,7 +299,7 @@ impl HidppTransport {
         skip_open_pids: Option<&[u16]>,
         dormant_mode: bool,
     ) -> Vec<(u16, Self)> {
-        let Ok(api) = HidApi::new() else {
+        let Ok(api) = opengear_core::hid_devices() else {
             return Vec::new();
         };
 
@@ -387,9 +387,6 @@ impl HidppTransport {
 
         // Probe every candidate interface concurrently so wireless receiver timeouts overlap.
         let probe_one = |cand: &HidppCandidate| -> Vec<(u16, Self)> {
-            let Ok(thread_api) = HidApi::new() else {
-                return Vec::new();
-            };
             let usage_page = cand.usage_page;
             let vid = cand.vid;
             let pid = cand.pid;
@@ -401,7 +398,7 @@ impl HidppTransport {
             let short_only = usage == 0x0001 && usage_page == 0xFF00;
 
             let mut matched_slots = Vec::new();
-            if let Ok(probe_dev) = thread_api.open_path(path_cstr) {
+            if let Ok(probe_dev) = api.open_path(path_cstr) {
                 let mut probe = Self {
                     dev: Box::new(HidApiIo(probe_dev)),
                     vid,
@@ -441,7 +438,7 @@ impl HidppTransport {
 
             let mut out = Vec::new();
             if matched_slots.is_empty() && usage_page == 0xFF43 {
-                if let Ok(dev) = thread_api.open_path(path_cstr) {
+                if let Ok(dev) = api.open_path(path_cstr) {
                     let t = Self {
                         dev: Box::new(HidApiIo(dev)),
                         vid,
@@ -462,7 +459,7 @@ impl HidppTransport {
             }
 
             for (idx, maj, min) in matched_slots {
-                if let Ok(dev) = thread_api.open_path(path_cstr) {
+                if let Ok(dev) = api.open_path(path_cstr) {
                     let mut t = Self {
                         dev: Box::new(HidApiIo(dev)),
                         vid,
@@ -609,7 +606,13 @@ impl HidppTransport {
             if rep_id != REPORT_ID_SHORT && rep_id != REPORT_ID_LONG {
                 continue;
             }
-            if rx[1] != self.device_index && self.device_index != 0xFF {
+            // Asking the device itself (0xFF): the answer never carries the number of a receiver
+            // slot, that one is for whoever talks to the paired device through another interface.
+            let ours = match self.device_index {
+                0xFF => !(0x01..=0x06).contains(&rx[1]),
+                slot => rx[1] == slot,
+            };
+            if !ours {
                 continue;
             }
             // HID++ 2.0 error response: sub_id == 0xFF
@@ -868,6 +871,18 @@ mod tests {
         let t = HidppTransport::from_io(Box::new(io), 0x01, true);
         let res = t.request(0x02, 0x10, &[]).unwrap();
         assert_eq!(&res[..2], &[0x42, 0x99]);
+    }
+
+    #[test]
+    fn a_receiver_never_passes_for_the_mouse_paired_with_it() {
+        let pong = |from: u8| {
+            let answer = vec![REPORT_ID_LONG, from, 0x00, 0x10 | SW_ID, 4, 2, 0xAA, 0];
+            let io = MockLogiIo::new(vec![answer]);
+            HidppTransport::from_io(Box::new(io), 0xFF, true).ping_protocol_version_timeout(50)
+        };
+        assert!(pong(0x01).is_err(), "answer of the mouse in slot 1");
+        assert_eq!(pong(0xFF).unwrap(), (4, 2), "wired device");
+        assert_eq!(pong(0x00).unwrap(), (4, 2), "Bluetooth device");
     }
 
     #[test]

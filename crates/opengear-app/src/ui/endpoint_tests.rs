@@ -716,8 +716,6 @@ pub(crate) fn run_all_endpoint_checks() -> Vec<EndpointCheckResult> {
     });
 
     for read_cmd in [
-        "get_catalog",
-        "get_telemetry",
         "get_diagnostics",
         "get_diagnostic_report",
         "input_socd_live",
@@ -964,7 +962,7 @@ pub(crate) fn run_all_endpoint_checks() -> Vec<EndpointCheckResult> {
 
     check(
         &mut results,
-        "set_experimental_driver + save_config",
+        "set_experimental_driver + config sauvegardée",
         || {
             cmd_ok(
                 &mut eng,
@@ -982,7 +980,6 @@ pub(crate) fn run_all_endpoint_checks() -> Vec<EndpointCheckResult> {
                 json!({ "name": "unknown_driver", "enabled": true }),
             )?;
             cmd_ok(&mut eng, "reconnect_all", json!({}))?;
-            cmd_ok(&mut eng, "save_config", json!({}))?;
             let (reloaded, warn) = AppConfig::load_or_recover(&temp_cfg);
             if warn.is_some() || reloaded.profiles.is_empty() {
                 return Err(format!("Rechargement TOML défaillant : {warn:?}"));
@@ -1198,7 +1195,23 @@ pub(crate) fn run_all_endpoint_checks() -> Vec<EndpointCheckResult> {
         cmd_ok(
             &mut eng,
             "lighting_set_placement",
-            json!({ "device_id": "audit:mock_0", "x": 0.5, "y": 0.5, "scale": 1.0 }),
+            json!({ "device_id": "audit:mock_0", "x": 0.5, "y": 0.5, "flow": "down" }),
+        )?;
+        // Dragging the device on the desk must not forget which way its effects run.
+        cmd_ok(
+            &mut eng,
+            "lighting_set_placement",
+            json!({ "device_id": "audit:mock_0", "x": 0.4, "y": 0.5 }),
+        )?;
+        if eng.config.device_placements["audit:mock_0"].flow
+            != opengear_core::lighting::EffectFlow::Down
+        {
+            return Err("Sens de l'effet oublié après un déplacement".into());
+        }
+        cmd_err(
+            &mut eng,
+            "lighting_set_placement",
+            json!({ "device_id": "audit:mock_0", "flow": "sideways" }),
         )?;
         cmd_ok(
             &mut eng,
@@ -1213,11 +1226,11 @@ pub(crate) fn run_all_endpoint_checks() -> Vec<EndpointCheckResult> {
             }),
         )?;
         eng.invalidate_rgb_frames();
-        eng.push_live_rgb_frame();
+        eng.tick_lighting();
         // Changing POLLING_RATE while live RGB is active must invalidate & re-push the LED frame.
         cmd_ok(&mut eng, "lighting_sync_all", json!({ "enabled": true }))?;
         eng.invalidate_rgb_frames();
-        eng.push_live_rgb_frame();
+        eng.tick_lighting();
         let before_poll_frames = mock_state.lock().unwrap().frames.len();
         cmd_ok(
             &mut eng,

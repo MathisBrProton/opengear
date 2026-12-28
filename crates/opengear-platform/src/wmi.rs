@@ -51,18 +51,6 @@ impl WmiVal {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn as_i64(&self) -> Option<i64> {
-        match *self {
-            Self::U8(v) => Some(v as i64),
-            Self::U32(v) => Some(v as i64),
-            Self::I64(v) => Some(v),
-            Self::U64(v) => i64::try_from(v).ok(),
-            Self::String(ref s) => s.trim().parse::<i64>().ok(),
-            _ => None,
-        }
-    }
-
     pub fn as_f64(&self) -> Option<f64> {
         match *self {
             Self::F64(v) => Some(v),

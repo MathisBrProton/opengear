@@ -413,7 +413,6 @@ pub struct RazerDevice {
     report_id: u8,
     serial: String,
     firmware: Option<String>,
-    iso: bool,
     zones: Vec<Zone>,
     cells: Vec<usize>,
     effects: Vec<HardwareEffect>,
@@ -456,20 +455,11 @@ impl RazerDevice {
             report_id,
             serial,
             firmware,
-            iso,
             zones,
             cells,
             effects: effects_for(def, &listed),
             brightness: max_brightness(def),
         }
-    }
-
-    pub fn definition(&self) -> &'static DeviceDef {
-        self.def
-    }
-
-    pub fn is_iso(&self) -> bool {
-        self.iso
     }
 
     fn send_all(&mut self, reports: &[RzReport], pause: Duration) -> Result<()> {
@@ -628,7 +618,7 @@ impl Driver for RazerDriver {
     }
 
     fn discover(&self) -> Vec<Box<dyn Device>> {
-        let Ok(api) = hidapi::HidApi::new() else {
+        let Ok(api) = opengear_core::hid_devices() else {
             return Vec::new();
         };
         let candidates: Vec<&hidapi::DeviceInfo> = api

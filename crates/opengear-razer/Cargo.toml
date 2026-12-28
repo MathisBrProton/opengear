@@ -6,9 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-thiserror.workspace = true
 hidapi.workspace = true
-serde.workspace = true
 tracing.workspace = true
 opengear-core.workspace = true
 opengear-platform.workspace = true

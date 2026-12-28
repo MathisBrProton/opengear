@@ -480,7 +480,13 @@ fn busy_mutex_means_no_transfer_at_all() {
     };
     assert!(backend.apply(&[&m], &static_effect(RED)).is_err());
     assert!(backend.set_modes(&[(&m, 0)]).is_err());
-    assert!(backend.apply_direct(&[(&m, &[RED][..], true)]).is_err());
+    let frame = DirectFrame {
+        module: &m,
+        colors: &[RED],
+        shown: &[],
+        enter: true,
+    };
+    assert!(backend.apply_direct(&[frame]).is_err());
     assert_eq!(bus.core().events(), Vec::<SimEvent>::new());
 }
 
@@ -595,14 +601,25 @@ fn skipped_stick_in_a_direct_frame_is_reported_or_retried() {
     // The bus is busy for a moment: every fingerprint read of byte 0 misses (3 tries).
     bus.core()
         .inject(FaultRule::new("smbus.read.0x70.0xA0", Fault::IoError).times(3));
-    let first = dev.set_frame(&frame);
+    assert!(dev.set_frame(&frame).is_err());
     // The same frame again, bus healthy.
     dev.set_frame(&frame).unwrap();
     let st = bus.ene_state(0x70).unwrap();
-    assert!(
-        first.is_err() || (st.active.direct && st.direct_colors == frame),
-        "frame reported as shown but the stick never got it: first={first:?}, {st:?}"
-    );
+    assert!(st.active.direct && st.direct_colors == frame, "{st:?}");
+}
+
+#[test]
+fn a_frame_cut_short_is_sent_again_in_full() {
+    let (ram, bus, modules) = one_stick_ram();
+    let mut dev = RamRgbDevice::from_test_modules(Arc::new(ram), modules);
+    dev.set_frame(&[RED; 8]).unwrap();
+    // The change to blue stops half-way: some LEDs are blue, some red.
+    bus.core()
+        .inject(FaultRule::new("smbus.write.0x70.0x01", Fault::IoError).after(5));
+    assert!(dev.set_frame(&[BLUE; 8]).is_err());
+    dev.set_frame(&[BLUE; 8]).unwrap();
+    let st = bus.ene_state(0x70).unwrap();
+    assert_eq!(st.direct_colors, [BLUE; 8]);
 }
 
 #[test]
@@ -693,6 +710,22 @@ fn effects_apply_on_controllers_that_read_back_latched_values() {
         "reported {res:?} but shows {shown:?}"
     );
     assert_eq!(bus.catastrophes(), Vec::<Catastrophe>::new());
+}
+
+/// Going through the other ports takes seconds on a real board.
+#[test]
+fn the_search_stops_once_every_installed_stick_is_found() {
+    let kit = || vec![EneStick::v2(0).at(0x70), EneStick::v2(1).at(0x71)];
+    let (backend, bus) = sim_ram_bench(&sticks(kit()));
+    assert_eq!(backend.probe().modules.len(), 2);
+    assert_eq!(bus.st().port, 0, "both sticks are on the first port");
+
+    let (backend, bus) = sim_ram_bench(&SimSmbusSpec {
+        installed_dimms: Some(4),
+        ..sticks(kit())
+    });
+    assert_eq!(backend.probe().modules.len(), 2);
+    assert_eq!(bus.st().port, 2, "looks everywhere for the other two");
 }
 
 /// Seen on real hardware (2026-12-27): one of the two sticks stayed silent for longer than the

@@ -21,11 +21,6 @@ pub const fn univ_sub_byte(sub_id: u8, tio_slot: u8) -> u8 {
     (sub_id & 0x3F) | ((tio_slot & 0x03) << 6)
 }
 
-/// Decode `(sub_id, tio_slot)` from byte 1 of a Universal response.
-pub const fn split_univ_sub_byte(b: u8) -> (u8, u8) {
-    (b & 0x3F, (b & 0xC0) >> 6)
-}
-
 fn univ_buf(report_id: u8, sub_id: u8, tio_slot: u8) -> [u8; 64] {
     let mut b = [0u8; 64];
     b[0] = report_id;
@@ -92,16 +87,6 @@ pub fn univ_set_game_mode_bits_pkt(
     b
 }
 
-/// Universal `0x30` game mode / Win-lock convenience wrapper.
-pub fn univ_set_game_mode_pkt(
-    tio_slot: u8,
-    profile_mask: u16,
-    enabled: bool,
-    win_lock: bool,
-) -> [u8; 64] {
-    univ_set_game_mode_bits_pkt(tio_slot, profile_mask, enabled, u8::from(win_lock))
-}
-
 /// Convert Hz to Universal `PollingRates` wire code.
 pub const fn univ_polling_code(hz: u16) -> u8 {
     match hz {
@@ -163,16 +148,6 @@ pub fn univ_set_mouse_sensor_full_pkt(
     b[6] = u8::from(angle_tune != 0);
     b[7] = if lod_2mm { 2 } else { 0 };
     b
-}
-
-/// Universal `0x36` mouse sensor configuration (angle snapping + lift-off distance).
-pub fn univ_set_mouse_sensor_pkt(
-    tio_slot: u8,
-    profile_mask: u16,
-    angle_snapping: bool,
-    lod_2mm: bool,
-) -> [u8; 64] {
-    univ_set_mouse_sensor_full_pkt(tio_slot, profile_mask, angle_snapping, 0, lod_2mm)
 }
 
 /// Convert signed degree choice (`"-30"`, `"-10"`, `"0"`, `"15"`, `"30"`) to `AngleTunes` byte.
@@ -349,26 +324,6 @@ pub fn univ_set_generic_audio_full_pkt(tio_slot: u8, cfg: &UnivAudioConfig) -> [
     b[14] = cfg.mic_eq_idx;
     b[15] = u8::from(cfg.reverse_light);
     b
-}
-
-/// Universal `0x60` generic audio settings (`mic_mute`, `sidetone`, `eq_idx`) convenience helper.
-pub fn univ_set_generic_audio_pkt(
-    tio_slot: u8,
-    mic_muted: bool,
-    sidetone_on: bool,
-    sidetone_pct: u8,
-    playback_eq_idx: u8,
-) -> [u8; 64] {
-    univ_set_generic_audio_full_pkt(
-        tio_slot,
-        &UnivAudioConfig {
-            mic_muted,
-            sidetone_on,
-            sidetone_pct,
-            playback_eq_idx,
-            ..UnivAudioConfig::default()
-        },
-    )
 }
 
 /// Standard 10-band EQ center frequencies used by NGENUITY headsets (Hz).
@@ -943,10 +898,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn universal_tio_sub_byte_roundtrips_slot_and_cmd() {
+    fn universal_tio_sub_byte_holds_slot_and_cmd() {
         let sub = univ_sub_byte(0x02, 2);
         assert_eq!(sub, 0x82);
-        assert_eq!(split_univ_sub_byte(sub), (0x02, 2));
     }
 
     #[test]
@@ -972,7 +926,7 @@ mod tests {
 
     #[test]
     fn universal_sensor_and_sleep_match_protocol() {
-        let s = univ_set_mouse_sensor_pkt(1, 1, true, true);
+        let s = univ_set_mouse_sensor_full_pkt(1, 1, true, 0, true);
         assert_eq!(s[0], 0x36);
         assert_eq!(s[1], 0x41);
         assert_eq!(s[4], 1);

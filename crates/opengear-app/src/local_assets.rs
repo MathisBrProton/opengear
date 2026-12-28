@@ -1,4 +1,5 @@
 use flate2::read::ZlibDecoder;
+use opengear_core::driver::{DeviceInfo, DeviceKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -20,6 +21,13 @@ pub struct LocalVariant {
     pub id: String,
     pub label: String,
     pub asset_url: String,
+}
+
+/// What the UI needs to draw one device from its vendor's own pictures.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DevicePhotos {
+    pub variants: Vec<LocalVariant>,
+    pub markers: Vec<ButtonMarkerCoord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,11 +65,6 @@ impl ParsedBatteryModel {
 pub struct LocalAssetSummary {
     pub lghub_depot_found: bool,
     pub icue_devices_found: bool,
-    pub mouse_variants: Vec<LocalVariant>,
-    pub mouse_markers: Vec<ButtonMarkerCoord>,
-    pub mouse_aspect_ratio: Option<f32>,
-    pub headset_variants: Vec<LocalVariant>,
-    pub k70_images: Vec<LocalVariant>,
     pub battery_models_count: usize,
     pub blue_voice_presets: Vec<String>,
 }
@@ -77,7 +80,6 @@ pub struct LocalAssetCatalog {
     blobs: HashMap<String, (Vec<u8>, &'static str)>,
     pub mouse_variants: Vec<LocalVariant>,
     pub mouse_markers: Vec<ButtonMarkerCoord>,
-    pub mouse_aspect_ratio: Option<f32>,
     pub headset_variants: Vec<LocalVariant>,
     pub k70_images: Vec<LocalVariant>,
     pub battery_models: Vec<ParsedBatteryModel>,
@@ -132,13 +134,40 @@ impl LocalAssetCatalog {
         LocalAssetSummary {
             lghub_depot_found: self.lghub_depot.is_some(),
             icue_devices_found: self.icue_devices_dir.is_some(),
-            mouse_variants: self.mouse_variants.clone(),
-            mouse_markers: self.mouse_markers.clone(),
-            mouse_aspect_ratio: self.mouse_aspect_ratio,
-            headset_variants: self.headset_variants.clone(),
-            k70_images: self.k70_images.clone(),
             battery_models_count: self.battery_models.len(),
             blue_voice_presets: self.blue_voice_presets.clone(),
+        }
+    }
+
+    /// Official pictures of a device and the position of its buttons on them (empty when the
+    /// vendor's software is not installed or does not know this model). `ansi`: US keyboard.
+    pub fn photos_of(&self, info: &DeviceInfo, ansi: bool) -> DevicePhotos {
+        let vendor = info.vendor.to_ascii_lowercase();
+        let model = info.model.to_ascii_lowercase();
+        let is = |v: &str, m: &str| vendor.contains(v) && model.contains(m);
+        match info.kind {
+            DeviceKind::Mouse if is("logitech", "pro x") => DevicePhotos {
+                variants: self.mouse_variants.clone(),
+                markers: self.mouse_markers.clone(),
+            },
+            DeviceKind::Headset if is("logitech", "pro x") => DevicePhotos {
+                variants: self.headset_variants.clone(),
+                markers: Vec::new(),
+            },
+            DeviceKind::Keyboard if is("corsair", "k70") => {
+                let wanted = if ansi { "na" } else { "fr" };
+                let find = |id: &str| self.k70_images.iter().find(|v| v.id == id);
+                DevicePhotos {
+                    variants: find(wanted)
+                        .or_else(|| find("thumb"))
+                        .or(self.k70_images.first())
+                        .cloned()
+                        .into_iter()
+                        .collect(),
+                    markers: Vec::new(),
+                }
+            }
+            _ => DevicePhotos::default(),
         }
     }
 
@@ -174,9 +203,6 @@ impl LocalAssetCatalog {
             {
                 let w = img["origin"]["width"].as_f64().unwrap_or(1388.0) as f32;
                 let h = img["origin"]["height"].as_f64().unwrap_or(2791.0) as f32;
-                if w > 0.0 && h > 0.0 {
-                    self.mouse_aspect_ratio = Some(w / h);
-                }
                 if let Some(assigns) = img["assignments"].as_array() {
                     for a in assigns {
                         let slot = a["slotId"].as_str().unwrap_or("").to_string();
@@ -402,7 +428,7 @@ pub fn parse_qt_rcc(data: &[u8]) -> HashMap<String, Vec<u8>> {
         Some(String::from_utf16_lossy(&units))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // recursive walk: the slices of the file and the output map, always passed on as is
     fn walk(
         data: &[u8],
         tree_off: usize,
@@ -552,6 +578,40 @@ mod tests {
     use super::*;
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write;
+
+    #[test]
+    fn a_device_only_gets_the_pictures_of_its_own_model() {
+        use opengear_core::driver::Connection;
+        let photo = |id: &str| LocalVariant {
+            id: id.into(),
+            label: id.into(),
+            asset_url: format!("/local-asset/{id}"),
+        };
+        let cat = LocalAssetCatalog {
+            mouse_variants: vec![photo("black"), photo("white")],
+            k70_images: vec![photo("fr"), photo("na")],
+            ..Default::default()
+        };
+        let ids = |vendor: &str, model: &str, kind, ansi| -> Vec<String> {
+            let info = DeviceInfo {
+                id: "x".into(),
+                vendor: vendor.into(),
+                model: model.into(),
+                kind,
+                connection: Connection::Usb,
+                firmware: None,
+            };
+            let photos = cat.photos_of(&info, ansi);
+            photos.variants.into_iter().map(|v| v.id).collect()
+        };
+        let mouse = DeviceKind::Mouse;
+        assert_eq!(ids("Logitech", "PRO X Wireless", mouse, false).len(), 2);
+        assert!(ids("Corsair", "M75", mouse, false).is_empty());
+        let k70 = "CORSAIR K70 RGB TKL";
+        assert_eq!(ids("Corsair", k70, DeviceKind::Keyboard, false), ["fr"]);
+        assert_eq!(ids("Corsair", k70, DeviceKind::Keyboard, true), ["na"]);
+        assert!(ids("Razer", "Huntsman", DeviceKind::Keyboard, true).is_empty());
+    }
 
     #[test]
     fn find_latest_depot_in_sorts_numerically() {

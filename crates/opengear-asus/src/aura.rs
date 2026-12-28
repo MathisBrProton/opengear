@@ -1,14 +1,16 @@
 use anyhow::Context;
-use hidapi::{HidApi, HidDevice};
+use hidapi::HidDevice;
 use opengear_core::Rgb;
 use opengear_core::driver::{
     Connection, Device, DeviceInfo, DeviceKind, DeviceStatus, Driver, Setting, Value,
 };
 use opengear_core::lighting::{
-    EffectParams, EffectRequest, HardwareEffect, Lighting, Zone, ZoneKind,
+    EffectParams, EffectRequest, FrameSink, HardwareEffect, Lighting, Zone, ZoneKind,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::CString;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use thiserror::Error;
 use tracing::{debug, info};
 
@@ -194,11 +196,61 @@ impl AuraIo for HidDevice {
     }
 }
 
+/// The controller, shared with the thread that streams frames.
+#[derive(Clone)]
+struct SharedIo(Arc<Mutex<Box<dyn AuraIo>>>);
+
+impl SharedIo {
+    fn new(dev: Box<dyn AuraIo>) -> Self {
+        Self(Arc::new(Mutex::new(dev)))
+    }
+
+    fn write(&self, data: &[u8]) -> Result<usize, hidapi::HidError> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).write(data)
+    }
+}
+
 pub struct AuraMainboardController {
-    dev: Box<dyn AuraIo>,
+    dev: SharedIo,
     pub info: AuraMainboardInfo,
     channel_direct: Vec<bool>,
     last_hw_effects: Vec<Option<(AuraHwMode, Rgb)>>,
+}
+
+/// Streams Direct frames. One packet takes about 5.5 ms on the bus, and each channel has its own:
+/// the channels whose colours did not change are left out.
+struct AuraSink {
+    dev: SharedIo,
+    /// `(direct channel, LED count, colours shown)`.
+    channels: Vec<(u8, usize, Vec<Rgb>)>,
+}
+
+impl FrameSink for AuraSink {
+    fn show(&mut self, colors: &[Rgb]) -> anyhow::Result<Duration> {
+        let mut rest = colors;
+        for (channel, led_count, shown) in &mut self.channels {
+            let (now, after) = rest.split_at((*led_count).min(rest.len()));
+            rest = after;
+            if shown.as_slice() == now {
+                continue;
+            }
+            // Unknown until every packet is through.
+            shown.clear();
+            for pkt in build_direct_packets(*channel, now) {
+                self.dev
+                    .write(&pkt)
+                    .context("Envoi trame Direct ASUS Aura")?;
+            }
+            shown.extend_from_slice(now);
+        }
+        Ok(Duration::ZERO)
+    }
+
+    fn forget(&mut self) {
+        for (_, _, shown) in &mut self.channels {
+            shown.clear();
+        }
+    }
 }
 
 /// Build the 65-byte Aura Direct packets for `colors`, splitting cleanly at LED 256 so a single
@@ -248,7 +300,7 @@ pub(crate) fn build_direct_packets(direct_channel: u8, colors: &[Rgb]) -> Vec<[u
 
 impl AuraMainboardController {
     pub fn connect() -> Result<Self, AuraError> {
-        let api = HidApi::new()?;
+        let api = opengear_core::hid_devices()?;
 
         let found = api
             .device_list()
@@ -357,7 +409,7 @@ impl AuraMainboardController {
         );
 
         let mut ctrl = Self {
-            dev,
+            dev: SharedIo::new(dev),
             info,
             channel_direct: vec![false; channel_count],
             last_hw_effects: vec![None; channel_count],
@@ -565,11 +617,6 @@ impl AuraMainboardController {
         Ok(())
     }
 
-    /// True while at least one controller channel is in software Direct mode.
-    pub fn is_in_direct_mode(&self) -> bool {
-        self.channel_direct.iter().any(|&d| d)
-    }
-
     pub fn enter_direct_mode(&mut self) -> Result<(), AuraError> {
         for i in 0..self.info.channels.len() {
             if self.channel_direct.get(i).copied().unwrap_or(false) {
@@ -619,11 +666,46 @@ impl AuraMainboardController {
         Ok(())
     }
 
+    /// Switch every channel to Direct upfront before writing CMD_DIRECT packets: sending
+    /// CMD_EFFECT(Direct) for ch_1..ch_3 after CMD_DIRECT(ch_0) can disturb MainboardFixed (logo)
+    /// output on AULA3-AR32 MCUs.
+    fn enter_direct(&mut self) -> anyhow::Result<()> {
+        let mut transitioned = false;
+        for idx in 0..self.info.channels.len() {
+            if !self.channel_direct[idx] {
+                let eff_ch = self.info.channels[idx].effect_channel;
+                self.send_effect_cmd(eff_ch, AuraHwMode::Direct, false)
+                    .context("Passage ASUS Aura en mode Direct")?;
+                self.channel_direct[idx] = true;
+                transitioned = true;
+            }
+        }
+        if transitioned {
+            // AULA3-AR32 MCUs clear their direct buffer and need a brief settle window after
+            // switching out of a hardware effect before accepting CMD_DIRECT color packets.
+            #[cfg(not(test))]
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        Ok(())
+    }
+
+    fn sink(&self) -> AuraSink {
+        AuraSink {
+            dev: self.dev.clone(),
+            channels: self
+                .info
+                .channels
+                .iter()
+                .map(|ch| (ch.direct_channel, ch.led_count, Vec::new()))
+                .collect(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_test_io(dev: Box<dyn AuraIo>, info: AuraMainboardInfo) -> Self {
         let count = info.channels.len();
         Self {
-            dev,
+            dev: SharedIo::new(dev),
             info,
             channel_direct: vec![false; count],
             last_hw_effects: vec![None; count],
@@ -710,7 +792,8 @@ impl Lighting for AuraMainboardController {
     }
 
     fn max_fps(&self) -> u8 {
-        30
+        // As much as the bus takes: about 45 with four channels changing, more with fewer.
+        60
     }
 
     fn hardware_effects(&self) -> Vec<HardwareEffect> {
@@ -763,42 +846,13 @@ impl Lighting for AuraMainboardController {
     }
 
     fn set_frame(&mut self, colors: &[Rgb]) -> anyhow::Result<()> {
-        // Switch every channel receiving software data into Direct upfront before writing
-        // CMD_DIRECT packets: sending CMD_EFFECT(Direct) for ch_1..ch_3 after CMD_DIRECT(ch_0)
-        // can disturb MainboardFixed (logo) output on AULA3-AR32 MCUs.
-        let mut transitioned = false;
-        let mut offset = 0usize;
-        let channel_count = self.info.channels.len();
-        let mut slices = Vec::with_capacity(channel_count);
-        for idx in 0..channel_count {
-            let count = self.info.channels[idx].led_count;
-            let end = (offset + count).min(colors.len());
-            let slice = &colors[offset..end];
-            offset = end;
-            slices.push(slice);
-            if !slice.is_empty() && !self.channel_direct.get(idx).copied().unwrap_or(false) {
-                let eff_ch = self.info.channels[idx].effect_channel;
-                self.send_effect_cmd(eff_ch, AuraHwMode::Direct, false)
-                    .context("Passage ASUS Aura en mode Direct")?;
-                if let Some(flag) = self.channel_direct.get_mut(idx) {
-                    *flag = true;
-                }
-                transitioned = true;
-            }
-        }
-        if transitioned {
-            // AULA3-AR32 MCUs clear their direct buffer and need a brief settle window after
-            // switching out of a hardware effect before accepting CMD_DIRECT color packets.
-            #[cfg(not(test))]
-            std::thread::sleep(std::time::Duration::from_millis(12));
-        }
-        for (idx, slice) in slices.into_iter().enumerate() {
-            if !slice.is_empty() {
-                self.send_channel_direct(idx, slice)
-                    .context("Envoi trame Direct ASUS Aura")?;
-            }
-        }
-        Ok(())
+        self.enter_direct()?;
+        self.sink().show(colors).map(drop)
+    }
+
+    fn open_sink(&mut self) -> anyhow::Result<Option<Box<dyn FrameSink>>> {
+        self.enter_direct()?;
+        Ok(Some(Box::new(self.sink())))
     }
 
     fn apply_hardware_effect(&mut self, req: &EffectRequest) -> anyhow::Result<()> {
@@ -947,7 +1001,7 @@ mod tests {
             speed: 1.5,
             ..Default::default()
         };
-        let t = 0.42f32;
+        let t = 0.42;
         old_ctrl.enter_direct_mode().unwrap();
         for (ch_idx, ch) in old_ctrl.info.channels.clone().iter().enumerate() {
             let leds: Vec<Rgb> = (0..ch.led_count)

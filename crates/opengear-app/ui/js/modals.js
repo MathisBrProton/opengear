@@ -170,10 +170,10 @@ export function riskOf(cmd, p = {}) {
       }
       return null;
     case "device_fan_set":
-      if (p.device !== "superio:mainboard" || p.target === "auto") return null;
+      if (p.target === "auto") return null;
       return {
         title: "Forcer la vitesse de ce ventilateur ?",
-        body: `Il tournera à ${num(p.target)} % : le BIOS ne le régule plus jusqu'à ce que tu repasses en automatique ou que tu redémarres.`,
+        body: `Il tournera à ${num(p.target)} % sans suivre la température, jusqu'à ce que tu repasses en automatique ou que tu fermes OpenGear.`,
         details: ["Une vitesse trop basse peut faire chauffer le composant refroidi (processeur, pompe…)."],
         confirm: "Forcer la vitesse",
       };

@@ -1,6 +1,6 @@
 import { ICONS, arr, clamp, esc, num, plural, safeHex } from "../utils.js";
 import { S, isExpert, local, placementOf } from "../state.js";
-import { effectSwatch } from "../rgb-preview.js";
+import { effectPositions, effectSwatch } from "../rgb-preview.js";
 import {
   advancedHint, deviceSettings, emptyState, masterItem, pageHeader, paneTabs, renderKeyboard, seg, settingRow, sliderRow,
   subtabs, sw, swatches, switchRow,
@@ -315,7 +315,11 @@ function lightingDevicesView(devs) {
     body = `
       ${zone.resizable ? sliderRow("Nombre de LEDs", { min: zone.resizable[0], max: zone.resizable[1], step: 1, value: count, input: "label", change: "lgt-resize-zone", data: { devId: id, zoneId: zone.id, fmt: "leds" }, display: `${count} LEDs` }) : ""}
       ${zones.length > 1 ? renderOverrideEditor(id, zone.id, l.hardware_effects, (cfg.zones && cfg.zones[zone.id]) || null) : ""}`;
-  } else body = renderOverrideEditor(id, null, l.hardware_effects, cfg.mode);
+  } else {
+    body = renderOverrideEditor(id, null, l.hardware_effects, cfg.mode);
+    // Effects run by the device itself have their own direction.
+    if (["global", "software"].includes((cfg.mode && cfg.mode.mode) || "global")) body += flowRow(d);
+  }
   const standalone = !cfg.enabled && target !== "settings"
     ? `<div class="note">OpenGear ne touche pas à cet appareil : il garde son propre éclairage. Active « Piloté par OpenGear » pour appliquer ces réglages.</div>` : "";
 
@@ -345,6 +349,21 @@ function lightingDevicesView(devs) {
     ${advancedHint("L'enregistrement permanent en mémoire flash / EEPROM des effets matériels est disponible en mode Expert.")}`;
 }
 
+/** Which way the effects cross this device. Nothing to choose with a single LED per zone. */
+function flowRow(d) {
+  if (!arr(d.lighting.zones).some((z) => arr(z.leds).length > 1)) return "";
+  const cur = placementOf(d.info.id).flow || "auto";
+  const flows = [["auto", "Automatique"], ["across", "Horizontal"], ["up", "Vers le haut"], ["down", "Vers le bas"]];
+  return `
+    <div>
+      ${settingRow("Sens de l'effet", `
+        <select class="og-select" data-change="effect-flow" data-dev-id="${esc(d.info.id)}" aria-label="Sens de l'effet">
+          ${flows.map(([id, label]) => `<option value="${id}" ${id === cur ? "selected" : ""}>${label}</option>`).join("")}
+        </select>`)}
+      <div class="set-help">Pour les effets qui se déplacent : vagues, arc-en-ciel, dégradé…</div>
+    </div>`;
+}
+
 function lightingCanvas(devs) {
   const selectedId = devs.some((d) => d.info.id === local.canvasSelectedId) ? local.canvasSelectedId : devs[0].info.id;
   local.canvasSelectedId = selectedId;
@@ -366,10 +385,10 @@ function lightingCanvas(devs) {
             const dots = [];
             arr(d.lighting.zones).forEach((z) => {
               const step = Math.max(1, Math.floor(arr(z.leds).length / 40));
+              const at = effectPositions(z, pl, effectParams(S.config.profile.rgb.kind).sideways);
               for (let i = 0; i < arr(z.leds).length; i += step) {
                 const led = z.leds[i];
-                const cx = clamp(pl.x + led.x * pl.width, 0, 1);
-                const cy = clamp(pl.y + led.y * pl.height, 0, 1);
+                const [cx, cy] = at[i];
                 dots.push(`<span class="canvas-led" data-code="${esc(led.key_code || "")}" data-cx="${cx.toFixed(3)}" data-cy="${cy.toFixed(3)}" style="left:${(led.x * 100).toFixed(1)}%;top:${(led.y * 100).toFixed(1)}%"></span>`);
               }
             });
@@ -394,6 +413,7 @@ function lightingCanvas(devs) {
           ${coord("Largeur", "width", 5, 100, Math.round(selPl.width * 100), "pct100")}
           ${coord("Hauteur", "height", 5, 100, Math.round(selPl.height * 100), "pct100")}
         </div>
+        ${flowRow(selDev)}
         <button type="button" class="btn btn-sm btn-secondary" data-act="canvas-reset" data-dev-id="${esc(selectedId)}">Occuper tout l'espace</button>
       </section>
     </div>`;

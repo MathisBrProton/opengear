@@ -596,47 +596,6 @@ impl LogitechKeyboard {
         self.info.power_saving_minutes = Some(minutes);
         Ok(())
     }
-
-    /// Fill all keys via `0x8080` PerKeyLighting v0 (`fn 4` SetAllKeysToColor + `fn 5` Flush).
-    pub fn set_all_per_key_color(&mut self, color: Rgb) -> Result<(), HidppError> {
-        self.transport.request_feature(
-            FEAT_PER_KEY_LIGHTING,
-            0x40,
-            &[0x00, 0x00, color.r, color.g, color.b],
-        )?;
-        self.transport
-            .request_feature(FEAT_PER_KEY_LIGHTING, 0x50, &[0x00])?;
-        Ok(())
-    }
-
-    /// Set per-key colors via `0x8081` PerKeyLighting v1 (`fn 1` batches of 4 tuples + `fn 7` FrameEnd).
-    pub fn set_per_key_batch(&mut self, keys: &[(u8, Rgb)]) -> Result<(), HidppError> {
-        if self
-            .transport
-            .get_feature_index(FEAT_PER_KEY_LIGHTING_V1)
-            .is_none()
-        {
-            return Err(HidppError::UnsupportedFeature(FEAT_PER_KEY_LIGHTING_V1));
-        }
-        for chunk in keys.chunks(4) {
-            let mut params = [0xFFu8; 16];
-            for (i, &(key_id, col)) in chunk.iter().enumerate() {
-                let off = i * 4;
-                params[off] = key_id;
-                params[off + 1] = col.r;
-                params[off + 2] = col.g;
-                params[off + 3] = col.b;
-            }
-            self.transport
-                .request_feature(FEAT_PER_KEY_LIGHTING_V1, 0x10, &params)?;
-        }
-        self.transport.request_feature(
-            FEAT_PER_KEY_LIGHTING_V1,
-            0x70,
-            &[0x01, 0x00, 0x00, 0x00, 0x00],
-        )?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]

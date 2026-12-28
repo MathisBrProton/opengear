@@ -216,14 +216,14 @@ impl RamRgbBackend for AsusWmiRamBackend {
 
     fn apply_direct(
         &self,
-        frames: &[(&EneRamModule, &[opengear_core::Rgb], bool)],
+        frames: &[opengear_mainboard::ene::DirectFrame],
     ) -> Result<Option<usize>> {
         #[cfg(windows)]
         {
             let n = imp::for_each(
                 frames,
-                |t| t.0,
-                |bus, (m, cols, enter)| opengear_mainboard::ene::apply_direct(bus, m, cols, *enter),
+                |f| f.module,
+                |bus, f| opengear_mainboard::ene::apply_direct(bus, f),
             )?;
             Ok(Some(n))
         }

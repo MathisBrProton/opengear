@@ -357,8 +357,8 @@ function inputMouse() {
 
 function mouseStage(dev, buttons, btnCount) {
   const id = dev.info.id;
-  const imgInfo = mouseImage();
-  const markers = arr(S.local_assets.mouse_markers);
+  const imgInfo = mouseImage(dev);
+  const markers = arr(dev.photos && dev.photos.markers);
   const sel = local.btnSel[id] || 0;
   const proj = (idx, fx, fy) => {
     if (!imgInfo.official || !markers[idx]) return { px: fx, py: fy };

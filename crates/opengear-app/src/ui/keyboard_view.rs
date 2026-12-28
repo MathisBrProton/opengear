@@ -180,12 +180,12 @@ impl KeyboardView {
         }
     }
 
-    /// Normalised centre (0..1) of the key bound to `id`, for position-based effects.
-    pub(crate) fn norm_center(&self, id: &str) -> Option<(f32, f32)> {
-        self.keys
-            .iter()
-            .find(|k| k.id.is_some_and(|kid| kid.eq_ignore_ascii_case(id)))
-            .map(|k| self.norm(k))
+    /// Normalised centre (0..1) of every key bound to an id, for position-based effects.
+    pub(crate) fn key_centers(&self) -> Vec<(String, (f32, f32))> {
+        let named = self.keys.iter().filter_map(|k| Some((k.id?, k)));
+        named
+            .map(|(id, k)| (id.to_string(), self.norm(k)))
+            .collect()
     }
 
     fn norm(&self, k: &KeyView) -> (f32, f32) {
@@ -225,6 +225,11 @@ impl KeyboardView {
 mod tests {
     use super::*;
 
+    fn center(v: &KeyboardView, key: &str) -> Option<(f32, f32)> {
+        let found = v.key_centers().into_iter().find(|(id, _)| id == key);
+        found.map(|(_, at)| at)
+    }
+
     #[test]
     fn generic_board_follows_config_and_every_real_key_is_bindable() {
         let cfg = AppConfig {
@@ -244,7 +249,7 @@ mod tests {
             );
             assert!(k.led_index.is_none());
         }
-        let esc = v.norm_center("ESC").unwrap();
+        let esc = center(&v, "ESC").unwrap();
         assert!(esc.0 < 0.1 && esc.1 < 0.2);
     }
 

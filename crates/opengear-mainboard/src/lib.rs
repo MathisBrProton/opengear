@@ -7,6 +7,7 @@
 pub mod cpu_temp;
 pub mod ene;
 pub mod ram;
+mod ram_stream;
 pub mod sensors;
 /// Simulated SMBus / ENE RAM bench for the lab; never in release builds.
 #[cfg(any(test, feature = "sim"))]

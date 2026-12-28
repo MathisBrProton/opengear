@@ -8,5 +8,4 @@ description = "SteelSeries HID peripherals (experimental, clean-room implementat
 [dependencies]
 anyhow.workspace = true
 hidapi.workspace = true
-tracing.workspace = true
 opengear-core.workspace = true

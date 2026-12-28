@@ -32,38 +32,19 @@ pub const REPORT90_WIRE_LEN: usize = 91;
 /// Maximum argument bytes inside a 90-byte report (`offsets 8..=87`).
 pub const REPORT90_MAX_ARGS: usize = 80;
 
-/// 320-byte ARGB frame payload length (excluding leading HID report ID byte).
-pub const ARGB_PAYLOAD_LEN: usize = 320;
-/// 321-byte hidapi feature buffer length for ARGB channel frames.
-pub const ARGB_WIRE_LEN: usize = 321;
-/// Maximum LEDs per ARGB controller channel supported by the wire protocol.
-pub const ARGB_CHANNEL_LEDS: usize = 80;
-
-/// 37-byte Kraken 1st-gen output/input report length (including report ID `0x04` / `0x05`).
-pub const KRAKEN_REPORT_LEN: usize = 37;
-
 /// Response status codes inside a 90-byte Razer report (`payload[0]`).
 pub mod status {
     pub const NEW: u8 = 0x00;
     pub const BUSY: u8 = 0x01;
     pub const SUCCESS: u8 = 0x02;
     pub const FAILURE: u8 = 0x03;
-    pub const TIMEOUT: u8 = 0x04;
-    pub const NOT_SUPPORTED: u8 = 0x05;
 }
 
 /// Logical LED IDs passed to Razer effect and brightness commands.
 pub mod led_id {
     pub const ZERO: u8 = 0x00;
-    pub const SCROLL_WHEEL: u8 = 0x01;
-    pub const BATTERY: u8 = 0x03;
-    pub const LOGO: u8 = 0x04;
     pub const BACKLIGHT: u8 = 0x05;
-    pub const MACRO: u8 = 0x07;
     pub const GAME_MODE: u8 = 0x08;
-    pub const RIGHT_SIDE: u8 = 0x10;
-    pub const LEFT_SIDE: u8 = 0x11;
-    pub const ARGB_BASE: u8 = 0x1A; // 0x1A..=0x1F for channels 1..=6
 }
 
 /// Direction values for Razer wave effects (`Extended` and `Standard`).
@@ -324,10 +305,6 @@ pub fn parse_serial(resp: &RzReport) -> String {
         .to_string()
 }
 
-pub fn cmd_get_device_mode(tx_id: u8) -> RzReport {
-    RzReport::new(tx_id, 0x02, 0x00, 0x84)
-}
-
 /// Mode write (`0x00/0x04`). Caller must restrict software mode (`0x03`) to PIDs `0F26/0F07/0068`.
 pub fn cmd_set_device_mode(tx_id: u8, mode: u8) -> RzReport {
     RzReport::new(tx_id, 0x02, 0x00, 0x04).with_args(&[mode, 0x00])
@@ -353,34 +330,6 @@ pub fn parse_keyboard_layout(layout_code: u8) -> PhysicalLayout {
         2..=4 | 6 | 7 | 9 | 13..=19 => PhysicalLayout::Iso,
         _ => PhysicalLayout::Ansi,
     }
-}
-
-pub fn cmd_get_wireless_paired(tx_id: u8) -> RzReport {
-    RzReport::new(tx_id, 0x50, 0x00, 0xBF)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PairedWirelessDevice {
-    pub connected: bool,
-    pub pid: u16,
-}
-
-/// Parse `0x00/0xBF` wireless receiver slot records (`[count, (connected, pid_hi, pid_lo)*]`).
-pub fn parse_wireless_paired(resp: &RzReport) -> Vec<PairedWirelessDevice> {
-    if resp.status != status::SUCCESS {
-        return Vec::new();
-    }
-    let count = (resp.args[0] as usize).min((REPORT90_MAX_ARGS - 1) / 3);
-    let mut out = Vec::new();
-    for i in 0..count {
-        let base = 1 + 3 * i;
-        let connected = resp.args[base] == 1;
-        let pid = u16::from_be_bytes([resp.args[base + 1], resp.args[base + 2]]);
-        if pid != 0xFFFF && pid != 0x0000 {
-            out.push(PairedWirelessDevice { connected, pid });
-        }
-    }
-    out
 }
 
 // ---------- Extended Matrix (Class 0x0F) builders (§2.6) ----------
@@ -600,17 +549,6 @@ pub fn parse_ext_effects(resp: &RzReport) -> Vec<u8> {
     resp.args[1..end].to_vec()
 }
 
-pub fn cmd_ext_argb_sizes(tx_id: u8, sizes: &[u8; 6]) -> RzReport {
-    let mut args = [0u8; 13];
-    args[0] = 0x06;
-    for (i, &size) in sizes.iter().enumerate() {
-        let sz = size.min(ARGB_CHANNEL_LEDS as u8);
-        args[1 + 2 * i] = if sz > 0 { 0x19 } else { (i + 1) as u8 };
-        args[1 + 2 * i + 1] = sz;
-    }
-    RzReport::new(tx_id, 0x0D, 0x0F, 0x08).with_args(&args)
-}
-
 // ---------- Standard / Linear Matrix (Class 0x03) builders (§2.7) ----------
 
 pub fn cmd_std_frame_row(tx_id: u8, row: u8, start_col: u8, colors: &[Rgb]) -> RzReport {
@@ -653,25 +591,12 @@ pub fn cmd_std_brightness(tx_id: u8, led: u8, brightness: u8) -> RzReport {
     RzReport::new(tx_id, 0x03, 0x03, 0x03).with_args(&[VARSTORE_NONE, led, brightness])
 }
 
-pub fn cmd_std_led_color(tx_id: u8, led: u8, c: Rgb) -> RzReport {
-    RzReport::new(tx_id, 0x05, 0x03, 0x01).with_args(&[VARSTORE_NONE, led, c.r, c.g, c.b])
-}
-
-/// Legacy single-LED effect (`0 = static`, `2 = breath`, `4 = spectrum`, capped at `5`).
-pub fn cmd_std_led_effect(tx_id: u8, led: u8, effect: u8) -> RzReport {
-    RzReport::new(tx_id, 0x03, 0x03, 0x02).with_args(&[VARSTORE_NONE, led, effect.min(5)])
-}
-
 pub fn cmd_std_matrix_enable_frame(tx_id: u8) -> RzReport {
     RzReport::new(tx_id, 0x02, 0x03, 0x0A).with_args(&[0x05, VARSTORE_NONE])
 }
 
 pub fn cmd_std_matrix_off(tx_id: u8) -> RzReport {
     RzReport::new(tx_id, 0x01, 0x03, 0x0A).with_args(&[0x00])
-}
-
-pub fn cmd_std_matrix_wave(tx_id: u8, dir: WaveDirection) -> RzReport {
-    RzReport::new(tx_id, 0x02, 0x03, 0x0A).with_args(&[0x01, dir as u8])
 }
 
 pub fn cmd_std_matrix_breath_1(tx_id: u8, c: Rgb) -> RzReport {
@@ -697,115 +622,8 @@ pub fn cmd_std_matrix_static(tx_id: u8, c: Rgb) -> RzReport {
 
 // ---------- ARGB Controller 320-byte frame report (§6) ----------
 
-/// Build the 321-byte feature report (`0x00` report ID + 320-byte ARGB frame) for channel `0..=5`.
-pub fn build_argb_channel_report(channel: u8, leds: &[Rgb]) -> [u8; ARGB_WIRE_LEN] {
-    let mut wire = [0u8; ARGB_WIRE_LEN];
-    wire[0] = 0x00; // HID report ID
-    wire[1] = if channel >= 5 { 0x84 } else { 0x04 };
-    wire[2] = channel;
-    wire[3] = channel;
-    wire[4] = 0x00;
-    wire[5] = (ARGB_CHANNEL_LEDS - 1) as u8; // always 79 per protocol note
-    for (i, rgb) in leds.iter().take(ARGB_CHANNEL_LEDS).enumerate() {
-        let off = 6 + i * 3;
-        wire[off] = rgb.r;
-        wire[off + 1] = rgb.g;
-        wire[off + 2] = rgb.b;
-    }
-    wire
-}
-
 // ---------- Kraken 1st Generation 37-byte Output/Input reports (§7) ----------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KrakenAddresses {
-    pub mode: u16,
-    pub custom: u16,
-    pub breath_1: u16,
-    pub breath_2: Option<u16>,
-    pub breath_3: Option<u16>,
-}
-
-pub const KRAKEN_CHROMA_ADDRS: KrakenAddresses = KrakenAddresses {
-    mode: 0x1008,
-    custom: 0x1189,
-    breath_1: 0x15DE,
-    breath_2: None,
-    breath_3: None,
-};
-
-pub const KRAKEN_V2_ADDRS: KrakenAddresses = KrakenAddresses {
-    mode: 0x172D,
-    custom: 0x1189,
-    breath_1: 0x1741,
-    breath_2: Some(0x1745),
-    breath_3: Some(0x174D),
-};
-
 pub mod kraken_mode_bits {
-    pub const OFF: u8 = 0x00;
-    pub const ON_STATIC: u8 = 0x01;
     pub const SPECTRUM: u8 = 0x05; // bits 0, 2
-    pub const BREATH_1: u8 = 0x0B; // bits 0, 1, 3
-    pub const BREATH_2: u8 = 0x19; // bits 0, 3, 4
-    pub const BREATH_3: u8 = 0x29; // bits 0, 3, 5
-}
-
-pub fn kraken_write_report(addr: u16, data: &[u8]) -> [u8; KRAKEN_REPORT_LEN] {
-    let mut buf = [0u8; KRAKEN_REPORT_LEN];
-    let len = data.len().min(32);
-    buf[0] = 0x04;
-    buf[1] = 0x40;
-    buf[2] = len as u8;
-    buf[3] = (addr >> 8) as u8;
-    buf[4] = (addr & 0xFF) as u8;
-    buf[5..5 + len].copy_from_slice(&data[..len]);
-    buf
-}
-
-pub fn kraken_read_report(addr: u16, len: u8) -> [u8; KRAKEN_REPORT_LEN] {
-    let mut buf = [0u8; KRAKEN_REPORT_LEN];
-    buf[0] = 0x04;
-    buf[1] = 0x20;
-    buf[2] = len.min(32);
-    buf[3] = (addr >> 8) as u8;
-    buf[4] = (addr & 0xFF) as u8;
-    buf
-}
-
-pub fn kraken_read_firmware(io: &mut dyn RazerIo) -> Result<Option<String>> {
-    io.write(&kraken_read_report(0x0030, 2))?;
-    let mut buf = [0u8; KRAKEN_REPORT_LEN];
-    let n = io.read_timeout(&mut buf, 100)?;
-    if n >= 4 && buf[0] == 0x05 {
-        Ok(Some(format!("v{}.{}", buf[2], buf[3])))
-    } else {
-        Ok(None)
-    }
-}
-
-pub fn kraken_read_serial(io: &mut dyn RazerIo) -> Result<Option<String>> {
-    io.write(&kraken_read_report(0x7F00, 0x16))?;
-    let mut buf = [0u8; KRAKEN_REPORT_LEN];
-    let n = io.read_timeout(&mut buf, 100)?;
-    if n >= 23 && buf[0] == 0x05 {
-        let s: String = buf[1..23]
-            .iter()
-            .map(|&b| {
-                if (0x1E..=0x7E).contains(&b) {
-                    b as char
-                } else {
-                    ' '
-                }
-            })
-            .collect();
-        let trimmed = s.trim().to_string();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(trimmed))
-        }
-    } else {
-        Ok(None)
-    }
 }

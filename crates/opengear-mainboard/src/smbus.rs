@@ -78,8 +78,18 @@ impl SmbusController {
 #[cfg(windows)]
 mod pawnio_bus {
     use super::{SmbusBus, SmbusController};
-    use anyhow::Result;
+    use anyhow::{Context, Result};
     use opengear_platform::pawnio::PawnIoSession;
+    use std::cell::Cell;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Loaded PawnIO modules nobody is using, one per controller. Loading one takes a driver
+    /// round trip and a signature check: too much for every frame of a RAM lighting effect.
+    static IDLE: Mutex<[Option<PawnIoSession>; 2]> = Mutex::new([None, None]);
+
+    fn idle() -> MutexGuard<'static, [Option<PawnIoSession>; 2]> {
+        IDLE.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     const I2C_SMBUS_WRITE: i64 = 0;
     const I2C_SMBUS_READ: i64 = 1;
@@ -94,17 +104,24 @@ mod pawnio_bus {
         }
     }
 
-    /// PawnIO SMBus session. On PIIX4 the previously selected port is restored on drop, so other
-    /// tools sharing the controller find it as they left it.
+    /// PawnIO SMBus session, to open under the SMBus lock. On PIIX4 the previously selected port is
+    /// restored on drop, so other tools sharing the controller find it as they left it.
     pub struct PawnIoSmbus {
-        sess: PawnIoSession,
+        /// `None` only while dropping.
+        sess: Option<PawnIoSession>,
         controller: SmbusController,
         prev_port: Option<i64>,
+        /// A transfer failed: load the module again next time instead of keeping this session.
+        failed: Cell<bool>,
     }
 
     impl PawnIoSmbus {
         pub fn open(controller: SmbusController) -> Result<Self> {
-            let sess = PawnIoSession::load_file(module_file(controller))?;
+            let kept = idle()[controller as usize].take();
+            let sess = match kept {
+                Some(sess) => sess,
+                None => PawnIoSession::load_file(module_file(controller))?,
+            };
             let prev_port = (controller == SmbusController::Piix4).then(|| {
                 sess.execute("ioctl_piix4_port_sel", &[-1], 1)
                     .ok()
@@ -112,9 +129,10 @@ mod pawnio_bus {
                     .unwrap_or(0)
             });
             Ok(Self {
-                sess,
+                sess: Some(sess),
                 controller,
                 prev_port,
+                failed: Cell::new(false),
             })
         }
 
@@ -133,15 +151,14 @@ mod pawnio_bus {
         /// Select a PIIX4 port (no-op on single-port controllers).
         pub fn select_port(&self, port: u16) -> Result<()> {
             if self.controller == SmbusController::Piix4 {
-                self.sess
-                    .execute("ioctl_piix4_port_sel", &[port as i64], 1)?;
+                self.execute("ioctl_piix4_port_sel", &[port as i64], 1)?;
             }
             Ok(())
         }
 
         /// `(io_base, pci_address)` reported by the module, for diagnostics.
         pub fn identity(&self) -> Option<(i64, i64)> {
-            let id = self.sess.execute("ioctl_identity", &[], 3).ok()?;
+            let id = self.execute("ioctl_identity", &[], 3).ok()?;
             Some((
                 id.get(1).copied().unwrap_or(0),
                 id.get(2).copied().unwrap_or(0),
@@ -149,14 +166,26 @@ mod pawnio_bus {
         }
 
         fn xfer(&self, args: &[i64], out_len: usize) -> Result<Vec<i64>> {
-            self.sess.execute("ioctl_smbus_xfer", args, out_len)
+            self.execute("ioctl_smbus_xfer", args, out_len)
+        }
+
+        fn execute(&self, function: &str, args: &[i64], out_len: usize) -> Result<Vec<i64>> {
+            let sess = self.sess.as_ref().context("Session SMBus fermée")?;
+            let res = sess.execute(function, args, out_len);
+            if res.is_err() {
+                self.failed.set(true);
+            }
+            res
         }
     }
 
     impl Drop for PawnIoSmbus {
         fn drop(&mut self) {
             if let Some(port) = self.prev_port {
-                let _ = self.sess.execute("ioctl_piix4_port_sel", &[port], 1);
+                let _ = self.execute("ioctl_piix4_port_sel", &[port], 1);
+            }
+            if !self.failed.get() {
+                idle()[self.controller as usize] = self.sess.take();
             }
         }
     }
